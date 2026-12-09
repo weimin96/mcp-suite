@@ -1,4 +1,6 @@
 import type {MapLayerSummary, MapToolName} from '@openlayers-mcp/contracts'
+import {mountBatchAttributes} from './batch-attributes.js'
+import {editingMessage} from './topology-message.js'
 
 type Id=string|number
 type Row={featureId:Id;revision:string;properties:Record<string,unknown>|null;geometryType:string|null}
@@ -16,6 +18,7 @@ export function downloadFeatures(value:unknown,name:string) {
 }
 export function mountFeatureWorkflow(opts:{
   execute:(action:MapToolName,params:Record<string,unknown>)=>Promise<unknown>
+  durable:()=>boolean;revisions:(layerId:string,ids:Id[])=>{featureId:Id;expectedRevision:string}[]
   exportSelection:(layer:string,ids:Id[])=>unknown; afterEdit:()=>Promise<void>; notify:(msg:string)=>void;startBox:()=>void
 }) {
   const dlg=$<HTMLDialogElement>('feature-table'), input=$<HTMLInputElement>('feature-file')
@@ -24,10 +27,11 @@ export function mountFeatureWorkflow(opts:{
   let available:MapLayerSummary[]=[],layerId='',filter:Record<string,unknown>|undefined,bbox:number[]|undefined
   let offset=0,previous:number[]=[],page:Page|undefined,epoch=0,chosen=new Set<Id>(),edit:{id:Id;revision:string;action:'update'|'delete'}|'insert'|undefined
   let lastClicked:{layerId:string;ids:Set<Id>}|undefined
-  const setError=(e:unknown)=>{errors.textContent=errorText(e)}
+  const setError=(e:unknown)=>{errors.textContent=editingMessage(e)}
   const guard=(fn:()=>Promise<void>)=>{void fn().catch(setError)}
-  const selectionCount=()=>{const b=$<HTMLButtonElement>('feature-selected-export');b.disabled=!chosen.size;b.textContent='导出所选（'+chosen.size+'）'}
-  function closeEditor(){record.hidden=true;edit=undefined;delete dlg.dataset.editing}
+  const batch=mountBatchAttributes({...opts,selected:()=>({layerId,ids:[...chosen]}),afterEdit:async()=>{await opts.afterEdit();await load()},setError})
+  const selectionCount=()=>{batch.selectionCount(chosen.size);const b=$<HTMLButtonElement>('feature-selected-export');b.disabled=!chosen.size;b.textContent='导出所选（'+chosen.size+'）'}
+  function closeEditor(){batch.close();record.hidden=true;edit=undefined;delete dlg.dataset.editing}
   function reset(preserveBbox=false){epoch++;page=undefined;offset=0;previous=[];chosen=new Set();filter=undefined;if(!preserveBbox)bbox=undefined
     $<HTMLFormElement>('feature-filter').reset();errors.textContent='';closeEditor();selectionCount()}
   function populateLayerList(){layerSelect.replaceChildren(...available.map(l=>new Option(l.name,l.id)));layerSelect.value=layerId}

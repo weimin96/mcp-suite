@@ -131,3 +131,13 @@ button { font: inherit; }
 #feature-table { overflow:auto; }
 #feature-table[data-editing] > :not(header):not(#feature-record):not(#feature-error) { display:none; }
 #feature-table[data-editing] #feature-edit-json { max-height:40dvh; }
+#feature-table[data-batching] > :not(header):not(#feature-batch):not(#feature-error) { display:none; }
+#feature-batch h3 { margin:0 0 4px; font-size:16px; }
+#feature-batch p { font-size:13px; color:#475467; }
+#feature-batch label { display:block; font-size:13px; }
+#feature-batch textarea { display:block; width:100%; resize:vertical; margin:4px 0 10px; padding:6px; font:13px/1.45 ui-monospace,monospace; border:1px solid #ced5df; border-radius:5px; }
+#feature-batch td { white-space:normal; overflow-wrap:anywhere; }
+#feature-table #feature-batch-apply { background:var(--accent); color:white; border-color:var(--accent); }
+#feature-snap-toggle[aria-pressed=true] { color:#1754a0; background:#eef4ff; }
+#feature-snap-toggle.snapped { background:#d0f5df; color:#166534; }
+#geometry-error[data-valid=true] { color:#166534; }

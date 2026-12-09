@@ -4,6 +4,7 @@ import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseSessionSnapshot, MAX_SESSION_SNAPSHOT_BYTES } from '@openlayers-mcp/core'
+import { SessionQueryReader } from './session-query.js'
 
 export type SessionStoreCode = 'INVALID_SNAPSHOT' | 'INVALID_COMMIT' | 'REVISION_CONFLICT' | 'COMMIT_ID_REUSE' | 'NO_HISTORY'
 export class SessionStoreError extends Error {
@@ -50,6 +51,7 @@ function configurePath(path: string) {
  * sid from a snapshot or client message. No control-plane keys, tokens or business logs. */
 export class SessionStore {
   private readonly db: DatabaseSync
+  private queryReader?: SessionQueryReader
   private closed = false
   constructor(path: string) {
     configurePath(path)
@@ -91,8 +93,8 @@ export class SessionStore {
   close() {
     if (!this.closed) { this.closed=true; this.db.close() }
   }
-  private tx<T>(op:()=>T): T {
-    this.db.exec('BEGIN IMMEDIATE')
+  private tx<T>(op:()=>T, readOnly=false): T {
+    this.db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE')
     try { const result=op(); this.db.exec('COMMIT'); return result } catch(e) {
       try { this.db.exec('ROLLBACK') } catch { this.close() }
       throw e
@@ -101,6 +103,19 @@ export class SessionStore {
   status(sid: string): SessionStatus {
     checkSession(sid)
     return statusOf(this.db.prepare('SELECT revision,'+flags+' FROM ol_session s WHERE sid=?').get(sid))
+  }
+  // A deferred transaction pins both metadata and data to the same WAL read
+  // snapshot. The reader's acceleration tables live only in this connection's
+  // TEMP schema; committed map/history data are never modified by queries.
+  querySavedFeatures(sid:string, params:unknown) {
+    checkSession(sid)
+    this.queryReader ??= new SessionQueryReader(this.db)
+    return this.tx(() => this.queryReader!.query(sid, params), true)
+  }
+  aggregateSavedFeatures(sid:string, params:unknown) {
+    checkSession(sid)
+    this.queryReader ??= new SessionQueryReader(this.db)
+    return this.tx(() => this.queryReader!.aggregate(sid, params), true)
   }
   load(sid: string): SessionStatus & {snapshot:MapSessionSnapshot|null} {
     checkSession(sid)

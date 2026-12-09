@@ -3,7 +3,7 @@ import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@model
 import { z } from 'zod'
 import {
   businessLayerDescriptions, featureWorkflowDescriptions, mapToolSchemas, mapToolWrites,
-  spatialAnalysisDescriptions, type MapToolName,
+  spatialAnalysisDescriptions, savedFeatureDescriptions, spatialResultDescriptions, editingDescriptions, needsSavedSession, type MapToolName,
 } from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
 import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
@@ -13,6 +13,9 @@ const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   ...featureWorkflowDescriptions,
   ...businessLayerDescriptions,
   ...spatialAnalysisDescriptions,
+  ...savedFeatureDescriptions,
+  ...spatialResultDescriptions,
+  ...editingDescriptions,
   get_feature_geometry: 'Read one feature’s WGS84 GeoJSON geometry and revision by stable layerId and featureId. Preserve the original numeric/string feature ID type.',
   replace_feature_geometry: 'Replace one feature’s WGS84 geometry (1 MiB limit) using the expectedRevision from get_feature_geometry. Preserves identity and properties. Dropping Z/M requires explicit allowDimensionLoss. Stale revisions and invalid geometry fail without writing.',
   get_map_state: 'Read the current map center, zoom, rotation, and visible geographic bounds.',
@@ -59,12 +62,12 @@ export function createMapMcpServer(
     instructions: [
       'OpenLayers MCP controls a connected 2D GIS Viewer.',
       'Coordinates and GeoJSON use WGS84 longitude/latitude (EPSG:4326).',
-      'Use get_map_state and list_layers to inspect the current map before editing.',
+      'Use get_runtime_status for the committed map revision, list_layers for stable layer IDs, and get_map_state for a connected Viewer’s camera and WGS84 bounds.',
       'Use add_marker, add_polyline, add_polygon, and add_geojson_layer to create map content.',
       'Layer IDs returned by creation tools are stable identifiers for subsequent visibility and removal operations.',
       broker.durable
-        ? 'Layer listing, whole-layer GeoJSON export, spatial analysis, and edit history use the committed SQLite session, even offline. Feature queries, edits, selected-feature exports and the business-source catalog require an open, hydrated Viewer.'
-        : 'Map tools require the Viewer for the selected session to be open and connected.',
+        ? 'Use query_saved_features for paged committed rows and aggregate_saved_features for numeric summaries; pass a WGS84 bbox to limit either operation to a viewport. This does not stream or change the Viewer snapshot. These, list_layers, whole-layer export, spatial analysis, save_analysis_layer and history work offline on the committed SQLite session. Live feature edits and batch previews/applications require an open, hydrated Viewer. validate_feature_topology only needs the submitted geometry.'
+        : 'Interactive map tools require the selected Viewer to be open and connected. validate_feature_topology can check supplied geometry without a Viewer. Committed-data queries, materialized results and undoable batch apply are available only in SQLite mode.',
     ].join(' '),
   })
 
@@ -117,13 +120,14 @@ export function createMapMcpServer(
   }))
 
   for (const name of Object.keys(mapToolSchemas) as MapToolName[]) {
+    if (!broker.durable && needsSavedSession(name)) continue
     const schema = mapToolSchemas[name]
     server.registerTool(name, {
       description: TOOL_DESCRIPTIONS[name],
       inputSchema: schema as z.ZodType,
       annotations: {
         readOnlyHint: !mapToolWrites[name],
-        destructiveHint: ['remove_layer','replace_feature_geometry','delete_feature','update_feature_properties'].includes(name),
+        destructiveHint: ['remove_layer','replace_feature_geometry','delete_feature','update_feature_properties','apply_batch_attributes'].includes(name),
         idempotentHint: !mapToolWrites[name] || ['set_view','set_layer_visibility','set_layer_opacity','set_layer_field_style','move_layer'].includes(name),
         openWorldHint: name === 'add_business_layer',
       },

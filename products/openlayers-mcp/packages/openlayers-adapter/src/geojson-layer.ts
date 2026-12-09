@@ -2,7 +2,7 @@ import Feature from 'ol/Feature.js'
 import GeoJSON from 'ol/format/GeoJSON.js'
 import type Geometry from 'ol/geom/Geometry.js'
 import { MCP_LAYER_EXPORT_BYTES } from '@openlayers-mcp/contracts'
-import { parseFeatureCollection, randomUuidV4, type GeoJsonFeatureCollection } from '@openlayers-mcp/core'
+import { assertEditableTopology, parseFeatureCollection, randomUuidV4, type GeoJsonFeatureCollection } from '@openlayers-mcp/core'
 
 const projection = { dataProjection: 'EPSG:4326', featureProjection: 'EPSG:3857' }
 const format = new GeoJSON()
@@ -20,7 +20,7 @@ export function propertiesOf(feature: Feature<Geometry>): Record<string, unknown
   return Object.keys(attrs).length ? attrs : null
 }
 
-function geometryOf(feature: Feature<Geometry>): Row['geometry'] {
+export function geometryOf(feature: Feature<Geometry>): Row['geometry'] {
   const geom = feature.getGeometry()
   const original = imports.get(feature)
   return original && geom === original.projected && geom?.getRevision() === original.revision
@@ -50,17 +50,40 @@ export function readFeatureGeometry(feature: Feature<Geometry>) {
 // All edits to a domain record invalidate the same optimistic revision.
 // Attributes live outside OpenLayers properties so names such as "geometry"
 // and "layerId" remain valid and may not mutate the renderer's own fields.
+type PropertyEdit = {feature:Feature<Geometry>; expectedRevision:unknown; properties:unknown}
+export function preparePropertyReplacements(edits:readonly PropertyEdit[]) {
+  const seen=new Set<Feature<Geometry>>()
+  const plans=edits.map(({feature,expectedRevision,properties})=>{
+    if(seen.has(feature))throw new TypeError('Duplicate feature in property edits')
+    seen.add(feature)
+    if(geometryVersion(feature)!==expectedRevision)throw new Error('Feature changed; read it again before saving')
+    if(properties===undefined)throw new TypeError('Expected a properties object or null')
+    const row=parseFeatureCollection({type:'FeatureCollection',features:[{type:'Feature',geometry:null,properties}]},
+      {maxFeatures:1,maxSerializedBytes:EDIT_LIMIT}).features[0]!
+    const geom=feature.getGeometry(), previous=imports.get(feature), oldVersion=versions.get(feature)!
+    const revision=geom?.getRevision()
+    const wgs84=previous && previous.projected===geom && previous.revision===revision ? previous.wgs84 : geometryOf(feature)
+    return {feature,expectedRevision,previous,oldVersion,record:{properties:structuredClone(row.properties),wgs84,projected:geom,revision},
+      version:{geom,revision,token:randomUuidV4()}}
+  })
+  return () => {
+    // Recheck before publication; no validation, cloning or notifications
+    // between swaps. Even a synchronous OL listener sees the whole batch.
+    for(const p of plans)if(geometryVersion(p.feature)!==p.expectedRevision)throw new Error('Feature changed; read it again before saving')
+    for(const p of plans){imports.set(p.feature,p.record);versions.set(p.feature,p.version)}
+    try {for(const p of plans)p.feature.changed()}
+    catch(error){
+      for(const p of plans){
+        if(p.previous)imports.set(p.feature,p.previous);else imports.delete(p.feature)
+        versions.set(p.feature,p.oldVersion)
+      }
+      throw error
+    }
+    return plans.map(p=>p.version.token)
+  }
+}
 export function replaceFeatureProperties(feature: Feature<Geometry>, expectedRevision: unknown, properties: unknown) {
-  if (geometryVersion(feature) !== expectedRevision) throw new Error('Feature changed; read it again before saving')
-  if (properties === undefined) throw new TypeError('Expected a properties object or null')
-  const row = parseFeatureCollection({type:'FeatureCollection',features:[{type:'Feature',geometry:null,properties}]},
-    {maxFeatures:1,maxSerializedBytes:EDIT_LIMIT}).features[0]!
-  const geom = feature.getGeometry(), cached=imports.get(feature)
-  const wgs84 = cached && cached.projected===geom && cached.revision===geom?.getRevision() ? cached.wgs84 : geometryOf(feature)
-  imports.set(feature,{properties:structuredClone(row.properties),wgs84,projected:geom,revision:geom?.getRevision()})
-  versions.delete(feature)
-  feature.changed()
-  return {revision:geometryVersion(feature)}
+  return {revision:preparePropertyReplacements([{feature,expectedRevision,properties}])()[0]!}
 }
 
 // Flatten position dimensions only, never properties or other GeoJSON members.
@@ -96,6 +119,7 @@ export function replaceFeatureGeometry(feature: Feature<Geometry>, expectedRevis
   if (!allowDimensionLoss && dropsDimensions(geometryOf(feature),row.geometry))
     throw new Error('Dropping Z/M requires allowDimensionLoss=true; retain all original ordinates or explicitly allow removal')
   // Prepare and validate everything before touching the live source/spatial index.
+  assertEditableTopology(row.geometry)
   const wgs84 = structuredClone(row.geometry)
   const projected = wgs84 === null ? undefined : (format.readGeometry(wgs84, projection) ?? undefined)
   if (wgs84 !== null && !projected) throw new TypeError('Unsupported GeoJSON geometry')

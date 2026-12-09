@@ -127,6 +127,7 @@ describe('durable sessions over a ticketed Viewer WebSocket', () => {
     for (const [name,args] of [
       ['insert_feature',{layerId:'sites',feature:{type:'Feature',id:1,properties:null,geometry:null}}],
       ['set_layer_opacity',{id:'sites',opacity:0.5}],
+      ['apply_batch_attributes',{layerId:'sites',targets:[{featureId:7,expectedRevision:'00000000-0000-4000-8000-000000000001'}],set:{tag:'new'}}],
     ] as const) {
       const pending = expect(broker.send(c.sid,name,args)).rejects.toThrow('without committing')
       const cmd = await c.next()

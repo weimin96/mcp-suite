@@ -3,7 +3,7 @@ import type Geometry from 'ol/geom/Geometry.js'
 import type VectorSource from 'ol/source/Vector.js'
 import {transformExtent} from 'ol/proj.js'
 import {featureWorkflowSchemas, type FeatureWorkflowTool} from '@openlayers-mcp/contracts'
-import {createStableId,parseFeatureCollection} from '@openlayers-mcp/core'
+import {assertEditableTopology,createStableId,parseFeatureCollection} from '@openlayers-mcp/core'
 import {geometryVersion,MCP_EXPORT_BYTES,propertiesOf,readLayerFeatures,replaceFeatureProperties,writeLayerFeatures} from './geojson-layer.js'
 
 type Source = VectorSource<Feature<Geometry>>
@@ -39,6 +39,7 @@ export function executeFeatureWorkflow(action:FeatureWorkflowTool, raw:Record<st
       if (source.getFeatureById(id)) throw new Error('Duplicate GeoJSON feature ID: '+id)
       const data=parseFeatureCollection({type:'FeatureCollection',features:[{...p.feature,id}]},{maxFeatures:1,maxSerializedBytes:MCP_EXPORT_BYTES})
       if (fixedType && data.features[0]!.geometry?.type!==fixedType) throw new Error('This layer requires '+fixedType+' geometry')
+      assertEditableTopology(data.features[0]!.geometry)
       const feature=readLayerFeatures(data,p.layerId)[0]!
       source.addFeature(feature)
       return {layerId:p.layerId, featureId:id, revision:geometryVersion(feature)}

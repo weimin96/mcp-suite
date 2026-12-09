@@ -39,3 +39,5 @@ export function summarizeLayer(layer: MapLayerSummary): MapLayerSummary {
 
 export { parseSessionSnapshot, MAX_SESSION_SNAPSHOT_BYTES } from './session-snapshot.js'
 export { runSpatialAnalysis } from './spatial-analysis.js'
+export { prepareSpatialResult } from './spatial-result.js'
+export { diagnoseTopology, assertEditableTopology } from './p6-topology.js'

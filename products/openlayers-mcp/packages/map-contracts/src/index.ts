@@ -4,6 +4,12 @@ import { featureWorkflowSchemas, featureWorkflowWrites } from './feature-workflo
 import { businessLayerToolSchemas, businessLayerToolWrites, type FieldStyle } from './business-layer.js'
 import { spatialAnalysisSchemas, spatialAnalysisWrites } from './spatial-analysis.js'
 
+import { savedFeatureSchemas, savedFeatureWrites } from './saved-features.js'
+import { spatialResultSchemas, spatialResultWrites } from './spatial-result.js'
+import { editingSchemas, editingWrites } from './p6-editing.js'
+export * from './saved-features.js'
+export * from './spatial-result.js'
+export * from './p6-editing.js'
 export * from './feature-workflow.js'
 export * from './business-layer.js'
 export * from './spatial-analysis.js'
@@ -30,6 +36,9 @@ export const mapToolSchemas = {
   ...featureWorkflowSchemas,
   ...businessLayerToolSchemas,
   ...spatialAnalysisSchemas,
+  ...savedFeatureSchemas,
+  ...spatialResultSchemas,
+  ...editingSchemas,
   get_feature_geometry: z.object(featureAddress),
   replace_feature_geometry: z.object({
     ...featureAddress, expectedRevision: z.string().uuid(), allowDimensionLoss: z.boolean().optional(),
@@ -176,6 +185,9 @@ export const mapToolWrites = {
   ...featureWorkflowWrites,
   ...businessLayerToolWrites,
   ...spatialAnalysisWrites,
+  ...savedFeatureWrites,
+  ...spatialResultWrites,
+  ...editingWrites,
   get_map_state: false, get_feature_geometry: false, list_layers: false, export_layer_geojson: false,
   select_by_area: false, measure: false, set_view: true, add_marker: true, add_polyline: true,
   add_polygon: true, add_geojson_layer: true, set_layer_visibility: true, remove_layer: true,
@@ -183,3 +195,8 @@ export const mapToolWrites = {
 } satisfies Record<MapToolName, boolean>
 
 export const MCP_LAYER_EXPORT_BYTES = 1024 * 1024
+
+/** These tools need a durable session: P5 reads/writes committed data; batch apply needs atomic undo. */
+export function needsSavedSession(tool:MapToolName): boolean {
+  return tool === 'apply_batch_attributes' || Object.hasOwn(savedFeatureSchemas,tool) || Object.hasOwn(spatialResultSchemas,tool)
+}
