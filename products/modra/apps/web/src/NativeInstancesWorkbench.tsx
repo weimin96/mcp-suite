@@ -4,6 +4,7 @@ import {asNativeStructuralCommand,createObject,placeNewObject,versionExportPath,
   type BooleanOperation,type GroupTransform,type InstanceBranch,type InstanceCommand,type MeshResult,
   type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type PrimitiveKind,type PrimitiveParams,type SceneHierarchy,type Vec3
 } from '@modra/shared';
+import {VersionReviewButton} from './VersionReview';
 import {api,RevisionChangedError} from './api';
 import {NativeSceneTree} from './NativeSceneTree';
 import {NativeParametricEditors} from './NativeParametricEditors';
@@ -128,7 +129,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
           api.native.hierarchy(projectId,revision)
         ]);
         if(token!==generation.current)return;
-        if(scene.revision!==revision||geometry.revision!==revision||
+        if(versions.items[0]?.revision!==revision||scene.revision!==revision||geometry.revision!==revision||
           tree.revision!==revision||
           (primary.format==='v2'&&primary.revision!==revision))continue;
         setBranch(current);setObjects(scene.objects);
@@ -439,6 +440,8 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
             <span>v{item.revision} · {item.sceneCount} 实例</span>
             <a className="icon-button" download title={`导出 v${item.revision} GLB`} aria-label={`导出 v${item.revision} GLB`}
               href={versionExportPath(projectId,item.revision,'glb',{source:'v2',digest:item.sha256})}><Download size={14}/></a>
+            <VersionReviewButton projectId={projectId} store={{source:'v2',digest:item.sha256}}
+              revision={item.revision} head={branch.document.metadata.revision} headDigest={history[0]?.sha256}/>
             {item.revision!==branch.document.metadata.revision&&
               <button type="button" disabled={busy} onClick={()=>
                 void submit(()=>api.native.restore(projectId,

@@ -11,6 +11,7 @@ import {
   type TowerFloorOverride,type TowerLayerKind,type TowerLayerStyle,type TowerParams,type TowerTemplateId,
   type VersionSummary
 } from '@modra/shared';
+import {VersionReviewButton} from './VersionReview';
 import {api,RevisionChangedError} from './api';
 import {BooleanDialog} from './BooleanDialog';
 import {SketchEditor} from './SketchEditor';
@@ -1025,6 +1026,7 @@ export function App(){
             </div>
             {project&&<a className="icon-button" download title={`导出 v${v.revision} GLB`} aria-label={`导出 v${v.revision} GLB`}
               href={versionExportPath(project.id,v.revision,'glb',{source:'v1'})}><Download size={15}/></a>}
+            {project&&<VersionReviewButton key={project.id} projectId={project.id} store={{source:'v1'}} revision={v.revision} head={project.revision}/>}
             {v.revision!==project?.revision&&<IconButton label={`恢复到 v${v.revision}`} onClick={()=>void restore(v.revision)} disabled={busy}><RotateCcw size={15}/></IconButton>}
           </div>)}
         </div>}

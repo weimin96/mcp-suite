@@ -19,6 +19,7 @@ import {NativeInstanceRepository} from './native-instance-repository.js';
 import {applyInstanceCommands,instanceCommandsSchema} from './native-instances.js';
 import {materializeSharedObjects} from './model-document.js';
 import type {InstanceCommand,InstanceBranch} from '@modra/shared';
+import {compareSnapshots,validateComparison,type ComparisonInput} from './version-comparison.js';
 import {afterRevisionCommit,planRevisionTravel} from './version-travel.js';
 
 type Preview={id:string;projectId:string;baseRevision:number;candidate:Project;mesh:MeshResult;createdAt:number};
@@ -454,14 +455,14 @@ export class ModraService {
   }
   // Read a committed snapshot in the requested store, never through the active
   // primary pointer. A dropped/recreated native fork may reuse revision numbers.
-  private exportSnapshot(id:string,source:'v1'|'v2',revision:number){
+  private readSnapshot(id:string,source:'v1'|'v2',revision:number){
     const native=source==='v2'?this.instanceRepo.readVersion(id,revision):undefined;
     const project=native?this.nativeAsProject(native):this.repo.getVersion(id,revision);
     if(project.id!==id||project.revision!==revision)throw new Error('历史快照与指定项目或版本不符');
     const digest=createHash('sha256').update(JSON.stringify(native??project)).digest('hex');
     return {native,project,digest};
   }
-  private historicalMesh({native,project}:ReturnType<ModraService['exportSnapshot']>){
+  private historicalMesh({native,project}:ReturnType<ModraService['readSnapshot']>){
     this.checkEstimatedComplexity(project);
     // Do not call render(project): it also publishes latest-rebuild diagnostics.
     const result=native?(this.nativeTemplates.render(native)??this.instanceCache.render(project)):
@@ -469,13 +470,19 @@ export class ModraService {
     if(!result.quality.valid)throw new Error('历史版本导出失败：模型拓扑质量不符合要求');
     return result.mesh;
   }
+  compareVersions(id:string,input:ComparisonInput){
+    const args=validateComparison(input);
+    const before=this.readSnapshot(id,args.source,args.fromRevision);
+    const after=args.toRevision===args.fromRevision?before:this.readSnapshot(id,args.source,args.toRevision);
+    return compareSnapshots(args,before,after);
+  }
   describeVersionExport(id:string,source:'v1'|'v2',revision:number){
-    const snapshot=this.exportSnapshot(id,source,revision);
+    const snapshot=this.readSnapshot(id,source,revision);
     this.historicalMesh(snapshot);
     return {projectId:id,source,revision,digest:snapshot.digest};
   }
   exportVersion(id:string,source:'v1'|'v2',revision:number,format:'glb'|'obj'|'stl',expectedDigest?:string){
-    const snapshot=this.exportSnapshot(id,source,revision);
+    const snapshot=this.readSnapshot(id,source,revision);
     if(expectedDigest!==undefined&&expectedDigest!==snapshot.digest)return null;
     return exportMesh(this.historicalMesh(snapshot),format);
   }

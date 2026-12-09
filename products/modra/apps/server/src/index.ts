@@ -2,6 +2,7 @@ import express,{type ErrorRequestHandler} from 'express';
 import {resolve} from 'node:path';
 import {existsSync} from 'node:fs';
 import {z,ZodError} from 'zod';
+import {validateComparison} from './version-comparison.js';
 import {ConflictError} from './service.js';
 import {createRemoteService} from './remote-service.js';
 import {handleMcp} from './mcp.js';
@@ -362,6 +363,16 @@ app.post('/api/projects/:id/undo',asAsync(async(req,res)=>res.json(await service
 app.post('/api/projects/:id/redo',asAsync(async(req,res)=>res.json(await service.travel(
   projectId(req),revisionSchema.parse(req.body?.baseRevision),'redo'
 ))));
+app.get('/api/projects/:id/version-comparison',asAsync(async(req,res)=>{
+  const numeric=(name:string)=>req.query[name]===undefined?undefined:
+    Number(z.string().regex(/^\d+$/).parse(req.query[name]));
+  const args=validateComparison({...req.query,fromRevision:numeric('fromRevision'),toRevision:numeric('toRevision'),
+    offset:numeric('offset'),limit:numeric('limit')});
+  res.set('Cache-Control','private, no-store');
+  const result=await service.compareVersions(projectId(req),args);
+  if(!result){res.status(409).json({error:'历史快照已经变化，请刷新历史记录'});return;}
+  res.json(result);
+}));
 app.get('/api/projects/:id/versions/:revision/export',asAsync(async(req,res)=>{
   const id=projectId(req),revision=revisionSchema.parse(Number(req.params.revision));
   const format=formats.parse(req.query.format),source=z.enum(['v1','v2']).parse(req.query.source);

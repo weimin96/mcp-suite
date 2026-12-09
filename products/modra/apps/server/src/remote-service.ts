@@ -8,7 +8,7 @@ const methodNames=[
   'list','get','create','mesh','quality','versions','getVersion','legacyVersion','primaryStatus',
   'activatePrimaryV2','rollbackPrimaryV1','nurbsPoint','brep',
   'brepShell','brepShellTopology','brepShellMesh','brepShellMeshSummary','exportBrepShell',
-  'preview','commit','restore','travel','export','describeVersionExport','exportVersion','inspect','objectMesh',
+  'preview','commit','restore','travel','export','describeVersionExport','exportVersion','compareVersions','inspect','objectMesh',
   'dependencies','featureGraph','featureRebuildPlan','modelDocument','sceneHierarchy',
   'migrateRevisionV2','readMigrationV2','rollbackMigrationV2',
   'nativeCreate','nativeRead','nativeHistory','nativeCommit','nativeRestore','nativeTravel',
