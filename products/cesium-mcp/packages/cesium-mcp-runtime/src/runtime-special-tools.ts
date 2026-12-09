@@ -3,7 +3,8 @@ import { z } from 'zod'
 import { cesiumLayerCapabilities } from 'cesium-mcp-contracts'
 
 import { shapeLayerCapabilitiesResult } from './layer-capability-result.js'
-import { registerTool } from './runtime-tool-registry.js'
+import type { RuntimeToolRegistry } from './runtime-tool-registry.js'
+import { ProxyAgent } from 'undici'
 
 const MAX_GEOCODE_RESPONSE_BYTES = 1024 * 1024
 const GEOCODE_TIMEOUT_MS = 10_000
@@ -160,24 +161,16 @@ export interface RuntimeSpecialToolDependencies {
   ) => Promise<Uint8Array>
 }
 
+// The upstream Nominatim quota applies to the process across Runtime instances.
 let nextGeocodeTime = 0
-let proxyDispatcher: object | undefined
-let proxyInitializationStarted = false
-
-function ensureProxyDispatcher(): void {
-  if (proxyInitializationStarted) return
-  proxyInitializationStarted = true
-  const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY
-  if (!proxyUrl) return
-  import('undici').then(({ ProxyAgent }) => {
-    proxyDispatcher = new ProxyAgent(proxyUrl)
-  }).catch(() => { /* undici not available, skip proxy */ })
-}
 
 export function registerRuntimeSpecialToolDefinitions(
   dependencies: RuntimeSpecialToolDependencies,
-): void {
-  ensureProxyDispatcher()
+  { registerTool }: Pick<RuntimeToolRegistry, 'registerTool'>,
+  env: NodeJS.ProcessEnv,
+): () => Promise<void> | undefined {
+  const proxyUrl = env.HTTPS_PROXY || env.HTTP_PROXY || env.ALL_PROXY
+  let proxyDispatcher: ProxyAgent | undefined
 
   registerTool(
     'screenshot',
@@ -432,15 +425,14 @@ export function registerRuntimeSpecialToolDefinitions(
 
       const params = new URLSearchParams({ q: address, format: 'json', addressdetails: '1', limit: '1' })
       if (countryCode) params.set('countrycodes', countryCode)
-      const ua = process.env.OSM_USER_AGENT || 'cesium-mcp-runtime/1.0'
+      const ua = env.OSM_USER_AGENT || 'cesium-mcp-runtime/1.0'
       const fetchOptions: RequestInit & { dispatcher?: object } = {
         headers: { 'User-Agent': ua },
         signal: AbortSignal.timeout(GEOCODE_TIMEOUT_MS),
       }
-      if (proxyDispatcher) fetchOptions.dispatcher = proxyDispatcher
-
       let response: Response
       try {
+        if (proxyUrl) fetchOptions.dispatcher = proxyDispatcher ??= new ProxyAgent(proxyUrl)
         response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, fetchOptions)
       } catch (error) {
         const message = error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
@@ -488,4 +480,6 @@ export function registerRuntimeSpecialToolDefinitions(
       }
     },
   )
+
+  return () => proxyDispatcher?.destroy()
 }

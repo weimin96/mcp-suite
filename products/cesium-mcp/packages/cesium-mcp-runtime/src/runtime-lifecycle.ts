@@ -10,7 +10,7 @@ interface SignalEmitter {
 
 export interface RuntimeLifecycleOptions {
   cleanupIntervalMs: number
-  signals?: SignalEmitter
+  signals?: SignalEmitter | false
   onCleanup?: (count: number) => void
   onCleanupError?: (error: unknown) => void
   onSignalStopped?: (signal: RuntimeSignal, error?: unknown) => void
@@ -21,7 +21,7 @@ export class RuntimeLifecycle {
   private started = false
   private cleanupTimer?: NodeJS.Timeout
   private stopPromise?: Promise<void>
-  private readonly signals: SignalEmitter
+  private readonly signals: SignalEmitter | false
   private readonly sigtermHandler = () => this.signalStop('SIGTERM')
   private readonly sigintHandler = () => this.signalStop('SIGINT')
 
@@ -48,8 +48,8 @@ export class RuntimeLifecycle {
       }
     }, this.options.cleanupIntervalMs)
     this.cleanupTimer.unref()
-    this.signals.once('SIGTERM', this.sigtermHandler)
-    this.signals.once('SIGINT', this.sigintHandler)
+    if (this.signals) this.signals.once('SIGTERM', this.sigtermHandler)
+    if (this.signals) this.signals.once('SIGINT', this.sigintHandler)
   }
 
   stop(): Promise<void> {
@@ -59,8 +59,8 @@ export class RuntimeLifecycle {
       clearInterval(this.cleanupTimer)
       this.cleanupTimer = undefined
     }
-    this.signals.removeListener('SIGTERM', this.sigtermHandler)
-    this.signals.removeListener('SIGINT', this.sigintHandler)
+    if (this.signals) this.signals.removeListener('SIGTERM', this.sigtermHandler)
+    if (this.signals) this.signals.removeListener('SIGINT', this.sigintHandler)
     this.stopPromise = this.storage.flushAndClose()
     return this.stopPromise
   }

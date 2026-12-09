@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks'
 import type { IncomingMessage } from 'node:http'
 import { authorizeControlKey, ControlError, isControlKey, scopedSessionId } from '@mcp-suite/map-connection/server'
 import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
@@ -7,7 +6,6 @@ import { resolveMapRequestContext, type MapRequestContext } from './map-request-
 
 // Only the trusted Node ingress may establish this binding, never SDK request headers.
 export type ManagedRequestContext = MapRequestContext & {grant:ViewerGrant; access:ManagedViewerAccess}
-export const controlContext = new AsyncLocalStorage<ManagedRequestContext>()
 
 export async function bindControlRequest(req: IncomingMessage, policy: NetworkPolicy, relay: boolean, access?: ManagedViewerAccess): Promise<ManagedRequestContext> {
   const key = requestCredential(req)

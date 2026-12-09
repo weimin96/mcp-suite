@@ -7,9 +7,8 @@ import {
   applyToolDef,
   createToolState,
   enableToolset,
-  toolDefs,
 } from './runtime-tool-registry.js'
-import type { RuntimeToolState } from './runtime-tool-registry.js'
+import type { RuntimeToolRegistry, RuntimeToolState } from './runtime-tool-registry.js'
 import {
   registerSessionListTool,
 } from './runtime-session-tools.js'
@@ -28,6 +27,7 @@ export interface RuntimeMcpBuilderDependencies {
   createServer: () => McpServer
   registerResources: (server: McpServer) => void
   sessionTools: RuntimeSessionToolDependencies
+  registry: Pick<RuntimeToolRegistry, 'toolDefs' | 'localeKey'>
 }
 
 function registerQuickstartPrompt(server: McpServer): void {
@@ -60,6 +60,7 @@ All entity/layer operations return an ID for subsequent updates or removal.`,
 function registerDiscoveryTools(
   server: McpServer,
   state: RuntimeToolState,
+  toolDefs: RuntimeToolRegistry['toolDefs'],
   boundSession = false,
 ): void {
   server.registerTool(
@@ -120,7 +121,7 @@ function registerDiscoveryTools(
           }],
         }
       }
-      const added = enableToolset(server, state, toolset, boundSession)
+      const added = enableToolset(server, state, toolDefs, toolset, boundSession)
       server.sendToolListChanged()
       return {
         content: [{
@@ -159,6 +160,7 @@ export function buildRuntimeMcpServer(
   options: BuildMcpServerOptions,
   dependencies: RuntimeMcpBuilderDependencies,
 ): McpServer {
+  const { toolDefs, localeKey } = dependencies.registry
   const state = createToolState(options.toolsets ?? Object.keys(TOOLSETS))
   const server = dependencies.createServer()
   dependencies.registerResources(server)
@@ -169,9 +171,9 @@ export function buildRuntimeMcpServer(
     if (definition) applyToolDef(server, definition, options.boundSession)
   }
 
-  if (options.dynamicDiscovery) registerDiscoveryTools(server, state, options.boundSession)
-  registerSessionListTool(server, options.boundSession ?? false, dependencies.sessionTools)
-  if (options.conformance ?? process.env.CESIUM_MCP_CONFORMANCE === '1') {
+  if (options.dynamicDiscovery) registerDiscoveryTools(server, state, toolDefs, options.boundSession)
+  registerSessionListTool(server, options.boundSession ?? false, dependencies.sessionTools, localeKey)
+  if (options.conformance) {
     registerConformanceTools(server)
   }
   return server

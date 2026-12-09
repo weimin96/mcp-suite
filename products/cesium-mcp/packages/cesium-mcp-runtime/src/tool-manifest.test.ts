@@ -22,7 +22,8 @@ import {
 } from './tool-manifest.js'
 
 describe('runtime tool manifest', () => {
-  const runtimeSource = readFileSync(new URL('./index.ts', import.meta.url), 'utf8')
+  const runtimeSource = readFileSync(new URL('./runtime-app.ts', import.meta.url), 'utf8')
+  const cliSource = readFileSync(new URL('./runtime-cli.ts', import.meta.url), 'utf8')
   const registrySource = readFileSync(new URL('./runtime-tool-registry.ts', import.meta.url), 'utf8')
   const specialToolSource = readFileSync(new URL('./runtime-special-tools.ts', import.meta.url), 'utf8')
   const sessionToolSource = readFileSync(new URL('./runtime-session-tools.ts', import.meta.url), 'utf8')
@@ -165,7 +166,7 @@ describe('runtime tool manifest', () => {
 
   it('uses the SDK v2 dual-era serving entries', () => {
     expect(runtimeSource).toContain('createMcpHandler(({ requestInfo }) =>')
-    expect(runtimeSource).toContain('serveStdio(() => buildMcpServer({')
+    expect(cliSource).toContain('serveStdio(() => buildMcpServer({')
     expect(runtimeSource).not.toContain('@modelcontextprotocol/sdk')
   })
 })

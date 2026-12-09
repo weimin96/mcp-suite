@@ -17,7 +17,7 @@ import {
   createSessionMapArtifact,
   selectionResourceLink,
 } from './runtime-map-session-support.js'
-import { localeKey, registerTool } from './runtime-tool-registry.js'
+import type { RuntimeToolRegistry } from './runtime-tool-registry.js'
 
 const artifactInputFields = {
   type: z.enum(['view', 'scene', 'selection', 'selected-features', 'entities']),
@@ -53,6 +53,7 @@ export function registerSessionListTool(
   server: McpServer,
   boundSession: boolean,
   dependencies: RuntimeSessionToolDependencies,
+  localeKey: RuntimeToolRegistry['localeKey'],
 ): void {
   server.registerTool(
     'listSessions',
@@ -97,6 +98,7 @@ export function registerSessionListTool(
 
 export function registerRuntimeSessionToolDefinitions(
   dependencies: RuntimeSessionToolDependencies,
+  { localeKey, registerTool }: Pick<RuntimeToolRegistry, 'localeKey' | 'registerTool'>,
 ): void {
   registerTool(
     'getMapContext',
