@@ -13,6 +13,7 @@ beforeAll(async () => {
   vi.stubEnv('OPENLAYERS_HOST','127.0.0.1')
   vi.stubEnv('OPENLAYERS_SERVE_VIEWER','true')
   vi.stubEnv('OPENLAYERS_VIEWER_DIST',root)
+  vi.stubEnv('OPENLAYERS_DEFAULT_LAYERS_PATH',join(root,'misplaced.json'))
   runtime = await (await import('./server.js')).startRuntime({port:0})
 })
 afterAll(async () => {
@@ -45,7 +46,6 @@ it('does not publicly serve a configured private default-tree file or an outside
     await writeFile(file,'private fixture')
     await symlink(file,join(root,'aliased.json'))
     expect((await fetch(runtime.origin+'/aliased.json')).status).toBe(404)
-    vi.stubEnv('OPENLAYERS_DEFAULT_LAYERS_PATH',join(root,'misplaced.json'))
     await writeFile(join(root,'misplaced.json'),'private fixture')
     expect((await fetch(runtime.origin+'/misplaced.json')).status).toBe(404)
   } finally {await rm(dir,{recursive:true,force:true})}

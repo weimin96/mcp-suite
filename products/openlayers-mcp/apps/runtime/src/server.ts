@@ -20,36 +20,6 @@ import {
   isControlSessionId, readControlConfig, scopedSessionId,
 } from '@mcp-suite/map-connection/server'
 
-loadDotEnv({ path: fileURLToPath(new URL('../../../.env', import.meta.url)) })
-
-const HOST = process.env.OPENLAYERS_HOST?.trim() || '127.0.0.1'
-const PORT = Number(process.env.OPENLAYERS_RUNTIME_PORT ?? 9110)
-const DEFAULT_SESSION_ID = process.env.OPENLAYERS_DEFAULT_SESSION?.trim() || 'default'
-const AUTH_TOKEN = process.env.OPENLAYERS_AUTH_TOKEN?.trim() || undefined
-const CONTROL = readControlConfig(process.env)
-const COMMAND_TIMEOUT_MS = Number(process.env.OPENLAYERS_COMMAND_TIMEOUT_MS ?? 10_000)
-const SERVE_VIEWER = process.env.OPENLAYERS_SERVE_VIEWER === 'true' || process.env.NODE_ENV === 'production'
-const VIEWER_DIST_DIR = resolve(process.env.OPENLAYERS_VIEWER_DIST
-  ?? fileURLToPath(new URL('../../../apps/viewer/dist/', import.meta.url)))
-const defaultViewerOrigin = process.env.NODE_ENV === 'production'
-  ? `http://127.0.0.1:${PORT}`
-  : 'http://127.0.0.1:5180'
-const viewerOriginUrl = new URL(process.env.OPENLAYERS_VIEWER_ORIGIN ?? defaultViewerOrigin)
-if (!['http:', 'https:'].includes(viewerOriginUrl.protocol)) {
-  throw new Error('OPENLAYERS_VIEWER_ORIGIN must use http or https')
-}
-const VIEWER_ORIGIN = viewerOriginUrl.origin
-const defaultViewerOrigins = [
-  VIEWER_ORIGIN,
-  new URL(`${viewerOriginUrl.protocol}//localhost:${viewerOriginUrl.port || (viewerOriginUrl.protocol === 'https:' ? 443 : 80)}`).origin,
-  new URL(`${viewerOriginUrl.protocol}//127.0.0.1:${viewerOriginUrl.port || (viewerOriginUrl.protocol === 'https:' ? 443 : 80)}`).origin,
-]
-const configuredViewerOrigins = process.env.OPENLAYERS_VIEWER_ORIGINS?.trim()
-const VIEWER_ALLOWED_ORIGINS = (configuredViewerOrigins
-  ? configuredViewerOrigins.split(',')
-  : defaultViewerOrigins)
-  .map(value => new URL(value.trim()).origin)
-
 function isLoopbackHost(host: string): boolean {
   if (host === 'localhost' || host === '::1' || host === '127.0.0.1') return true
   if (isIP(host) === 4) return host.startsWith('127.')
@@ -79,7 +49,8 @@ const CONTENT_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 }
 
-async function serveViewerAsset(request: IncomingMessage, response: ServerResponse, pathname: string): Promise<void> {
+async function serveViewerAsset(request: IncomingMessage, response: ServerResponse, pathname: string,
+  root: string, defaultLayersPath: string | undefined): Promise<void> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     sendJson(response, 405, { error: 'Method not allowed' })
     return
@@ -93,7 +64,6 @@ async function serveViewerAsset(request: IncomingMessage, response: ServerRespon
     return
   }
 
-  const root = resolve(VIEWER_DIST_DIR)
   const relativePath = decodedPath.replace(/^\/+/, '') || 'index.html'
   let filePath = resolve(root, relativePath)
   if (filePath !== root && !filePath.startsWith(`${root}${sep}`)) {
@@ -119,8 +89,7 @@ async function serveViewerAsset(request: IncomingMessage, response: ServerRespon
     if(!canonicalFile.startsWith(canonicalRoot+sep)) {
       sendJson(response,404,{error:'Viewer asset not found'});return
     }
-    const configured=process.env.OPENLAYERS_DEFAULT_LAYERS_PATH
-    if(configured && (filePath===resolve(configured) || canonicalFile===resolve(configured))) {
+    if(defaultLayersPath && (filePath===defaultLayersPath || canonicalFile===defaultLayersPath)) {
       sendJson(response,404,{error:'Viewer asset not found'});return
     }
     const content = await readFile(canonicalFile)
@@ -144,52 +113,88 @@ export interface RuntimeHandle {
   origin: string
   broker: MapCommandBroker
   defaultSessionId: string
+  createMcpServer(sessionId?: string, grant?: ViewerGrant): ReturnType<typeof createMapMcpServer>
   close(): Promise<void>
 }
 
-export async function startRuntime(options: { port?: number; statePath?: string } = {}): Promise<RuntimeHandle> {
-  const listenPort = options.port ?? PORT
-  if (!isValidSessionId(DEFAULT_SESSION_ID) || isControlSessionId(DEFAULT_SESSION_ID)) {
+export async function startRuntime(options: { port?: number; statePath?: string; env?: NodeJS.ProcessEnv } = {}): Promise<RuntimeHandle> {
+  const localEnv: Record<string, string> = {}
+  if (!options.env) loadDotEnv({ path: fileURLToPath(new URL('../../../.env', import.meta.url)), processEnv: localEnv })
+  const env = { ...localEnv, ...(options.env ?? process.env) }
+  const host = env.OPENLAYERS_HOST?.trim() || '127.0.0.1'
+  const listenPort = options.port ?? Number(env.OPENLAYERS_RUNTIME_PORT ?? 9110)
+  const defaultSessionId = env.OPENLAYERS_DEFAULT_SESSION?.trim() || 'default'
+  const authToken = env.OPENLAYERS_AUTH_TOKEN?.trim() || undefined
+  const control = readControlConfig(env)
+  const commandTimeoutMs = Number(env.OPENLAYERS_COMMAND_TIMEOUT_MS ?? 10_000)
+  const serveViewer = env.OPENLAYERS_SERVE_VIEWER === 'true' || env.NODE_ENV === 'production'
+  const viewerDist = resolve(env.OPENLAYERS_VIEWER_DIST ?? fileURLToPath(new URL('../../../apps/viewer/dist/', import.meta.url)))
+  const configuredViewerOrigin = env.OPENLAYERS_VIEWER_ORIGIN === undefined ? undefined : new URL(env.OPENLAYERS_VIEWER_ORIGIN)
+  if (configuredViewerOrigin && !['http:', 'https:'].includes(configuredViewerOrigin.protocol)) {
+    throw new Error('OPENLAYERS_VIEWER_ORIGIN must use http or https')
+  }
+  const allowedOrigins = env.OPENLAYERS_VIEWER_ORIGINS?.trim() ? env.OPENLAYERS_VIEWER_ORIGINS.split(',').map(value => new URL(value.trim()).origin) : undefined
+  if (!isValidSessionId(defaultSessionId) || isControlSessionId(defaultSessionId)) {
     throw new TypeError('OPENLAYERS_DEFAULT_SESSION is invalid or reserved')
   }
-  if (CONTROL && AUTH_TOKEN && isAdapterAuthorized(CONTROL, `Bearer ${AUTH_TOKEN}`)) {
+  if (control && authToken && isAdapterAuthorized(control, `Bearer ${authToken}`)) {
     throw new Error('Control adapter credentials must differ from OPENLAYERS_AUTH_TOKEN')
   }
   if (!Number.isInteger(listenPort) || listenPort < (options.port === undefined ? 1 : 0) || listenPort > 65_535) {
     throw new RangeError('OPENLAYERS_RUNTIME_PORT is invalid')
   }
-  if (!Number.isInteger(COMMAND_TIMEOUT_MS) || COMMAND_TIMEOUT_MS < 100 || COMMAND_TIMEOUT_MS > 120_000) {
+  if (!Number.isInteger(commandTimeoutMs) || commandTimeoutMs < 100 || commandTimeoutMs > 120_000) {
     throw new RangeError('OPENLAYERS_COMMAND_TIMEOUT_MS must be between 100 and 120000')
   }
-  if (!isLoopbackHost(HOST) && !AUTH_TOKEN) {
+  if (!isLoopbackHost(host) && !authToken) {
     throw new Error('OPENLAYERS_AUTH_TOKEN is required when OPENLAYERS_HOST is not loopback')
   }
-  if (SERVE_VIEWER && !existsSync(resolve(VIEWER_DIST_DIR, 'index.html'))) {
-    throw new Error(`Viewer build not found at ${VIEWER_DIST_DIR}; run npm run build first`)
+  if (serveViewer && !existsSync(resolve(viewerDist, 'index.html'))) {
+    throw new Error(`Viewer build not found at ${viewerDist}; run npm run build first`)
   }
 
-  const statePath = options.statePath ?? process.env.OPENLAYERS_STATE_PATH
-  const defaultLayers = createDefaultLayerProvider(CONTROL, process.env.OPENLAYERS_DEFAULT_LAYERS_PATH)
+  const statePath = options.statePath ?? env.OPENLAYERS_STATE_PATH
+  const defaultLayers = createDefaultLayerProvider(control, env.OPENLAYERS_DEFAULT_LAYERS_PATH)
+  const defaultLayersPath = env.OPENLAYERS_DEFAULT_LAYERS_PATH && resolve(env.OPENLAYERS_DEFAULT_LAYERS_PATH)
   if (statePath !== undefined && !statePath.trim()) throw new Error('OPENLAYERS_STATE_PATH must be a non-empty SQLite file path')
   // No fallback if a configured database cannot open; ephemeral sessions
   // remain available only to installations that haven't opted into persistence.
   const store = statePath === undefined ? undefined : new (await import('./session-store.js')).SessionStore(statePath)
+  const server = createServer()
+  try {
+    server.listen(listenPort, host)
+    await once(server, 'listening')
+  } catch (error) {
+    store?.close()
+    throw error
+  }
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Expected a TCP listener')
+  const originHost = host.includes(':') ? `[${host}]` : host
+  const origin = `http://${originHost}:${address.port}`
+  const viewerUrl = configuredViewerOrigin ?? new URL(env.NODE_ENV === 'production'
+    ? `http://127.0.0.1:${address.port}` : 'http://127.0.0.1:5180')
+  const viewerPort = viewerUrl.port || (viewerUrl.protocol === 'https:' ? '443' : '80')
   const broker = new MapCommandBroker({
     defaultLayers,
     store,
-    managedAccess: CONTROL ? new ManagedViewerAccess((keyId,spaceId) =>
-      introspectControlKey(CONTROL, 'openlayers', keyId, spaceId)) : undefined,
-    timeoutMs: COMMAND_TIMEOUT_MS,
-    requireViewerTicket: Boolean(AUTH_TOKEN),
-    allowedOrigins: [...new Set(VIEWER_ALLOWED_ORIGINS)],
+    managedAccess: control ? new ManagedViewerAccess((keyId,spaceId) =>
+      introspectControlKey(control, 'openlayers', keyId, spaceId)) : undefined,
+    timeoutMs: commandTimeoutMs,
+    requireViewerTicket: Boolean(authToken),
+    allowedOrigins: allowedOrigins ?? [viewerUrl.origin,
+      new URL(`${viewerUrl.protocol}//localhost:${viewerPort}`).origin,
+      new URL(`${viewerUrl.protocol}//127.0.0.1:${viewerPort}`).origin],
   })
+  const createMcpServer = (sessionId = defaultSessionId, grant?: ViewerGrant) =>
+    createMapMcpServer(broker, sessionId, viewerUrl.origin, grant)
   // SDK factories run asynchronously for both protocol versions. Never trust a
   // client header (or fall back to a default) for this verified routing value.
   const requestSession = new AsyncLocalStorage<{sessionId:string; grant:ViewerGrant | undefined}>()
   const mcpHandler = createMcpHandler(() => {
     const scope = requestSession.getStore()
     if (!scope) throw new Error('No authenticated request scope')
-    return createMapMcpServer(broker, scope.sessionId, scope.grant)
+    return createMcpServer(scope.sessionId, scope.grant)
   }, {
     legacy: 'stateless',
     onerror: error => console.error(`[openlayers-mcp] MCP HTTP error: ${error.message}`),
@@ -202,23 +207,23 @@ export async function startRuntime(options: { port?: number; statePath?: string 
     const authorization = request.headers.authorization
     const credential = /^Bearer ([^\s,]+)$/i.exec(authorization ?? '')?.[1]
     const managed = credential !== undefined && isControlKey(credential)
-    const legacyAllowed = AUTH_TOKEN
-      ? authorization === `Bearer ${AUTH_TOKEN}`
+    const legacyAllowed = authToken
+      ? authorization === `Bearer ${authToken}`
       : authorization === undefined
-    if (managed ? !CONTROL : !legacyAllowed) {
+    if (managed ? !control : !legacyAllowed) {
       sendJson(response, 401, { error: 'Unauthorized' })
       return
     }
     const ids = url.searchParams.getAll('sessionId')
-    const external = ids[0] ?? DEFAULT_SESSION_ID
+    const external = ids[0] ?? defaultSessionId
     if (ids.length > 1 || (managed && ids.length !== 1) || !isValidSessionId(external) || isControlSessionId(external)) {
       sendJson(response, 400, { error: 'Invalid or missing sessionId' })
       return
     }
     let internal = external
     let grant: ViewerGrant | undefined
-    if (managed && CONTROL) {
-      grant = await authorizeControlKey(CONTROL, 'openlayers', credential)
+    if (managed && control) {
+      grant = await authorizeControlKey(control, 'openlayers', credential)
       internal = scopedSessionId('openlayers', grant.spaceId, external)
     }
     // Pass a minimal SDK request instead of forwarding credentials or changing
@@ -232,11 +237,11 @@ export async function startRuntime(options: { port?: number; statePath?: string 
   }
 
   let inFlightRequests = 0
-  const server = createServer((request, response) => {
+  server.on('request', (request, response) => {
     const url = new URL(request.url ?? '/', 'http://localhost')
     if (request.method === 'GET' && url.pathname === '/api/control/v1/status') {
-      if (!CONTROL) return sendJson(response, 404, { error: 'Not found' })
-      if (!isAdapterAuthorized(CONTROL, request.headers.authorization)) {
+      if (!control) return sendJson(response, 404, { error: 'Not found' })
+      if (!isAdapterAuthorized(control, request.headers.authorization)) {
         return sendJson(response, 401, { error: 'Unauthorized' })
       }
       return sendJson(response, 200, { product: 'openlayers', ...broker.getConnectionCounts() })
@@ -248,7 +253,7 @@ export async function startRuntime(options: { port?: number; statePath?: string 
         version: '0.1.0',
         engine: 'openlayers',
         protocolVersion: 1,
-        defaultSessionId: DEFAULT_SESSION_ID,
+        defaultSessionId,
         viewers: broker.getViewerStatuses().filter(viewer => !isControlSessionId(viewer.sessionId)),
       })
       return
@@ -262,8 +267,8 @@ export async function startRuntime(options: { port?: number; statePath?: string 
       })
       return
     }
-    if (SERVE_VIEWER && request.method && !url.pathname.startsWith('/api/')) {
-      void serveViewerAsset(request, response, url.pathname)
+    if (serveViewer && request.method && !url.pathname.startsWith('/api/')) {
+      void serveViewerAsset(request, response, url.pathname, viewerDist, defaultLayersPath)
         .catch(error => {
           console.error(`[openlayers-mcp] Viewer asset error: ${error instanceof Error ? error.message : String(error)}`)
           if (!response.headersSent) sendJson(response, 500, { error: 'Viewer asset error' })
@@ -274,35 +279,26 @@ export async function startRuntime(options: { port?: number; statePath?: string 
   })
 
   broker.attach(server)
-  try {
-    server.listen(listenPort, HOST)
-    await once(server, 'listening')
-  } catch (error) {
-    await broker.close()
-    store?.close()
-    throw error
-  }
   // Stateless HTTP creates no retained MCP transport sessions. A Viewer is not an MCP session.
-  const stopHeartbeat = createRuntimeHeartbeat(CONTROL, 'openlayers', () => ({
+  const stopHeartbeat = createRuntimeHeartbeat(control, 'openlayers', () => ({
     mcpSessions:0, inFlightRequests, ...broker.getConnectionCounts(),
   }))
-  const address = server.address()
-  if (!address || typeof address === 'string') throw new Error('Expected a TCP listener')
-  const originHost = HOST.includes(':') && !HOST.startsWith('[') ? `[${HOST}]` : HOST
-  const origin = `http://${originHost}:${address.port}`
   console.error(`[openlayers-mcp] Runtime listening at ${origin}`)
   console.error(`[openlayers-mcp] MCP endpoint: ${origin}/mcp`)
-  if (SERVE_VIEWER) console.error(`[openlayers-mcp] Viewer: ${origin}/`)
+  if (serveViewer) console.error(`[openlayers-mcp] Viewer: ${origin}/`)
 
+  let stopping: Promise<void> | undefined
+  async function close() {
+    stopHeartbeat()
+    const stopped = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    try { await Promise.all([broker.close(), stopped]) } finally { store?.close() }
+  }
   return {
     origin,
     broker,
-    defaultSessionId: DEFAULT_SESSION_ID,
-    async close() {
-      stopHeartbeat()
-      const stopped = new Promise<void>(resolve => server.close(() => resolve()))
-      try { await broker.close(); await stopped } finally { store?.close() }
-    },
+    defaultSessionId,
+    createMcpServer,
+    close: () => stopping ??= close(),
   }
 }
 

@@ -41,17 +41,10 @@ function resultText(value: unknown): string {
 export function createMapMcpServer(
   broker: MapCommandBroker,
   sessionId: string,
+  viewerOrigin: string,
   grant?: ViewerGrant,
 ): McpServer {
   if (!isValidSessionId(sessionId)) throw new TypeError('Invalid map session ID')
-  const defaultViewerOrigin = process.env.NODE_ENV === 'production'
-    ? `http://127.0.0.1:${process.env.OPENLAYERS_RUNTIME_PORT ?? 9110}`
-    : 'http://127.0.0.1:5180'
-  const viewerUrlConfig = new URL(process.env.OPENLAYERS_VIEWER_ORIGIN ?? defaultViewerOrigin)
-  if (!['http:', 'https:'].includes(viewerUrlConfig.protocol)) {
-    throw new Error('OPENLAYERS_VIEWER_ORIGIN must use http or https')
-  }
-  const viewerOrigin = viewerUrlConfig.origin
   const viewerUrl = new URL('/', viewerOrigin)
   viewerUrl.searchParams.set('sessionId', sessionId)
   const appResourceUri = 'ui://openlayers/map-viewer'

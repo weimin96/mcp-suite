@@ -1,0 +1,115 @@
+import { randomUUID } from 'node:crypto'
+import {
+  isSpatialAnalysisTool, MCP_LAYER_EXPORT_BYTES, needsSavedSession,
+  type AnalysisWorkflowTool, type MapToolName,
+} from '@openlayers-mcp/contracts'
+import { diagnoseTopology, prepareSpatialResult, runSpatialAnalysis } from '@openlayers-mcp/core'
+import type { ReviewTool } from '../../../packages/local-review/src/ledger.js'
+import type { SessionStore } from './session-store.js'
+
+export type ViewerEdit = { id: string; baseRevision: number } & (
+  | { type: 'session_commit'; snapshot: unknown }
+  | { type: 'session_history'; direction: 'undo' | 'redo' }
+)
+type CommandOutcome = { handled: true; data: unknown } | { handled: false }
+
+function useStore<T>(store: SessionStore | undefined, call: (store: SessionStore) => T): T {
+  if (!store) throw new Error('Session persistence is not enabled')
+  try { return call(store) } catch (error) {
+    // Preserve actionable domain errors without returning driver messages or paths.
+    if (error instanceof Error && 'code' in error &&
+      ['INVALID_REVIEW', 'INVALID_SNAPSHOT', 'INVALID_COMMIT', 'INVALID_QUERY', 'REVISION_CONFLICT', 'COMMIT_ID_REUSE', 'NO_HISTORY'].includes(String(error.code))) throw error
+    throw new Error('Session storage unavailable')
+  }
+}
+
+/** Application operations on the committed map. Live viewport work stays in the Viewer. */
+export class SessionApplication {
+  constructor(
+    private readonly store: SessionStore | undefined,
+    private readonly projectionChanged: (sessionId: string, via: 'mcp' | 'viewer') => void,
+  ) {}
+
+  get durable(): boolean { return this.store !== undefined }
+
+  status(sessionId: string) {
+    return this.store ? useStore(this.store, store => store.status(sessionId)) : undefined
+  }
+
+  load(sessionId: string) {
+    return useStore(this.store, store => store.load(sessionId))
+  }
+
+  execute(sessionId: string, action: MapToolName, params: Record<string, unknown>): CommandOutcome {
+    const respond = (data: unknown): CommandOutcome => ({ handled: true, data })
+    if (action === 'validate_feature_topology') return respond(diagnoseTopology(params.geometry))
+    const store = this.store
+    if (!store) {
+      if (needsSavedSession(action)) throw new Error('This tool requires SQLite session persistence')
+      return { handled: false }
+    }
+    if (action === 'query_saved_features') return respond(useStore(store, s => s.querySavedFeatures(sessionId, params)))
+    if (action === 'aggregate_saved_features') return respond(useStore(store, s => s.aggregateSavedFeatures(sessionId, params)))
+    if (action === 'save_analysis_layer') {
+      const { snapshot, revision } = this.load(sessionId)
+      const result = prepareSpatialResult(snapshot, revision, params)
+      if (!result.snapshot) return respond(result.outcome)
+      const committed = useStore(store, s => s.commit(sessionId, revision, 'analysis-' + randomUUID(), result.snapshot))
+      this.projectionChanged(sessionId, 'mcp')
+      return respond({ ...result.outcome, revision: committed.revision })
+    }
+
+    if (action !== 'list_layers' && action !== 'export_layer_geojson' && !isSpatialAnalysisTool(action)) return { handled: false }
+    const layers = this.load(sessionId).snapshot?.layers ?? []
+    if (action === 'list_layers') return respond(layers.map(({ id, name, type, visible, data, opacity, sourceId, style }) => ({
+      id, name, type, visible, featureCount: type === 'remote-vector' ? null : data.features.length,
+      ...(type === 'remote-vector' ? { viewport: { state: 'unavailable', count: null } } : {}),
+      ...(opacity === undefined ? {} : { opacity }), ...(sourceId === undefined ? {} : { sourceId }),
+      ...(style.fieldStyle === undefined ? {} : { fieldStyle: style.fieldStyle }),
+    })))
+    if (isSpatialAnalysisTool(action)) return respond(runSpatialAnalysis(action, params, id => {
+      const layer = layers.find(row => row.id === id)
+      if (layer?.type === 'remote-vector') throw new Error('Remote WFS features are not stored; analysis requires a complete local vector layer')
+      if (layer?.type === 'raster') throw new Error('Spatial analysis requires a vector layer')
+      return layer?.data
+    }))
+    const layer = layers.find(row => row.id === params.id)
+    if (!layer) throw new Error('Layer not found: ' + params.id)
+    if (layer.type === 'remote-vector') throw new Error('Cannot export an entire remote WFS layer: only the current viewport is loaded in the Viewer')
+    if (layer.type === 'raster') throw new Error('GeoJSON export requires a vector layer')
+    if (Buffer.byteLength(JSON.stringify(layer.data)) > MCP_LAYER_EXPORT_BYTES) throw new Error('Layer export exceeds the 1 MiB MCP limit; use Viewer download')
+    return respond(layer.data)
+  }
+
+  applyViewerEdit(sessionId: string, edit: ViewerEdit) {
+    return useStore(this.store, store => {
+      const outcome = edit.type === 'session_commit'
+        ? store.commit(sessionId, edit.baseRevision, edit.id, edit.snapshot)
+        : store.moveHistory(sessionId, edit.baseRevision, edit.id, edit.direction)
+      // An ordinary local commit is already displayed. History and stale replays
+      // still need the current projection, after the Viewer receives its receipt.
+      const syncRequired = edit.type === 'session_history' || (outcome.replayed && store.status(sessionId).revision !== outcome.revision)
+      return { ...outcome, syncRequired }
+    })
+  }
+
+  moveHistory(sessionId: string, direction: 'undo' | 'redo', expectedRevision?: number, operationId?: string) {
+    const result = useStore(this.store, store => store.moveHistory(sessionId, expectedRevision ?? store.status(sessionId).revision,
+      operationId ?? randomUUID(), direction))
+    if (!result.replayed) this.projectionChanged(sessionId, 'mcp')
+    return result
+  }
+
+  review(sessionId: string, tool: ReviewTool, params: unknown, via: 'viewer' | 'mcp') {
+    const data = useStore(this.store, store => store.review(sessionId, tool, params, via)) as Record<string, unknown>
+    if (tool === 'transition_edit_review' && data.replayed !== true && (data.status === 'approved' || data.status === 'reverted')) {
+      this.projectionChanged(sessionId, via)
+    }
+    return data
+  }
+
+  analysisWorkflow(sessionId: string, action: AnalysisWorkflowTool, params: unknown) {
+    if (!this.store) throw new Error('Analysis workflows require SQLite persistence')
+    return this.store.analysisWorkflow(sessionId, action, params)
+  }
+}

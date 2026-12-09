@@ -171,7 +171,7 @@ describe('durable sessions over a ticketed Viewer WebSocket', () => {
     finally { db.close() }
     const result = expect(broker.send(c.sid,'add_marker',{})).rejects.toThrow('Session storage unavailable')
     const cmd = await c.next()
-    c.send({type:'session_commit',id:cmd.id,baseRevision:0,snapshot:scene})
+    c.send({type:'session_commit',id:cmd.id,baseRevision:0,snapshot:scene,commandResult:{data:{layerId:'sites'}}})
     expect(await c.next()).toMatchObject({type:'session_commit_result',success:false,error:'Session storage unavailable',revision:0})
     expect(await c.next()).toMatchObject({type:'session_sync',snapshot:null,revision:0})
     await result
@@ -185,6 +185,19 @@ describe('durable sessions over a ticketed Viewer WebSocket', () => {
     expect(await c.next()).toMatchObject({success:true,revision:1})
     c.socket.close()
     await result
+    await expect(broker.send(c.sid,'export_layer_geojson',{id:'sites'})).resolves.toEqual(scene.layers[0]!.data)
+  })
+  it('settles an MCP mutation with the same message that commits it', async () => {
+    const c = await connect(); await hydrate(c)
+    const data = {layerId:'sites',featureCount:1}
+    const result = expect(broker.send(c.sid,'add_geojson_layer',{})).resolves.toEqual(data)
+    const cmd = await c.next()
+    c.send({type:'session_commit',id:cmd.id,baseRevision:0,snapshot:scene,commandResult:{data}})
+    expect(await c.next()).toMatchObject({type:'session_commit_result',success:true,revision:1})
+    c.socket.close(); await once(c.socket,'close')
+    await result
+    expect(cmd).toMatchObject({commitResult:true})
+    const fresh = await connect(); await hydrate(fresh,1)
     await expect(broker.send(c.sid,'export_layer_geojson',{id:'sites'})).resolves.toEqual(scene.layers[0]!.data)
   })
   it('replays local edit receipts without duplicating writes, rejects stale edits and hydrates a replacement from disk', async () => {

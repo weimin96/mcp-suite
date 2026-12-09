@@ -24,16 +24,17 @@ describe('Viewer persistence channel',()=>{
     h.sync()
     expect(h.packets).toEqual([{type:'session_hydrated',revision:0}])
     let finished=false
-    const first=h.channel.run(async()=>{h.set(13);await h.channel.persist('mcp-first');finished=true})
-    const next=h.channel.run(async()=>{h.set(14);await h.channel.persist('local-second')})
+    const first=h.channel.mutate('mcp-first',()=>{h.set(13);return {zoom:13}},true).then(data=>{finished=true;return data})
+    const next=h.channel.mutate('local-second',()=>h.set(14))
     await tick()
     expect(finished).toBe(false);expect(h.zoom()).toBe(13)
-    expect(h.packets.at(-1)).toMatchObject({id:'mcp-first',baseRevision:0,snapshot:make(13)})
+    expect(h.packets.at(-1)).toMatchObject({id:'mcp-first',baseRevision:0,snapshot:make(13),commandResult:{data:{zoom:13}}})
     h.channel.receive({type:'session_commit_result',id:'other',success:true,revision:8})
     await tick();expect(finished).toBe(false)
     h.channel.receive({type:'session_commit_result',id:'mcp-first',success:true,revision:1,canUndo:true})
-    await first;await tick()
+    await expect(first).resolves.toEqual({zoom:13});await tick()
     expect(h.packets.at(-1)).toMatchObject({id:'local-second',baseRevision:1,snapshot:make(14)})
+    expect(h.packets.at(-1)).not.toHaveProperty('commandResult')
     h.channel.receive({type:'session_commit_result',id:'local-second',success:true,revision:2})
     await next
     await h.channel.saveGesture()
@@ -41,7 +42,7 @@ describe('Viewer persistence channel',()=>{
   })
   it('rolls back optimistic edits on rejection, fences queued edits and hydrates without feedback',async()=>{
     const h=harness();h.sync(4,make(10))
-    const first=h.channel.run(async()=>{h.set(12);await h.channel.persist('local-1')})
+    const first=h.channel.mutate('local-1',()=>h.set(12))
     const firstCheck=expect(first).rejects.toThrow('conflict')
     const nextCheck=expect(h.channel.run(()=>h.set(13))).rejects.toThrow()
     await tick()
@@ -54,7 +55,7 @@ describe('Viewer persistence channel',()=>{
   })
   it('never replays an uncertain commit after a disconnect or allows a stale success',async()=>{
     const h=harness();h.sync(3,make(7))
-    const pending=h.channel.run(async()=>{h.set(11);await h.channel.persist('local-2')})
+    const pending=h.channel.mutate('local-2',()=>h.set(11))
     const checked=expect(pending).rejects.toThrow()
     await tick();h.channel.disconnect();await checked
     expect(h.zoom()).toBe(7)
@@ -64,6 +65,16 @@ describe('Viewer persistence channel',()=>{
     await h.channel.saveGesture()
     expect(h.zoom()).toBe(11)
     expect(h.packets.filter(p=>p.type==='session_commit')).toHaveLength(1)
+  })
+  it('cannot submit a previously started local edit after a new projection is hydrated',async()=>{
+    const h=harness();h.sync(3,make(7))
+    let resolve!: () => void
+    const gate=new Promise<void>(done=>{resolve=done})
+    const pending=h.channel.mutate('local-3',async()=>{h.set(11);await gate})
+    const checked=expect(pending).rejects.toThrow('会话已重新同步')
+    await tick();h.sync(4,make(8));resolve();await checked
+    expect(h.zoom()).toBe(8)
+    expect(h.packets).toEqual([{type:'session_hydrated',revision:3},{type:'session_hydrated',revision:4}])
   })
   it('keeps undo blocked until canonical hydration; does not write an undo snapshot back',async()=>{
     const h=harness();h.sync(5,make(17))
@@ -76,7 +87,7 @@ describe('Viewer persistence channel',()=>{
   })
   it('does not clear or persist an ephemeral scene on connect',async()=>{
     const h=harness();h.set(14);h.sync(0,null,false)
-    await h.channel.run(async()=>{h.set(12);await h.channel.persist('test')})
+    await h.channel.mutate('test',()=>h.set(12))
     await h.channel.saveGesture()
     expect(h.zoom()).toBe(12);expect(h.restores()).toBe(0);expect(h.packets).toEqual([])
   })
