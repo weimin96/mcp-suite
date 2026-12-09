@@ -2,7 +2,7 @@ import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
 import {closeSync,existsSync,fsyncSync,mkdirSync,openSync,readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,resolve} from 'node:path';
 
-import {controlProducts,type ControlProduct} from '@modra/shared';
+import {controlProducts,type ControlProduct} from '@mcp-suite/control-contracts';
 const validGrants=(value:unknown):value is ControlProduct[]=>Array.isArray(value)&&
   value.length>0&&value.length<=controlProducts.length&&new Set(value).size===value.length&&
   value.every(grant=>controlProducts.includes(grant));

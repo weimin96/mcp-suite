@@ -1,4 +1,4 @@
-import { VIEWER_REPLACED_CLOSE_CODE } from './vendor/map-connection-policy.js'
+import { VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/browser'
 
 /** Embedded Viewer runtime: connection section. */
 export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------

@@ -1,12 +1,11 @@
 import {test, before, after} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
-import {mkdtemp, mkdir, writeFile, readFile, rm} from 'node:fs/promises'
+import {mkdtemp, writeFile, readFile, rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {pathToFileURL,fileURLToPath} from 'node:url'
 import {stripTypeScriptTypes} from 'node:module'
-import {execFileSync,spawnSync} from 'node:child_process'
 const root = fileURLToPath(new URL('../',import.meta.url))
 let dir, lib, server, url, other, otherUrl, observed, redirected=0
 const key='mcpctl_test_key'
@@ -22,10 +21,16 @@ before(async()=>{
   lib=await import(pathToFileURL(join(dir,'mcp-map-connection.js')))
   other=createServer((_req,res)=>{redirected++;res.end('{}')})
   await new Promise(r=>other.listen(0,'127.0.0.1',r));otherUrl='http://127.0.0.1:'+other.address().port
-  server=createServer(async(req,res)=>{
-    let body='';for await(const b of req)body+=b
-    observed={path:req.url,auth:req.headers.authorization,method:req.method,body:JSON.parse(body)}
-    reply(res)
+  server=createServer((req,res)=>{
+    void (async()=>{
+      let body='';for await(const b of req)body+=b
+      let parsed
+      try { parsed=JSON.parse(body) } catch {
+        res.statusCode=400;res.end();return
+      }
+      observed={path:req.url,auth:req.headers.authorization,method:req.method,body:parsed}
+      reply(res)
+    })().catch(()=>{ if(!res.destroyed&&!res.writableEnded){res.statusCode=500;res.end()} })
   })
   await new Promise(r=>server.listen(0,'127.0.0.1',r));url='http://127.0.0.1:'+server.address().port+'/base'
 })
@@ -99,16 +104,11 @@ test('ACK with matching connection required; duplicates, capacity, race, timeout
   const timeout=p.request('slow',b,8,()=>{},()=>new Error('expected timeout'));await assert.rejects(timeout,/expected timeout/);assert.equal(p.size,0)
   assert.equal(lib.shouldReconnectViewer(4001),false);assert.equal(lib.shouldReconnectViewer(1008),false);assert.equal(lib.shouldReconnectViewer(1006),true)
 })
-test('snapshots standalone: deterministic sync, browser only, detect drift, refuse handwritten replacement',async()=>{
-  const vendor=join(dir,'standalone','vendor');const cli=join(root,'scripts/sync-consumer.mjs')
-  const run=(...args)=>execFileSync(process.execPath,[cli,...args],{encoding:'utf8'})
-  run(vendor);run('--check',vendor)
-  const src=await readFile(join(vendor,'mcp-map-connection.ts'),'utf8');assert.match(src,/^\/\/ GENERATED from @local/)
-  await writeFile(join(vendor,'mcp-map-connection.ts'),src+'// drift\n')
-  assert.notEqual(spawnSync(process.execPath,[cli,'--check',vendor]).status,0)
-  run(vendor);assert.equal(await readFile(join(vendor,'mcp-map-connection.ts'),'utf8'),src)
-  const browser=join(dir,'viewer-vendor');await mkdir(browser);run('--browser',browser);await assert.rejects(readFile(join(browser,'mcp-map-connection.ts')))
-  await writeFile(join(browser,'map-connection-policy.ts'),'// mine')
-  assert.notEqual(spawnSync(process.execPath,[cli,'--browser',browser]).status,0)
-  assert.equal(await readFile(join(browser,'map-connection-policy.ts'),'utf8'),'// mine')
+test('browser entrypoint stays free of Node runtime dependencies',async()=>{
+  const browser=await readFile(join(root,'src','map-connection-policy.ts'),'utf8')
+  assert.match(browser,/VIEWER_REPLACED_CLOSE_CODE/)
+  assert.match(browser,/shouldReconnectViewer/)
+  assert.doesNotMatch(browser,/from ['\"]node:/)
+  const server=await readFile(join(root,'src','mcp-map-connection.ts'),'utf8')
+  assert.match(server,/from ['\"]node:crypto['\"]/)
 })

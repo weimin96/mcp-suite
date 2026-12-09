@@ -15,7 +15,7 @@ import { createMapMcpServer } from './mcp-server.js'
 import {
   authorizeControlKey, ControlError, isAdapterAuthorized, isControlKey,
   isControlSessionId, readControlConfig, scopedSessionId,
-} from './vendor/mcp-map-connection.js'
+} from '@mcp-suite/map-connection/server'
 
 loadDotEnv({ path: fileURLToPath(new URL('../../../.env', import.meta.url)) })
 

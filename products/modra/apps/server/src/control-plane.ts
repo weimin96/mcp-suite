@@ -1,5 +1,5 @@
 import {createHash,timingSafeEqual} from 'node:crypto';
-import type {MapProduct,RuntimeSummary} from '@modra/shared';
+import type {MapProduct,RuntimeSummary} from '@mcp-suite/control-contracts';
 import type {ApiKeyRepository} from './api-keys.js';
 
 const mapProducts=['cesium','openlayers'] as const;

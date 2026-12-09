@@ -1,7 +1,7 @@
 import {useCallback,useEffect,useState,type FormEvent} from 'react';
 import {ArrowLeft,Check,Copy,KeyRound,Plus,RefreshCw,Settings2,ShieldCheck,Trash2} from 'lucide-react';
 import {api,type ApiKeyInfo} from './api';
-import {controlProducts,type ControlProduct} from '@modra/shared';
+import {controlProducts,type ControlProduct} from '@mcp-suite/control-contracts';
 import './control-plane.css';
 const labels:Record<ControlProduct,string>={modra:'Modra',cesium:'Cesium',openlayers:'OpenLayers'};
 function GrantFields({value,onChange,disabled}:{value:ControlProduct[];onChange:(next:ControlProduct[])=>void;disabled:boolean}){

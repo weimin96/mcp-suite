@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -54,7 +55,7 @@ async function waitForHttp(url: string, process: ChildProcessWithoutNullStreams)
 }
 
 async function startRuntime(stateDir: string, wsPort: number, mcpPort: number) {
-  const cli = resolve('node_modules/tsx/dist/cli.mjs')
+  const cli = createRequire(import.meta.url).resolve('tsx/cli')
   const child = spawn(process.execPath, [
     cli,
     'packages/cesium-mcp-runtime/src/cli.ts',

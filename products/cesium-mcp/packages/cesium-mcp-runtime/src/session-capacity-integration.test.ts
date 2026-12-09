@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
 import { resolve } from 'node:path'
 
@@ -76,7 +77,7 @@ describe('Runtime map-session capacity', () => {
   it('rejects a second distinct Viewer session at handshake without crashing', async () => {
     const wsPort = await freePort()
     const mcpPort = await freePort()
-    const cli = resolve('node_modules/tsx/dist/cli.mjs')
+    const cli = createRequire(import.meta.url).resolve('tsx/cli')
     const child = spawn(process.execPath, [
       cli,
       'packages/cesium-mcp-runtime/src/cli.ts',

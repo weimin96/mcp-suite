@@ -5,8 +5,9 @@ An AI-agent-facing 2D GIS MCP service backed by OpenLayers.
 ## Development
 
 ```bash
+cd ../../
 npm install
-npm run dev
+npm run dev:openlayers
 ```
 
 - Runtime health: `http://127.0.0.1:9110/api/status`
@@ -29,18 +30,18 @@ Map routing is scoped by product, customer space, and the requested session name
 ## MCP over stdio
 
 ```bash
-./node_modules/.bin/tsx apps/runtime/src/stdio.ts
+npm run mcp:stdio:openlayers
 ```
 
 The stdio process also starts the local Runtime HTTP/WebSocket endpoint used by the browser Viewer. Logs are written to stderr; stdout is reserved for MCP messages.
 
-For an MCP client using stdio, configure the command as the absolute path to `node_modules/.bin/tsx` and pass the absolute path to `apps/runtime/src/stdio.ts` as its argument. Do not launch the stdio process and `npm run dev` simultaneously on the same Runtime port. For HTTP clients, use `http://127.0.0.1:9110/mcp?sessionId=default` while `npm run dev` is running.
+For an MCP client using stdio, configure the command as the absolute path to the Monorepo root `node_modules/.bin/tsx` and pass the absolute path to `products/openlayers-mcp/apps/runtime/src/stdio.ts` as its argument. Do not launch the stdio process and `npm run dev` simultaneously on the same Runtime port. For HTTP clients, use `http://127.0.0.1:9110/mcp?sessionId=default` while `npm run dev` is running.
 
 ## Production build
 
 ```bash
 npm install
-npm run build
+npm run build:openlayers
 npm run start -w @openlayers-mcp/runtime
 ```
 

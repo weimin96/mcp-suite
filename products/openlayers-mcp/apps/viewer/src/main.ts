@@ -2,7 +2,7 @@ import './style.css'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
 import { isMapToolName, type MapLayerSummary } from '@openlayers-mcp/contracts'
-import { shouldReconnectViewer, VIEWER_REPLACED_CLOSE_CODE } from './vendor/map-connection-policy.js'
+import { shouldReconnectViewer, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/browser'
 
 declare const __OPENLAYERS_RUNTIME_ORIGIN__: string
 

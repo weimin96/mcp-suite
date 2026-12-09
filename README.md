@@ -23,4 +23,12 @@
 
 ## 开发
 
-在根目录安装依赖后，使用 `npm run build:modra`、`npm run build:cesium`、`npm run build:openlayers` 分别构建。根目录统一维护 `package-lock.json`。
+在根目录执行 `npm install` 后，使用以下命令独立开发、构建和验收：
+
+| 产品 | 开发 | 构建 | 测试 | 类型检查 |
+|---|---|---|---|---|
+| Modra | `npm run dev:modra` | `npm run build:modra` | `npm run test:modra` | `npm run typecheck:modra` |
+| Cesium MCP | `npm run dev:cesium` | `npm run build:cesium` | `npm run test:cesium` | `npm run typecheck:cesium` |
+| OpenLayers MCP | `npm run dev:openlayers` | `npm run build:openlayers` | `npm run test:openlayers` | `npm run typecheck:openlayers` |
+
+根目录统一维护唯一 `package-lock.json`。产品构建脚本只构建自身及其公共包依赖，不触发其他产品构建。

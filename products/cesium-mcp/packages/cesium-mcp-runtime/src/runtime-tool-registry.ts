@@ -1,5 +1,5 @@
 import { controlContext } from './map-control.js'
-import { isControlSessionId } from './vendor/mcp-map-connection.js'
+import { isControlSessionId } from '@mcp-suite/map-connection/server'
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server'
 import { McpServer } from '@modelcontextprotocol/server'
 import type {
