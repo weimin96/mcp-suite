@@ -1,4 +1,5 @@
 import './style.css'
+import {mountViewportInspector,viewportLabel} from './viewport-inspector'
 import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
 import {editingMessage,topologyIssue} from './topology-message'
 import {loadBusinessLayerCatalog,mountBusinessLayerPanel} from './business-layer-panel'
@@ -48,11 +49,15 @@ const adapter = new OpenLayersMapAdapter({
   onEvent: handleMapEvent,
 })
 
+const inspector=mountViewportInspector((layerId,featureId,name)=>downloadFeatures(adapter.exportSelection(layerId,[featureId]),name+'-视窗所选'))
+let layerFrame=0
+function deferLayerRender(){if(!layerFrame)layerFrame=requestAnimationFrame(()=>{layerFrame=0;void renderLayers()})}
 const undoButton = $<HTMLButtonElement>('undo-edit'), redoButton = $<HTMLButtonElement>('redo-edit')
 const session = new SessionChannel({
   snapshot: () => adapter.snapshot(),
   view: () => adapter.getMapState(),
   restore: snapshot => {
+    inspector.close()
     adapter.restore(snapshot)
     activeMode = 'none'
     document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item.getAttribute('data-mode') === 'none'))
@@ -67,6 +72,8 @@ const session = new SessionChannel({
   changed: () => {
     // Prevent gestures from mutating a partly restored scene or optimistic edits
     // from leaking into a concurrent MCP command's snapshot.
+    adapter.setViewportSessionActive(session.ready)
+    if(!session.ready)inspector.close()
     const locked = !session.ready || session.busy
     document.querySelector('main')!.inert = locked
     document.querySelector<HTMLElement>('.toolbar')!.inert = locked
@@ -113,6 +120,10 @@ function setConnection(connected: boolean, label: string): void {
 }
 
 function handleMapEvent(event: MapViewerEvent): void {
+  if(event.type==='viewport:changed'){inspector.invalidated(String(event.data));deferLayerRender();return}
+  if(event.type==='viewport:selected'){
+    inspector.show(event.data as Parameters<typeof inspector.show>[0]);return
+  }
   if (event.type === 'map:state' || event.type === 'map:ready') {
     const state = event.data as { center: [number, number]; zoom: number } | undefined
     if (state) {
@@ -204,7 +215,17 @@ async function renderLayers(): Promise<void> {
     })
     label.append(checkbox, name)
     row.append(label,count)
-    if(layer.type!=='raster'){
+    if(layer.type==='remote-vector'){
+      row.classList.add('viewport-row')
+      count.textContent='WFS · 只读'
+      const note=document.createElement('small');note.className='layer-viewport-status';note.setAttribute('role','status')
+      note.textContent=viewportLabel(layer.viewport)
+      row.append(note)
+      if(layer.viewport?.state==='error'){
+        const retry=document.createElement('button');retry.type='button';retry.textContent='重试'
+        retry.onclick=()=>adapter.refreshViewport(layer.id);row.append(retry)
+      }
+    }else if(layer.type!=='raster'){
       const table=document.createElement('button');table.type='button';table.className='layer-download';table.textContent='属性'
       table.setAttribute('aria-label','属性表 '+layer.name);table.onclick=()=>workflow.open(layer.id)
       row.append(table,download)
@@ -426,6 +447,7 @@ void loadBusinessLayerCatalog().then(v=>adapter.configureBusinessSources(v)).cat
 window.addEventListener('beforeunload', () => {
   defaultTree.disconnect()
   if (reconnectTimer) window.clearTimeout(reconnectTimer)
+  if(layerFrame)cancelAnimationFrame(layerFrame)
   adapter.dispose()
   socket?.close(1000, 'Viewer closed')
 })

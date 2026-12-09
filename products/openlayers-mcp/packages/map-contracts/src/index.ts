@@ -12,6 +12,7 @@ export * from './spatial-result.js'
 export * from './p6-editing.js'
 export * from './feature-workflow.js'
 export * from './business-layer.js'
+export * from './remote-vector.js'
 export * from './spatial-analysis.js'
 
 export const coordinateSchema = z.tuple([
@@ -120,9 +121,12 @@ export interface MapCommandResult<T = unknown> {
 export interface MapLayerSummary {
   id: string
   name: string
-  type: 'marker' | 'line' | 'polygon' | 'geojson' | 'drawing' | 'raster'
+  type: 'marker' | 'line' | 'polygon' | 'geojson' | 'drawing' | 'raster' | 'remote-vector'
   visible: boolean
-  featureCount: number
+  /** Null when the complete dataset is not held locally (remote vector references). */
+  featureCount: number | null
+  /** Ephemeral Viewer cache only, never serialized in a committed document. */
+  viewport?: {state:'idle'|'loading'|'ready'|'partial'|'error'|'unavailable';count:number|null;detail?:string}
   opacity?: number
   /** Opaque public catalog identifier, not a request URL or credential. */
   sourceId?: string

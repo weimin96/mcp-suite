@@ -24,8 +24,8 @@ const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   add_polyline: 'Draw a line from WGS84 longitude/latitude coordinate pairs.',
   add_polygon: 'Draw a polygon from closed WGS84 coordinate rings.',
   add_geojson_layer: 'Load a GeoJSON FeatureCollection as a managed vector layer.',
-  export_layer_geojson: 'Export one entire managed vector layer by stable ID as a WGS84 GeoJSON FeatureCollection, including hidden and off-screen features. Limited to 1 MiB; use the Viewer download for larger layers.',
-  list_layers: 'List managed vector and raster layers in bottom-to-top order, including visibility, feature counts and configured presentation metadata.',
+  export_layer_geojson: 'Export one entire local vector layer by stable ID as a WGS84 GeoJSON FeatureCollection, including hidden and off-screen features. Limited to 1 MiB; use the Viewer download for larger local layers. Remote WFS layers do not support complete export.',
+  list_layers: 'List managed layers in bottom-to-top order. Remote WFS layers have unknown dataset size (featureCount is null); in SQLite mode the saved catalog reference contains no live viewport count.',
   set_layer_visibility: 'Show or hide a managed map layer.',
   remove_layer: 'Remove a managed map layer by its stable layer ID.',
   select_by_area: 'Find loaded vector features intersecting a WGS84 bounding box.',
@@ -65,6 +65,7 @@ export function createMapMcpServer(
       'Use get_runtime_status for the committed map revision, list_layers for stable layer IDs, and get_map_state for a connected Viewer’s camera and WGS84 bounds.',
       'Use add_marker, add_polyline, add_polygon, and add_geojson_layer to create map content.',
       'Layer IDs returned by creation tools are stable identifiers for subsequent visibility and removal operations.',
+      'For an approved WFS source use list_business_sources then add_business_layer by sourceId. Only the connected Viewer fetches its viewport. Use query_viewport_features and get_feature to inspect loaded rows; remote layers cannot be edited, queried offline, spatially analyzed or exported as complete datasets.',
       broker.durable
         ? 'Use query_saved_features for paged committed rows and aggregate_saved_features for numeric summaries; pass a WGS84 bbox to limit either operation to a viewport. This does not stream or change the Viewer snapshot. These, list_layers, whole-layer export, spatial analysis, save_analysis_layer and history work offline on the committed SQLite session. Live feature edits and batch previews/applications require an open, hydrated Viewer. validate_feature_topology only needs the submitted geometry.'
         : 'Interactive map tools require the selected Viewer to be open and connected. validate_feature_topology can check supplied geometry without a Viewer. Committed-data queries, materialized results and undoable batch apply are available only in SQLite mode.',

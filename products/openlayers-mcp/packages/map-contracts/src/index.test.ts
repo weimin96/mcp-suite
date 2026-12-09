@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isMapToolName, mapToolSchemas } from './index.js'
+import { businessCatalogSchema, isMapToolName, mapToolSchemas, mapToolWrites } from './index.js'
 
 describe('map tool contracts', () => {
   it('validates geographic coordinate and geometry boundaries', () => {
@@ -24,6 +24,19 @@ describe('map tool contracts', () => {
     expect(isMapToolName('add_geojson_layer')).toBe(true)
     expect(isMapToolName('restore_state')).toBe(false)
     expect(isMapToolName('arbitrary_command')).toBe(false)
+  })
+
+  it('keeps remote endpoints in operator configuration and viewport reads bounded and read-only', () => {
+    const source = {kind:'wfs',id:'land',name:'Land',url:'https://maps.example.test/ows',typeName:'city:land'}
+    expect(businessCatalogSchema.safeParse([source]).success).toBe(true)
+    expect(businessCatalogSchema.safeParse([source, source]).success).toBe(false)
+    expect(mapToolSchemas.add_business_layer.safeParse({sourceId:'land',url:source.url}).success).toBe(false)
+    const query = mapToolSchemas.query_viewport_features
+    expect(mapToolWrites.query_viewport_features).toBe(false)
+    expect(query.parse({layerId:'land'}).limit).toBe(50)
+    for (const extra of [{limit:201},{offset:1},{url:source.url},{typeName:'other'},{bbox:[3,1,1,3]}]) {
+      expect(query.safeParse({layerId:'land',...extra}).success).toBe(false)
+    }
   })
 })
 

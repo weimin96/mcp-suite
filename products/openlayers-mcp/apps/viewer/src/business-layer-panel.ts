@@ -76,7 +76,7 @@ export function mountBusinessLayerPanel(host:HTMLElement,opts:{
     rows=await opts.execute('list_layers',{}) as MapLayerSummary[]
     sources.replaceChildren(...catalog.map(c=>new Option(c.name+' · '+c.kind.toUpperCase(),c.id)))
     if(catalog.some(c=>c.id===source))sources.value=source
-    targets.replaceChildren(...rows.map((l,i)=>new Option((i+1)+'. '+l.name+(l.type==='raster'?'（影像）':''),l.id)))
+    targets.replaceChildren(...rows.map((l,i)=>new Option((i+1)+'. '+l.name+(l.type==='raster'?'（影像）':l.type==='remote-vector'?'（WFS，视窗只读）':''),l.id)))
     if(rows.some(l=>l.id===keep))targets.value=keep
     add.disabled=!catalog.length
     catalogHelp.hidden=Boolean(catalog.length)
@@ -94,7 +94,7 @@ export function mountBusinessLayerPanel(host:HTMLElement,opts:{
   const add=button('添加图源',async()=>{
     await write('add_business_layer',{sourceId:sources.value},'已添加业务图层')
   })
-  const catalogHelp=el('small','尚未配置业务图源。请在 Viewer 的 business-layers.json 中登记 XYZ、WMS 或 WMTS。')
+  const catalogHelp=el('small','尚未配置业务图源。请在 Viewer 的 business-layers.json 中登记 XYZ、WMS、WMTS 或 WFS 2.0。')
   async function move(delta:number){
     // Other clients may have updated the stack while the panel was open.
     const latest=await opts.execute('list_layers',{}) as MapLayerSummary[]

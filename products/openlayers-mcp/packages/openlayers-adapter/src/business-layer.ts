@@ -23,6 +23,7 @@ type VectorRecord = {summary:MapLayerSummary, layer:VectorLayer<VectorSource<Fea
 type Raster = {id:string,name:string,sourceId:string,layer:TileLayer}
 type StyleFactory = (color:string,summary:MapLayerSummary,style:LayerStyle)=>Style
 type Hooks = {
+  addViewport?:(doc:DocLayer)=>void
   getVector:(id:string)=>VectorRecord|undefined
   baseStyle:(summary:MapLayerSummary,style:LayerStyle)=>Style
   colorStyle:StyleFactory
@@ -41,7 +42,7 @@ export function validateBusinessEndpoint(source:BusinessSourceDefinition):void {
     if(!s.includes('{z}') || !s.includes('{x}') || (s.includes('{y}')===s.includes('{-y}')) ||
       /[{}]/.test(s.replace(/\{(?:z|x|y|-y)\}/g,'')))
       throw new Error('XYZ path requires {z}, {x}, and either {y} or {-y}')
-  } else if(/[{}]/.test(s)) throw new Error('WMS/WMTS require a fixed service endpoint')
+  } else if(/[{}]/.test(s)) throw new Error('Business services require a fixed endpoint')
 }
 
 export function makeBusinessTileLayer(s:BusinessSourceDefinition):TileLayer {
@@ -53,6 +54,7 @@ export function makeBusinessTileLayer(s:BusinessSourceDefinition):TileLayer {
       image.src=url
     }}
   switch(s.kind){
+    case 'wfs':throw new Error('WFS is not a raster tile source')
     case 'xyz':return new TileLayer({source:new XYZ({...common,maxZoom:s.maxZoom??22})})
     case 'wms':return new TileLayer({source:new TileWMS({...common,hidpi:false,
       params:{LAYERS:s.layers,STYLES:s.styles??'',VERSION:s.version,FORMAT:s.format??'image/png',
@@ -80,9 +82,10 @@ export class BusinessLayers {
     // Startup calls configure before attaching any session; make reconfiguration safe for embedders too.
     for(const r of this.raster.values()){
       const s=this.catalog.get(r.sourceId)
-      r.layer.setSource(s ? makeBusinessTileLayer(s).getSource() : null)
+      r.layer.setSource(s && s.kind!=='wfs' ? makeBusinessTileLayer(s).getSource() : null)
     }
   }
+  wfs(id:string){const s=this.catalog.get(id);return s?.kind==='wfs'?s:undefined}
   hasRaster(id:string):boolean {return this.raster.has(id)}
   private getLayer(id:string):BaseLayer {
     const layer=this.raster.get(id)?.layer??this.hooks.getVector(id)?.layer
@@ -104,7 +107,7 @@ export class BusinessLayers {
     if(doc.type!=='raster'||!doc.sourceId)throw new Error('Invalid raster document')
     const s=this.catalog.get(doc.sourceId)
     // An unavailable/revoked source must never block restoring other layers or drop this reference.
-    const layer=s ? makeBusinessTileLayer(s) : new TileLayer({})
+    const layer=s && s.kind!=='wfs' ? makeBusinessTileLayer(s) : new TileLayer({})
     layer.setVisible(doc.visible)
     layer.setOpacity(doc.opacity??1)
     return {id:doc.id,name:doc.name,sourceId:doc.sourceId,layer}
@@ -159,12 +162,19 @@ export class BusinessLayers {
       return ((typeof x==='string'||typeof x==='boolean'||typeof x==='number')?categories.get(x):undefined)??fallback
     })
   }
-  execute(action:keyof typeof businessLayerToolSchemas|'set_layer_visibility'|'remove_layer',params:Record<string,unknown>){
+  execute(action:Exclude<keyof typeof businessLayerToolSchemas,'query_viewport_features'>|'set_layer_visibility'|'remove_layer',params:Record<string,unknown>){
     switch(action){
       case 'list_business_sources':return [...this.catalog.values()].map(({id,name,kind})=>({id,name,kind}))
       case 'add_business_layer':{
         const p=businessLayerToolSchemas.add_business_layer.parse(params),s=this.catalog.get(p.sourceId)
         if(!s)throw new Error('Unknown or unavailable business source ID: '+p.sourceId)
+        if(s.kind==='wfs'){
+          const id=createStableId('wfs',p.id)
+          if(this.hasRaster(id)||this.hooks.getVector(id))throw new Error('Layer already exists: '+id)
+          if(!this.hooks.addViewport)throw new Error('Viewport loading unavailable')
+          this.hooks.addViewport({id,name:p.name??s.name,type:'remote-vector',sourceId:s.id,visible:true,style:{},data:{type:'FeatureCollection',features:[]}})
+          return {layerId:id,sourceId:s.id}
+        }
         const id=createStableId('raster',p.id)
         this.attachRaster(this.prepareRaster({id,name:p.name??s.name,type:'raster',visible:true,sourceId:s.id,style:{},data:{type:'FeatureCollection',features:[]}}))
         return {layerId:id,sourceId:s.id}

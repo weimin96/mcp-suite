@@ -110,6 +110,7 @@ export class SessionQueryReader {
     const layerFrom=" FROM main.ol_session s,json_each(s.layers_json) l WHERE s.sid=? AND (l.value ->> '$.id')=?"
     const layer=this.db.prepare("SELECT l.value ->> '$.type' kind"+layerFrom).get(sid,p.layerId)
     if (!layer) throw invalid('Committed vector layer not found')
+    if (layer.kind==='remote-vector') throw invalid('Remote WFS features are not stored in SQLite; use query_viewport_features with a connected Viewer')
     if (layer.kind==='raster') throw invalid('Saved feature queries require a vector layer')
     // The caller surrounds this entire operation with one deferred transaction:
     // on error both cache marker and its rows roll back together.

@@ -202,16 +202,19 @@ export class MapCommandBroker {
     if (this.store && (action === 'list_layers' || action === 'export_layer_geojson' || isSpatialAnalysisTool(action))) {
       const layers = this.useStore(s => s.load(sessionId)).snapshot?.layers ?? []
       if (action === 'list_layers') return layers.map(({id,name,type,visible,data,opacity,sourceId,style}) =>
-        ({id,name,type,visible,featureCount:data.features.length,
+        ({id,name,type,visible,featureCount:type==='remote-vector' ? null : data.features.length,
+          ...(type==='remote-vector' ? {viewport:{state:'unavailable',count:null}} : {}),
           ...(opacity === undefined ? {} : {opacity}), ...(sourceId === undefined ? {} : {sourceId}),
           ...(style.fieldStyle === undefined ? {} : {fieldStyle:style.fieldStyle})}))
       if (isSpatialAnalysisTool(action)) return runSpatialAnalysis(action,params,id => {
         const layer = layers.find(row => row.id === id)
+        if (layer?.type === 'remote-vector') throw new Error('Remote WFS features are not stored; analysis requires a complete local vector layer')
         if (layer?.type === 'raster') throw new Error('Spatial analysis requires a vector layer')
         return layer?.data
       })
       const layer = layers.find(layer => layer.id === params.id)
       if (!layer) throw new Error('Layer not found: ' + params.id)
+      if (layer.type === 'remote-vector') throw new Error('Cannot export an entire remote WFS layer: only the current viewport is loaded in the Viewer')
       if (layer.type === 'raster') throw new Error('GeoJSON export requires a vector layer')
       if (Buffer.byteLength(JSON.stringify(layer.data)) > MCP_LAYER_EXPORT_BYTES) throw new Error('Layer export exceeds the 1 MiB MCP limit; use Viewer download')
       return layer.data

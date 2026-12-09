@@ -21,6 +21,7 @@ export function prepareSpatialResult(snapshot:MapSessionSnapshot|null, revision:
 
   const result = runSpatialAnalysis(analysis.tool, analysis.params, id=>{
     const layer=snapshot.layers.find(l=>l.id===id)
+    if (layer?.type === 'remote-vector') throw new Error('Remote WFS features are not stored; analysis requires a complete local vector layer')
     if (layer?.type === 'raster') throw new Error('Spatial analysis requires a vector layer')
     return layer?.data
   })

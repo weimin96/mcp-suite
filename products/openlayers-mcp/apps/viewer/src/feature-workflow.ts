@@ -74,7 +74,7 @@ export function mountFeatureWorkflow(opts:{
   function open(id:string,box?:number[]){const replay=lastClicked?.layerId===id?lastClicked.ids:undefined
     layerId=id;reset();bbox=box;if(replay)chosen=new Set(replay);populateLayerList()
     if(!dlg.open)dlg.showModal();guard(load)}
-  function refreshLayers(l:MapLayerSummary[]){available=l.filter(x=>x.type!=='raster');if(dlg.open){
+  function refreshLayers(l:MapLayerSummary[]){available=l.filter(x=>x.type!=='raster'&&x.type!=='remote-vector');if(dlg.open){
     if(!available.some(x=>x.id===layerId)){dlg.close();reset();return}populateLayerList()
   }}
   $('feature-close').onclick=()=>dlg.close()

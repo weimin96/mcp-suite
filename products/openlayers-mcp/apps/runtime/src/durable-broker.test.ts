@@ -54,6 +54,33 @@ describe('durable sessions over a ticketed Viewer WebSocket', () => {
     client.send({type:'session_hydrated',revision})
     await expect.poll(() => broker.isConnected(client.sid)).toBe(true)
   }
+  it('scopes WFS caches to a live authorized Viewer and rejects offline full-data tools instead of reporting zero', async () => {
+    const fieldStyle={field:'class',categories:[{value:'main',color:'#bb2233'}],fallback:'#000000'}
+    const source = {id:'roads',name:'Roads WFS',type:'remote-vector',visible:true,sourceId:'city-roads',style:{fieldStyle},opacity:0.4,
+      data:{type:'FeatureCollection',features:[]}}
+    store.commit('alice',0,'attach',{...scene,layers:[...scene.layers,source]})
+    await expect(broker.send('alice','list_layers',{})).resolves.toContainEqual({
+      id:'roads',name:'Roads WFS',visible:true,type:'remote-vector',sourceId:'city-roads',
+      opacity:0.4,fieldStyle,featureCount:null,viewport:{state:'unavailable',count:null}})
+    await expect(broker.send('alice','query_viewport_features',{layerId:'roads'})).rejects.toBeInstanceOf(ViewerUnavailableError)
+    await expect(broker.send('alice','query_saved_features',{layerId:'roads'})).rejects.toThrow(/remote|WFS/i)
+    await expect(broker.send('alice','aggregate_saved_features',{layerId:'roads',field:'speed'})).rejects.toThrow(/remote|WFS/i)
+    await expect(broker.send('alice','export_layer_geojson',{id:'roads'})).rejects.toThrow(/remote WFS/i)
+    const analysis={tool:'buffer_feature',params:{layerId:'roads',featureId:'r1',distance:1,unit:'meters'}}
+    await expect(broker.send('alice','buffer_feature',analysis.params)).rejects.toThrow(/remote WFS/i)
+    await expect(broker.send('alice','save_analysis_layer',{outputLayerId:'out',name:'out',expectedRevision:1,analysis})).rejects.toThrow(/remote WFS/i)
+    await expect(broker.send('bob','list_layers',{})).resolves.toEqual([])
+    expect(store.load('alice')).toMatchObject({revision:1,snapshot:{layers:[scene.layers[0],source]}})
+    const c=await connect('alice')
+    await hydrate(c,1)
+    const result=broker.send('alice','query_viewport_features',{layerId:'roads',limit:1})
+    const cmd=await c.next()
+    expect(cmd).toMatchObject({type:'command',action:'query_viewport_features',params:{layerId:'roads',limit:1}})
+    c.send({type:'result',id:cmd.id,result:{success:true,data:{scope:'viewport',rows:[{featureId:'r1'}]}}})
+    await expect(result).resolves.toEqual({scope:'viewport',rows:[{featureId:'r1'}]})
+    await expect(broker.send('bob','query_viewport_features',{layerId:'roads'})).rejects.toBeInstanceOf(ViewerUnavailableError)
+    expect(store.load('alice').revision).toBe(1)
+  })
   it('requires the persistence handshake, blocks before restore, and rejects a premature successful write result', async () => {
     const old = await connect('alice',false)
     expect((await once(old.socket,'close'))[0]).toBe(1008)

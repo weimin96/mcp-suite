@@ -24,4 +24,18 @@ describe('session snapshot guardrails',()=>{
     const s=sample(JSON.parse('{"__proto__":{"label":"attribute"},"geometry":"domain property"}'))
     expect(parseSessionSnapshot(s)).toBe(s)
   })
+
+  it('persists only an opaque catalog reference for remote layers, alongside legacy vector data',()=>{
+    const legacy=sample({label:'original'})
+    const remote={id:'roads',name:'Roads',type:'remote-vector',visible:true,opacity:0.5,sourceId:'catalog:roads',
+      style:{fieldStyle:{field:'class',categories:[{value:'A',color:'#aa0022'}],fallback:'#000044'}},data:{type:'FeatureCollection',features:[]}}
+    expect(parseSessionSnapshot({...legacy,layers:[...legacy.layers,remote]}).layers[1]).toEqual(remote)
+    for(const invalid of [{sourceId:'https://private.example/data'},{sourceId:undefined},{url:'https://invalid.test'},
+      {style:{token:'not persistable'}},{style:{color:'url(https://invalid.test/style)'}},
+      {style:{fieldStyle:{...remote.style.fieldStyle,fallback:'url(https://invalid.test)'}}},
+      {data:legacy.layers[0]!.data},{viewport:{state:'ready',count:42}},
+      {data:{...remote.data,next:'page2'}}]) {
+      expect(()=>parseSessionSnapshot({...legacy,layers:[{...remote,...invalid}]})).toThrow(/Invalid map snapshot/)
+    }
+  })
 })
