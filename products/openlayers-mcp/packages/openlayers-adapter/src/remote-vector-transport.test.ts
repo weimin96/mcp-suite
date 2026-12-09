@@ -52,6 +52,28 @@ describe('fixed, bounded WFS2 viewport transport', () => {
       expect(wfsBusinessSourceSchema.safeParse({ ...good, typeName }).success).toBe(false)
     expect(wfsBusinessSourceSchema.safeParse({ ...good, headers: {} }).success).toBe(false)
   })
+  it('only the explicitly configured GeoServer profile accepts its observed top-level CRS84 response label; never swaps or admits other CRSs', async () => {
+    const crs = (name:string) => ({type:'name',properties:{name}})
+    const legacy = crs('urn:ogc:def:crs:EPSG::4326')
+    let payload:unknown = page([row('sites.1')],{numberMatched:1,crs:legacy})
+    await withServer((req,res) => {
+      expect(new URL(req.url!,'http://127.0.0.1').searchParams.get('srsName')).toBe(WFS_CRS84)
+      json(res,payload)
+    }, async url => {
+      const configured = { ...source(url), profile:'geoserver' as const }
+      const read = () => loadWfsViewport(configured,bbox,options())
+      expect(wfsBusinessSourceSchema.safeParse({kind:'wfs',id:'sites',name:'QA',...configured}).success).toBe(true)
+      expect(wfsBusinessSourceSchema.safeParse({kind:'wfs',id:'sites',name:'QA',...configured,profile:'guess'}).success).toBe(false)
+      await expect(loadWfsViewport(source(url),bbox,options())).rejects.toThrow(/longitude-first/)
+      expect((await read()).data.features[0]).toMatchObject({id:'sites.1',geometry:{coordinates:[113,22]}})
+      for (const invalid of [
+        page([row(1)],{crs:crs('EPSG:4326')}),
+        page([row(1)],{crs:crs('urn:ogc:def:crs:EPSG::3857')}),
+        page([{...row(1),crs:legacy}],{crs:legacy}),
+        page([{...row(1),geometry:{type:'Point',coordinates:[22,113]}}],{crs:legacy}),
+      ]) { payload=invalid;await expect(read()).rejects.toThrow() }
+    })
+  })
   it('reads stable typed IDs over a real short-page service; never follows supplied continuations or sends credentials', async () => {
     const calls: URL[] = []
     const ids = [7, '7', 'constructor']

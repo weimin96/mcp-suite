@@ -26,5 +26,6 @@ export const wfsBusinessSourceSchema = z.strictObject({
     try { resolveWfsEndpoint(raw, 'https://catalog.invalid'); return true } catch { return false }
   }, 'Invalid fixed WFS endpoint'),
   typeName: wfsTypeNameSchema,
+  profile: z.literal('geoserver').optional(),
 })
 export type WfsBusinessSource = z.infer<typeof wfsBusinessSourceSchema>
