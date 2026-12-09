@@ -124,13 +124,26 @@ export class SessionChannel {
   }
 
   run<T>(fn: () => T | Promise<T>): Promise<T> {
+    return this.enqueue(fn)
+  }
+
+  mutate<T>(id: string, fn: () => T | Promise<T>, includeCommandResult = false): Promise<T> {
+    return this.enqueue(async generation => {
+      const data = await fn()
+      if (generation !== this.generation) throw stale()
+      await this.persist(id, includeCommandResult ? { data } : undefined)
+      return data
+    })
+  }
+
+  private enqueue<T>(fn: (generation: number) => T | Promise<T>): Promise<T> {
     const gen = this.generation
     if (!this.ready) return Promise.reject(stale())
     const next = this.queue.then(async () => {
       if (!this.ready || gen !== this.generation) throw stale()
       this.busy = true
       this.scene.changed()
-      try { return await fn() }
+      try { return await fn(gen) }
       finally { if (gen === this.generation) { this.busy = false; this.scene.changed() } }
     })
     this.queue = next.catch(() => {})
@@ -155,13 +168,14 @@ export class SessionChannel {
     })
   }
 
-  // Called within run(): all local edits and MCP mutations share this path.
-  async persist(id: string) {
+  // Local edits and MCP mutations share the same optimistic save and rollback.
+  private async persist(id: string, commandResult?: { data?: unknown }) {
     if (!this.durable) return
     const gen = this.generation
     try {
       const snapshot = this.scene.snapshot()
-      await this.sendAndWait({type:'session_commit',id,baseRevision:this.revision,snapshot})
+      await this.sendAndWait({type:'session_commit',id,baseRevision:this.revision,snapshot,
+        ...(commandResult ? {commandResult} : {})})
       if (gen !== this.generation) throw stale()
       this.canonical = snapshot
       this.savedView = snapshot.view

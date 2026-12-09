@@ -94,14 +94,13 @@ const session = new SessionChannel({
     redoButton.disabled = locked || !session.canRedo
   },
 })
-function execute(action: MapToolName, params: Record<string,unknown>, id = localId()) {
-  return session.run(async () => {
+function execute(action: MapToolName, params: Record<string,unknown>, id = localId(), includeCommandResult = false) {
+  const apply = () => {
     if(action==='apply_batch_attributes'&&!session.durable)throw new Error('批量修改需要开启 SQLite 会话，以便整体撤销。')
     // Durable mutations commit the final camera, not an intermediate animation frame.
-    const data = await adapter.execute(action, params, !session.durable)
-    if (mapToolWrites[action]) await session.persist(id)
-    return data
-  })
+    return adapter.execute(action, params, !session.durable)
+  }
+  return mapToolWrites[action] ? session.mutate(id, apply, includeCommandResult) : session.run(apply)
 }
 const review=mountEditReview(session)
 const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,
@@ -173,9 +172,7 @@ function handleMapEvent(event: MapViewerEvent): void {
   }
   if (event.type === 'drawing:created') {
     const {geometry} = event.data as {geometry:unknown}
-    void session.run(async () => {
-      const id = adapter.addDrawing(geometry)
-      await session.persist(localId())
+    void session.mutate(localId(), () => adapter.addDrawing(geometry)).then(async id => {
       showToast(`绘制完成：${id}`)
       await renderLayers()
     }).catch(reportFailure)
@@ -312,8 +309,9 @@ function connect(): void {
       || typeof payload.action !== 'string' || !isMapToolName(payload.action)) return
 
     try {
-      const data = await execute(payload.action, (payload.params ?? {}) as Record<string, unknown>, payload.id)
-      if (connection.readyState === OPEN_SOCKET_STATE) {
+      const includeCommandResult = payload.commitResult === true && session.durable && mapToolWrites[payload.action]
+      const data = await execute(payload.action, (payload.params ?? {}) as Record<string, unknown>, payload.id, includeCommandResult)
+      if (!includeCommandResult && connection.readyState === OPEN_SOCKET_STATE) {
         connection.send(JSON.stringify({ type: 'result', id: payload.id, result: { success: true, data } }))
       }
       if(mapToolWrites[payload.action]) workflow.dataChanged()
