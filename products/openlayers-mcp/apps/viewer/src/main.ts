@@ -1,7 +1,8 @@
 import './style.css'
+import { localId, SessionChannel } from './session-channel'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
-import { isMapToolName, type MapLayerSummary } from '@openlayers-mcp/contracts'
+import { isMapToolName, mapToolWrites, type MapLayerSummary, type MapToolName } from '@openlayers-mcp/contracts'
 import { shouldReconnectViewer, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/browser'
 
 declare const __OPENLAYERS_RUNTIME_ORIGIN__: string
@@ -43,6 +44,43 @@ const adapter = new OpenLayersMapAdapter({
   onEvent: handleMapEvent,
 })
 
+const undoButton = $<HTMLButtonElement>('undo-edit'), redoButton = $<HTMLButtonElement>('redo-edit')
+const session = new SessionChannel({
+  snapshot: () => adapter.snapshot(),
+  view: () => adapter.getMapState(),
+  restore: snapshot => {
+    adapter.restore(snapshot)
+    activeMode = 'none'
+    document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item.getAttribute('data-mode') === 'none'))
+    modeStatus.textContent = modeLabels.none
+    if (editing && editor.open) {
+      reload.hidden = false
+      $('geometry-error').textContent = '地图已重新载入。请读取最新版本后再编辑。'
+    }
+    void renderLayers()
+  },
+  changed: () => {
+    // Prevent gestures from mutating a partly restored scene or optimistic edits
+    // from leaking into a concurrent MCP command's snapshot.
+    const locked = !session.ready || session.busy
+    document.querySelector('main')!.inert = locked
+    document.querySelector<HTMLElement>('.toolbar')!.inert = locked
+    $<HTMLButtonElement>('geometry-save').disabled = locked
+    undoButton.hidden = redoButton.hidden = !session.durable
+    undoButton.disabled = locked || !session.canUndo
+    redoButton.disabled = locked || !session.canRedo
+  },
+})
+function execute(action: MapToolName, params: Record<string,unknown>, id = localId()) {
+  return session.run(async () => {
+    // Durable mutations commit the final camera, not an intermediate animation frame.
+    const data = await adapter.execute(action, params, !session.durable)
+    if (mapToolWrites[action]) await session.persist(id)
+    return data
+  })
+}
+function reportFailure(error: unknown) { showToast(error instanceof Error ? error.message : '地图操作失败') }
+
 function showToast(message: string): void {
   mapToast.textContent = message
   mapToast.classList.add('visible')
@@ -61,6 +99,7 @@ function handleMapEvent(event: MapViewerEvent): void {
     if (state) {
       mapCenter.textContent = `${state.center[0].toFixed(4)}, ${state.center[1].toFixed(4)}`
       mapZoom.textContent = state.zoom.toFixed(1)
+      if (event.type === 'map:state') void session.saveGesture().catch(reportFailure)
     }
   }
   if (event.type === 'map:pointer') {
@@ -77,9 +116,13 @@ function handleMapEvent(event: MapViewerEvent): void {
     else showToast(`已选中要素 ${result.featureId ?? ''}`)
   }
   if (event.type === 'drawing:created') {
-    const data = event.data as { featureId: string }
-    showToast(`绘制完成：${data.featureId}`)
-    renderLayers()
+    const {geometry} = event.data as {geometry:unknown}
+    void session.run(async () => {
+      const id = adapter.addDrawing(geometry)
+      await session.persist(localId())
+      showToast(`绘制完成：${id}`)
+      await renderLayers()
+    }).catch(reportFailure)
   }
   if (event.type === 'measurement:completed') {
     const result = event.data as { value: number; unit: string }
@@ -103,7 +146,7 @@ async function renderLayers(): Promise<void> {
     checkbox.type = 'checkbox'
     checkbox.checked = layer.visible
     checkbox.addEventListener('change', () => {
-      void adapter.execute('set_layer_visibility', { id: layer.id, visible: checkbox.checked }).then(renderLayers)
+      void execute('set_layer_visibility', { id: layer.id, visible: checkbox.checked }).catch(reportFailure).finally(renderLayers)
     })
     const name = document.createElement('span')
     name.className = 'layer-name'
@@ -135,7 +178,7 @@ async function renderLayers(): Promise<void> {
     remove.textContent = '×'
     remove.title = '移除图层'
     remove.addEventListener('click', () => {
-      void adapter.execute('remove_layer', { id: layer.id }).then(renderLayers)
+      void execute('remove_layer', { id: layer.id }).catch(reportFailure).finally(renderLayers)
     })
     label.append(checkbox, name)
     row.append(label, count, download, remove)
@@ -153,6 +196,12 @@ function connect(): void {
   setConnection(false, '连接中')
   const connection = new WebSocket(url, protocols)
   socket = connection
+  session.attach({
+    send: packet => {
+      if (connection !== socket || connection.readyState !== OPEN_SOCKET_STATE) throw new Error('连接已断开')
+      connection.send(JSON.stringify(packet))
+    },close: () => connection.close(4000,'Session resync required'),
+  })
 
   connection.addEventListener('open', () => {
     unsuccessfulConnects = 0
@@ -162,12 +211,13 @@ function connect(): void {
       sessionId,
       engine: 'openlayers',
       protocolVersion: 1,
+      persistence: true,
     }))
-    setConnection(true, '已连接')
-    showToast('地图 Runtime 已连接')
+    setConnection(false, '同步中')
   })
 
   connection.addEventListener('message', async message => {
+    if (connection !== socket) return
     let payload: Record<string, unknown>
     try {
       payload = JSON.parse(String(message.data)) as Record<string, unknown>
@@ -175,11 +225,21 @@ function connect(): void {
       showToast('收到无法识别的 Runtime 消息')
       return
     }
+    try {
+      if (session.receive(payload)) {
+        if (payload.type === 'session_sync') setConnection(true, '已连接')
+        return
+      }
+    } catch (error) {
+      reportFailure(error)
+      connection.close(4000, 'Invalid session state')
+      return
+    }
     if (payload.type !== 'command' || typeof payload.id !== 'string'
       || typeof payload.action !== 'string' || !isMapToolName(payload.action)) return
 
     try {
-      const data = await adapter.execute(payload.action, (payload.params ?? {}) as Record<string, unknown>)
+      const data = await execute(payload.action, (payload.params ?? {}) as Record<string, unknown>, payload.id)
       if (connection.readyState === OPEN_SOCKET_STATE) {
         connection.send(JSON.stringify({ type: 'result', id: payload.id, result: { success: true, data } }))
       }
@@ -197,6 +257,7 @@ function connect(): void {
 
   connection.addEventListener('close', event => {
     if (connection !== socket) return
+    session.disconnect()
     setConnection(false, event.code === VIEWER_REPLACED_CLOSE_CODE ? '此会话已在其他窗口打开' : '连接断开')
     if (!shouldReconnectViewer(event.code)) return
     // Browsers intentionally hide failed-upgrade status codes. Don't keep
@@ -252,7 +313,7 @@ $('geometry-form').addEventListener('submit', async event => {
   if (!editing) return
   const {layerId,featureId,revision} = editing
   try {
-    await adapter.execute('replace_feature_geometry',{layerId,featureId,expectedRevision:revision,
+    await execute('replace_feature_geometry',{layerId,featureId,expectedRevision:revision,
       geometry:JSON.parse(geometryInput.value),allowDimensionLoss:dimensions.checked})
     editor.close()
     showToast('已保存要素几何')
@@ -295,7 +356,7 @@ $('zoom-out').addEventListener('click', () => {
   adapter.zoomBy(-1)
 })
 $('reset-view').addEventListener('click', () => {
-  void adapter.execute('set_view', { longitude: 114.0579, latitude: 22.5431, zoom: 10, durationMs: 350 })
+  void execute('set_view', { longitude: 114.0579, latitude: 22.5431, zoom: 10, durationMs: 350 }).catch(reportFailure)
   activeMode = 'none'
   adapter.setInteractionMode('none')
   document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item.getAttribute('data-mode') === 'none'))
@@ -303,6 +364,8 @@ $('reset-view').addEventListener('click', () => {
 })
 $('refresh-layers').addEventListener('click', () => void renderLayers())
 
+undoButton.addEventListener('click', () => { void session.history('undo').catch(reportFailure) })
+redoButton.addEventListener('click', () => { void session.history('redo').catch(reportFailure) })
 void renderLayers()
 connect()
 

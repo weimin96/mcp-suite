@@ -133,7 +133,7 @@ export interface RuntimeHandle {
   close(): Promise<void>
 }
 
-export async function startRuntime(options: { port?: number } = {}): Promise<RuntimeHandle> {
+export async function startRuntime(options: { port?: number; statePath?: string } = {}): Promise<RuntimeHandle> {
   const listenPort = options.port ?? PORT
   if (!isValidSessionId(DEFAULT_SESSION_ID) || isControlSessionId(DEFAULT_SESSION_ID)) {
     throw new TypeError('OPENLAYERS_DEFAULT_SESSION is invalid or reserved')
@@ -154,7 +154,13 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
     throw new Error(`Viewer build not found at ${VIEWER_DIST_DIR}; run npm run build first`)
   }
 
+  const statePath = options.statePath ?? process.env.OPENLAYERS_STATE_PATH
+  if (statePath !== undefined && !statePath.trim()) throw new Error('OPENLAYERS_STATE_PATH must be a non-empty SQLite file path')
+  // No fallback if a configured database cannot open; ephemeral sessions
+  // remain available only to installations that haven't opted into persistence.
+  const store = statePath === undefined ? undefined : new (await import('./session-store.js')).SessionStore(statePath)
   const broker = new MapCommandBroker({
+    store,
     managedAccess: CONTROL ? new ManagedViewerAccess((keyId,spaceId) =>
       introspectControlKey(CONTROL, 'openlayers', keyId, spaceId)) : undefined,
     timeoutMs: COMMAND_TIMEOUT_MS,
@@ -252,8 +258,14 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
   })
 
   broker.attach(server)
-  server.listen(listenPort, HOST)
-  await once(server, 'listening')
+  try {
+    server.listen(listenPort, HOST)
+    await once(server, 'listening')
+  } catch (error) {
+    await broker.close()
+    store?.close()
+    throw error
+  }
   // Stateless HTTP creates no retained MCP transport sessions. A Viewer is not an MCP session.
   const stopHeartbeat = createRuntimeHeartbeat(CONTROL, 'openlayers', () => ({
     mcpSessions:0, inFlightRequests, ...broker.getConnectionCounts(),
@@ -272,9 +284,8 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
     defaultSessionId: DEFAULT_SESSION_ID,
     async close() {
       stopHeartbeat()
-      await broker.close()
-      server.close()
-      await once(server, 'close').catch(() => undefined)
+      const stopped = new Promise<void>(resolve => server.close(() => resolve()))
+      try { await broker.close(); await stopped } finally { store?.close() }
     },
   }
 }

@@ -125,3 +125,41 @@ export function isMapToolName(value: string): value is MapToolName {
   return Object.prototype.hasOwnProperty.call(mapToolSchemas, value)
 }
 
+
+export interface GeoJsonFeatureCollection {
+  type: 'FeatureCollection'
+  features: Array<{
+    type: 'Feature'
+    id?: string | number
+    properties?: Record<string, unknown> | null
+    geometry: {
+      type: string
+      coordinates?: unknown
+      geometries?: unknown[]
+    } | null
+  }>
+  [key: string]: unknown
+}
+
+/** A committed map document. All coordinates are WGS84; layer order is bottom to top.
+ * No engine objects, ephemeral selection, resource URLs, grants or credentials.
+ * Imported feature IDs become mandatory at the durable snapshot boundary.
+ */
+export interface MapSessionSnapshot {
+  version: 1
+  view: Pick<MapViewState, 'center' | 'zoom' | 'rotation'>
+  layers: Array<Pick<MapLayerSummary, 'id' | 'name' | 'type' | 'visible'> & {
+    style: {color?: string; width?: number; fillOpacity?: number}
+    data: GeoJsonFeatureCollection
+  }>
+}
+
+// Read/write classification is shared by command ACK gating, Viewer commits and MCP annotations.
+export const mapToolWrites = {
+  get_map_state: false, get_feature_geometry: false, list_layers: false, export_layer_geojson: false,
+  select_by_area: false, measure: false, set_view: true, add_marker: true, add_polyline: true,
+  add_polygon: true, add_geojson_layer: true, set_layer_visibility: true, remove_layer: true,
+  replace_feature_geometry: true,
+} satisfies Record<MapToolName, boolean>
+
+export const MCP_LAYER_EXPORT_BYTES = 1024 * 1024

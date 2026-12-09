@@ -5,9 +5,6 @@ import View from 'ol/View.js'
 import Feature from 'ol/Feature.js'
 import GeoJSON from 'ol/format/GeoJSON.js'
 import type Geometry from 'ol/geom/Geometry.js'
-import Point from 'ol/geom/Point.js'
-import LineString from 'ol/geom/LineString.js'
-import Polygon from 'ol/geom/Polygon.js'
 import TileLayer from 'ol/layer/Tile.js'
 import VectorLayer from 'ol/layer/Vector.js'
 import OSM from 'ol/source/OSM.js'
@@ -20,8 +17,8 @@ import { always } from 'ol/events/condition.js'
 import { fromLonLat, toLonLat, transformExtent } from 'ol/proj.js'
 import { getArea, getLength } from 'ol/sphere.js'
 import { Circle as CircleStyle, Fill, Stroke, Style, Text } from 'ol/style.js'
-import type { Coordinate, MapLayerSummary, MapToolName, MapViewState } from '@openlayers-mcp/contracts'
-import { createStableId, parseFeatureCollection } from '@openlayers-mcp/core'
+import type { Coordinate, MapLayerSummary, MapToolName, MapViewState, MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import { createStableId, parseFeatureCollection, parseSessionSnapshot } from '@openlayers-mcp/core'
 
 export interface OpenLayersAdapterOptions {
   target: HTMLElement
@@ -46,6 +43,7 @@ export type MapInteractionMode =
 
 interface ManagedLayer {
   summary: MapLayerSummary
+  style: MapSessionSnapshot['layers'][number]['style']
   layer: VectorLayer<VectorSource<Feature<Geometry>>>
 }
 
@@ -166,15 +164,15 @@ export class OpenLayersMapAdapter {
     }
 
     const isMeasurement = mode === 'measure-distance' || mode === 'measure-area'
-    const source = isMeasurement
-      ? this.ensureMeasurementLayer().getSource()!
-      : this.ensureDrawingLayer().layer.getSource()!
+    // Keep provisional sketches out of the authoritative layer until the Viewer
+    // can serialize the edit with concurrent MCP commands. Measurements are local.
+    const source = isMeasurement ? this.ensureMeasurementLayer().getSource()! : undefined
     const drawType = mode === 'draw-point'
       ? 'Point'
       : mode === 'draw-polygon' || mode === 'measure-area'
         ? 'Polygon'
         : 'LineString'
-    const interaction = new Draw({ source, type: drawType })
+    const interaction = new Draw({ ...(source ? {source} : {}), type: drawType })
     interaction.on('drawend', event => {
       const feature = event.feature as Feature<Geometry>
       const geometry = feature.getGeometry()
@@ -191,21 +189,7 @@ export class OpenLayersMapAdapter {
         return
       }
 
-      const drawing = this.ensureDrawingLayer()
-      const featureId = createStableId('feature')
-      feature.setId(featureId)
-      queueMicrotask(() => {
-        drawing.summary.featureCount = drawing.layer.getSource()?.getFeatures().length ?? 0
-        this.onEvent?.({
-          type: 'drawing:created',
-          data: {
-            layerId: drawing.summary.id,
-            featureId,
-            geometry: geoJsonGeometry,
-            properties: propertiesOf(feature),
-          },
-        })
-      })
+      this.onEvent?.({ type: 'drawing:created', data: { geometry: geoJsonGeometry } })
     })
     this.addInteraction(interaction)
   }
@@ -218,23 +202,20 @@ export class OpenLayersMapAdapter {
     return nextZoom
   }
 
-  async execute(action: MapToolName, params: CommandParams): Promise<unknown> {
+  async execute(action: MapToolName, params: CommandParams, animate = true): Promise<unknown> {
     switch (action) {
       case 'get_map_state':
         return this.getMapState()
       case 'set_view':
-        return this.setView(params)
+        return this.setView(animate ? params : {...params,durationMs:0})
       case 'add_marker':
-        return this.addGeometryLayer('marker', params, new Point(fromLonLat([
-          asNumber(params.longitude, 0),
-          asNumber(params.latitude, 0),
-        ])))
+        return this.addGeometryLayer('marker', params, {type:'Point', coordinates:[params.longitude, params.latitude]})
       case 'add_polyline':
-        return this.addGeometryLayer('line', params, new LineString(this.projectCoordinates(params.coordinates)))
+        return this.addGeometryLayer('line', params, {type:'LineString', coordinates:params.coordinates})
       case 'add_polygon':
-        return this.addGeometryLayer('polygon', params, new Polygon(this.projectRings(params.coordinates)))
+        return this.addGeometryLayer('polygon', params, {type:'Polygon', coordinates:params.coordinates})
       case 'add_geojson_layer':
-        return this.addGeoJsonLayer(params)
+        return this.addGeoJsonLayer(params, animate)
       case 'get_feature_geometry':
       case 'replace_feature_geometry': {
         const {layerId, featureId} = params
@@ -297,6 +278,7 @@ export class OpenLayersMapAdapter {
     const duration = asNumber(params.durationMs, 500)
     const center = fromLonLat([longitude, latitude])
 
+    view.cancelAnimations()
     if (duration > 0) {
       view.animate({ center, zoom: targetZoom, duration })
     } else {
@@ -310,26 +292,22 @@ export class OpenLayersMapAdapter {
   private addGeometryLayer(
     type: 'marker' | 'line' | 'polygon',
     params: CommandParams,
-    geometry: Geometry,
+    geometry: unknown,
   ): { layerId: string; featureId: string; featureCount: number } {
     const layerId = createStableId(type, typeof params.id === 'string' ? params.id : undefined)
     const featureId = `${layerId}:feature:1`
     const name = typeof params.name === 'string' && params.name.trim() ? params.name.trim() : layerId
-    const color = typeof params.color === 'string' ? params.color : '#2563eb'
-    const feature = new Feature({ geometry, name })
-    feature.setId(featureId)
-    const source = new VectorSource<Feature<Geometry>>({ features: [feature] })
-    const layer = new VectorLayer({ source, style: makeStyle(color, {
-      width: asNumber(params.width, 3),
-      fillOpacity: asNumber(params.fillOpacity, 0.18),
-      ...(type === 'marker' ? { name } : {}),
-    }) })
-
-    this.registerLayer({ id: layerId, name, type, visible: true, featureCount: 1 }, layer)
+    const style = {color: typeof params.color === 'string' ? params.color : '#2563eb',
+      width: asNumber(params.width, 3), fillOpacity: asNumber(params.fillOpacity, 0.18)}
+    const data = parseFeatureCollection({type:'FeatureCollection',features:[
+      {type:'Feature',id:featureId,properties:{name},geometry},
+    ]})
+    const layer = this.makeVectorLayer(data, layerId, name, type, style)
+    this.registerLayer({ id: layerId, name, type, visible: true, featureCount: 1 }, layer, style)
     return { layerId, featureId, featureCount: 1 }
   }
 
-  private addGeoJsonLayer(params: CommandParams): { layerId: string; featureCount: number } {
+  private addGeoJsonLayer(params: CommandParams, animate: boolean): { layerId: string; featureCount: number } {
     const data = parseFeatureCollection(params.data)
     const layerId = createStableId('geojson', typeof params.id === 'string' ? params.id : undefined)
     const name = typeof params.name === 'string' && params.name.trim() ? params.name.trim() : layerId
@@ -343,24 +321,24 @@ export class OpenLayersMapAdapter {
       type: 'geojson',
       visible: true,
       featureCount: features.length,
-    }, layer)
+    }, layer, {color})
 
     const extent = source.getExtent()
     if (features.length > 0 && extent && extent.every(Number.isFinite)) {
-      this.map.getView().fit(extent, { padding: [72, 72, 72, 72], maxZoom: 17, duration: 350 })
+      this.map.getView().fit(extent, { padding: [72, 72, 72, 72], maxZoom: 17, ...(animate ? {duration:350} : {}) })
     }
 
     return { layerId, featureCount: features.length }
   }
 
-  private registerLayer(summary: MapLayerSummary, layer: VectorLayer<VectorSource<Feature<Geometry>>>): void {
+  private registerLayer(summary: MapLayerSummary, layer: VectorLayer<VectorSource<Feature<Geometry>>>, style: ManagedLayer['style']): void {
     if (this.managedLayers.has(summary.id)) throw new Error(`Layer already exists: ${summary.id}`)
     layer.set('id', summary.id)
     layer.set('name', summary.name)
     layer.set('managed', true)
-    layer.setZIndex(10 + this.managedLayers.size)
+    layer.setZIndex(10) // identical z-index preserves managed-layer collection order after removals
     this.map.addLayer(layer)
-    this.managedLayers.set(summary.id, { summary, layer })
+    this.managedLayers.set(summary.id, { summary, layer, style })
   }
 
   private ensureDrawingLayer(): ManagedLayer {
@@ -373,8 +351,8 @@ export class OpenLayersMapAdapter {
       visible: true,
       featureCount: 0,
     }
-    const layer = new VectorLayer({ source: new VectorSource<Feature<Geometry>>(), style: makeStyle('#0f766e') })
-    this.registerLayer(summary, layer)
+    const layer = new VectorLayer({ source: new VectorSource({features:new Collection<Feature<Geometry>>()}), style: makeStyle('#0f766e') })
+    this.registerLayer(summary, layer, {color:'#0f766e'})
     return this.managedLayers.get(summary.id)!
   }
 
@@ -405,7 +383,7 @@ export class OpenLayersMapAdapter {
     if (!managed) throw new Error('Layer not found: ' + id)
     const source = managed.layer.getSource()
     if (!source) throw new Error('Layer source unavailable: ' + id)
-    return writeLayerFeatures(source.getFeatures(), maxBytes)
+    return writeLayerFeatures(source.getFeaturesCollection()?.getArray() ?? source.getFeatures(), maxBytes)
   }
 
   private listLayers(): MapLayerSummary[] {
@@ -481,29 +459,52 @@ export class OpenLayersMapAdapter {
     throw new TypeError(`Measurement is not supported for ${type}`)
   }
 
-  private projectCoordinates(value: unknown): number[][] {
-    if (!Array.isArray(value)) throw new TypeError('coordinates must be an array')
-    return value.map((coordinate, index) => {
-      if (!Array.isArray(coordinate) || coordinate.length < 2
-        || typeof coordinate[0] !== 'number' || typeof coordinate[1] !== 'number') {
-        throw new TypeError(`Invalid coordinate at index ${index}`)
-      }
-      return fromLonLat([coordinate[0], coordinate[1]])
-    })
+  private makeVectorLayer(data: ReturnType<typeof parseFeatureCollection>, id: string, name: string,
+    type: MapLayerSummary['type'], style: ManagedLayer['style']) {
+    const features = readLayerFeatures(data, id)
+    return new VectorLayer({ source: new VectorSource({ features: new Collection(features) }),
+      style: makeStyle(style.color ?? '#2563eb', {...style, ...(type === 'marker' ? {name} : {})}) })
   }
 
-  private projectRings(value: unknown): number[][][] {
-    if (!Array.isArray(value)) throw new TypeError('coordinates must be an array of rings')
-    return value.map((ring, index) => {
-      const projected = this.projectCoordinates(ring)
-      if (projected.length < 4) throw new TypeError(`Polygon ring ${index} must contain at least four positions`)
-      const first = projected[0]
-      const last = projected.at(-1)
-      if (!first || !last || first[0] !== last[0] || first[1] !== last[1]) {
-        throw new TypeError(`Polygon ring ${index} must be closed`)
-      }
-      return projected
-    })
+  addDrawing(geometry: unknown): string {
+    const layerId = 'ui-drawings', featureId = createStableId('feature')
+    const [feature] = readLayerFeatures(parseFeatureCollection({type:'FeatureCollection',features:[
+      {type:'Feature',id:featureId,geometry,properties:null},
+    ]}), layerId)
+    if (!feature) throw new Error('Invalid drawing')
+    const layer = this.ensureDrawingLayer()
+    if (layer.summary.type !== 'drawing') throw new Error('Layer ID ui-drawings is already in use')
+    layer.layer.getSource()!.addFeature(feature)
+    return featureId
+  }
+
+  snapshot(): MapSessionSnapshot {
+    const {center,zoom,rotation} = this.getMapState()
+    return {version:1,view:{center,zoom,rotation},layers:[...this.managedLayers.values()].map(({summary,layer,style}) => ({
+      id:summary.id,name:summary.name,type:summary.type,visible:layer.getVisible(),style:{...style},
+      data:this.exportLayer(summary.id),
+    }))}
+  }
+
+  /** Prepare layers first; hydration never partially clears the current map, animates or auto-fits. */
+  restore(snapshot: MapSessionSnapshot | null): void {
+    if (snapshot) parseSessionSnapshot(snapshot)
+    const layers = (snapshot?.layers ?? []).map(({id,name,type,visible,style,data}) => ({
+      summary:{id,name,type,visible,featureCount:data.features.length},style,
+      layer:this.makeVectorLayer(data, id, name, type, style),
+    }))
+    this.clearInteractions()
+    for (const {layer} of this.managedLayers.values()) this.map.removeLayer(layer)
+    this.managedLayers.clear()
+    for (const {summary,style,layer} of layers) {
+      layer.setVisible(summary.visible)
+      this.registerLayer(summary,layer,style)
+    }
+    const view = this.map.getView(), state = snapshot?.view ?? {center:DEFAULT_CENTER,zoom:10,rotation:0}
+    view.cancelAnimations()
+    view.setRotation(state.rotation)
+    view.setCenter(fromLonLat(state.center))
+    view.setZoom(state.zoom)
   }
 
   dispose(): void {

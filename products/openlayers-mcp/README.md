@@ -19,7 +19,7 @@ The MCP server exposes `show_map` as an MCP App resource, so compatible clients 
 
 For non-loopback Runtime binding, set `OPENLAYERS_HOST`, `OPENLAYERS_AUTH_TOKEN`, `OPENLAYERS_VIEWER_HOST`, and the externally reachable `OPENLAYERS_VIEWER_ORIGIN`/`OPENLAYERS_VIEWER_ORIGINS`. MCP HTTP requests require a Bearer token; the embedded Viewer receives a session-scoped, expiring credential rather than the MCP API token.
 
-The Runtime owns MCP, HTTP, WebSocket routing, and session-scoped browser command delivery. The Viewer owns map rendering and interaction. MCP tools fail explicitly when their target Viewer is not connected.
+The Runtime owns MCP, HTTP, WebSocket routing, and session-scoped browser command delivery. The Viewer owns map rendering and interaction. Interactive MCP tools fail explicitly when their target Viewer is not connected. With SQLite enabled, a small set of tools can also work on the last committed map while its Viewer is offline (see below).
 
 ### Optional shared administration
 
@@ -43,7 +43,34 @@ Choose **编辑几何** in the Viewer and click a visible managed feature. The e
 2. Call `replace_feature_geometry` with the same IDs, `expectedRevision` and the new GeoJSON `geometry`. A successful write returns the new revision; no other feature, ID or attribute is replaced.
 3. A stale revision never overwrites a newer edit. Read the feature again, reconcile the coordinates and retry. In the Viewer, **读取最新版本** reloads the live geometry instead of applying the old draft.
 
-Geometry edits are limited to 1 MiB. Replacing XYZ/XYZM with fewer ordinates requires explicit `allowDimensionLoss: true`. Generic GeoJSON/drawing layers may use `null` to clear geometry while retaining the feature; dedicated marker/line/polygon layers must keep their original type. Edits are local to the current Viewer session and not persisted after reload: download/export the layer to keep them.
+Geometry edits are limited to 1 MiB. Replacing XYZ/XYZM with fewer ordinates requires explicit `allowDimensionLoss: true`. Generic GeoJSON/drawing layers may use `null` to clear geometry while retaining the feature; dedicated marker/line/polygon layers must keep their original type. With the default transient mode, download/export the layer to keep edits after a reload. With session persistence enabled, successful edits are saved to the Runtime database.
+
+### Resume a map after a reload or Runtime restart (optional, SQLite)
+
+From the Monorepo root, using Node 24 or Node 22.13+:
+
+```sh
+npm run build:openlayers
+OPENLAYERS_STATE_PATH="$HOME/.local/share/openlayers-mcp/sessions.sqlite" \
+  NODE_ENV=production npm run start -w @openlayers-mcp/runtime
+```
+
+`OPENLAYERS_STATE_PATH` must be an **absolute local filename** in a private, writable directory. Use a dedicated map database, not the control-plane registry. A new file is created privately; an existing file with the wrong format or unsafe permissions is refused, not overwritten. Use a single Runtime per file and a local filesystem that supports SQLite WAL. The default is **unset** (transient Viewer state); an empty value is not a substitute. No PostgreSQL, control plane, account, or external service is required for standalone use.
+
+- **What returns:** ordered vector layers, display names, visibility and styles; WGS84 geometries (including Z/M), feature IDs and attributes; view center, zoom and rotation. Basemap tiles, current selection, unfinished sketches and unsaved editor drafts are not part of a session. GeoJSON export still exports data only, not a session or its history.
+- **How to reconnect:** use the same session name and database. With managed access, obtain a fresh Viewer ticket through the usual MCP App flow: the same external session name in another authorized Space resolves to a different map. A new Viewer synchronizes before accepting edits. A successful mutation is acknowledged after the Runtime saves it; if an acknowledgement is lost, reconnect and inspect the committed map before retrying.
+- **When the Viewer is closed:** `list_layers` and `export_layer_geojson` read the committed state; `get_runtime_status` reports `durable`, `revision`, `canUndo` and `canRedo`. Interactive operations such as adding features or reading the live view still need a connected Viewer.
+- **Undo and redo:** use the Viewer controls or `undo_map_edit` / `redo_map_edit`, including while offline. Use the map-level integer `expectedRevision` from `get_runtime_status` and a fresh `operationId`. For a retry of the *same* operation, reuse both values. This is not the feature-level revision returned by `get_feature_geometry`. History covers content changes, including visibility; camera navigation alone is not a separate undo step. A new content edit clears redo. The per-session history is bounded (20 entries and 32 MiB combined); it is not an archival backup.
+- **Size and backups:** a snapshot supports up to 256 managed layers, 100,000 features total and 32 MiB. The 1 MiB per-response MCP GeoJSON export cap still applies. To take a consistent backup, stop the Runtime before copying its SQLite files, or use a SQLite-aware backup while running; do not copy just the main file while WAL writes are active. To revert to transient behavior, stop the Runtime, unset `OPENLAYERS_STATE_PATH` and restart; the saved file is not deleted.
+
+Local acceptance test (requires `agent-browser` on `PATH` and installed Chromium):
+
+```sh
+npm run build:control-plane && npm run build:openlayers
+node products/openlayers-mcp/scripts/smoke-session-persistence.mjs
+```
+
+This test uses random loopback ports, fresh browser sessions, two temporary SQLite databases (map and control) and generated test keys. It imports and edits real GeoJSON through MCP and the Viewer, closes Chromium, restarts the Runtime, and verifies the restored map, including a rendered custom stroke. It compares the freshly restored Viewer’s downloaded GeoJSON with the offline MCP export, and checks same-name session isolation across two real Spaces, undo/redo, stale/repeated operations, offline access and the opt-in/opt-out boundary. No existing database, remote service, deployment or user browser profile is used.
 
 ## MCP over stdio
 
@@ -98,5 +125,5 @@ Geographic data is stored and exchanged as WGS84 longitude/latitude and GeoJSON.
 - MCP App resource for embedding the interactive Viewer.
 - Browser connection status and explicit command timeout/failure semantics.
 
-Durable session persistence, SHP ingestion, richer drawing/editing workflows, history checkpoints, and advanced GIS visualizations are subsequent milestones. They are not claimed as implemented by the initial scaffold.
+Optional durable SQLite sessions and bounded content undo/redo are implemented as described above. SHP ingestion, named history checkpoints and advanced GIS visualizations are not included.
 

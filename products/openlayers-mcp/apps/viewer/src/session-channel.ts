@@ -1,0 +1,173 @@
+// The Runtime is the only owner of revision and history. A socket generation
+// may never send a delayed command or acknowledge work on its replacement.
+import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
+
+type Packet = Record<string, unknown>
+interface Endpoint {
+  send: (packet: Packet) => void
+  close: () => void
+}
+interface Scene {
+  snapshot: () => MapSessionSnapshot
+  restore: (snapshot: MapSessionSnapshot | null) => void
+  view: () => MapSessionSnapshot['view']
+  changed: () => void
+}
+const stale = () => new Error('会话已重新同步，请重试')
+export function localId(): string {
+  return 'local-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
+}
+const sameView = (a: MapSessionSnapshot['view'], b: MapSessionSnapshot['view']) =>
+  [...a.center,a.zoom,a.rotation].every((v,i) => Math.abs(v - [...b.center,b.zoom,b.rotation][i]!) < 1e-9)
+
+export class SessionChannel {
+  ready = false
+  durable = false
+  busy = false
+  canUndo = false
+  canRedo = false
+  private revision = 0
+  private generation = 0
+  private endpoint: Endpoint | undefined
+  private canonical: MapSessionSnapshot | null = null
+  private savedView?: MapSessionSnapshot['view']
+  private queue: Promise<unknown> = Promise.resolve()
+  private pending: {id:string;history:boolean;resolve:()=>void;reject:(err:Error)=>void;timer:ReturnType<typeof setTimeout>} | undefined
+
+  constructor(private readonly scene: Scene) {}
+
+  attach(endpoint: Endpoint) {
+    this.disconnect()
+    this.endpoint = endpoint
+  }
+
+  disconnect() {
+    const hadOptimisticState = this.durable && this.busy
+    this.generation++
+    this.ready = this.busy = false
+    this.endpoint = undefined
+    this.finish(stale())
+    if (hadOptimisticState) this.scene.restore(this.canonical)
+    this.scene.changed()
+  }
+
+  private finish(error?: Error) {
+    const p = this.pending
+    if (!p) return
+    this.pending = undefined
+    clearTimeout(p.timer)
+    error ? p.reject(error) : p.resolve()
+  }
+
+  receive(packet: Packet): boolean {
+    if (packet.type === 'session_sync') {
+      this.generation++
+      this.finish(stale())
+      this.ready = this.busy = false
+      this.durable = packet.durable === true
+      if (!Number.isSafeInteger(packet.revision) || (packet.revision as number) < 0)
+        throw new Error('会话版本无效')
+      this.revision = packet.revision as number
+      if (this.durable) {
+        const snapshot = packet.snapshot as MapSessionSnapshot | null
+        if (snapshot === undefined) throw new Error('会话快照缺失')
+        this.scene.restore(snapshot)
+        this.canonical = snapshot
+        this.savedView = this.scene.view()
+        this.endpoint?.send({type:'session_hydrated',revision:this.revision})
+      }
+      this.canUndo = packet.canUndo === true
+      this.canRedo = packet.canRedo === true
+      this.ready = true
+      this.scene.changed()
+      return true
+    }
+    if (packet.type !== 'session_commit_result') return false
+    if (!this.pending || packet.id !== this.pending.id) return true
+    if (packet.success === true && Number.isSafeInteger(packet.revision) && (packet.revision as number) >= this.revision) {
+      this.revision = packet.revision as number
+      this.canUndo = packet.canUndo === true
+      this.canRedo = packet.canRedo === true
+      if (packet.syncRequired === true) {
+        this.ready = false
+        if (this.pending.history) this.finish()
+        else this.finish(new Error('该修改此前已保存，正在同步最新版本'))
+      } else this.finish()
+    } else {
+      // Runtime follows rejection with its authoritative snapshot. Block any
+      // queued edits in the interval (even if events arrive on separate ticks).
+      this.ready = false
+      this.finish(new Error(typeof packet.error === 'string' ? packet.error : '会话保存失败'))
+    }
+    this.scene.changed()
+    return true
+  }
+
+  run<T>(fn: () => T | Promise<T>): Promise<T> {
+    const gen = this.generation
+    if (!this.ready) return Promise.reject(stale())
+    const next = this.queue.then(async () => {
+      if (!this.ready || gen !== this.generation) throw stale()
+      this.busy = true
+      this.scene.changed()
+      try { return await fn() }
+      finally { if (gen === this.generation) { this.busy = false; this.scene.changed() } }
+    })
+    this.queue = next.catch(() => {})
+    return next
+  }
+
+  private sendAndWait(packet: Packet) {
+    if (!this.endpoint || !this.ready || this.pending) throw stale()
+    const endpoint = this.endpoint
+    return new Promise<void>((resolve, reject) => {
+      this.pending = {id:packet.id as string,history:packet.type==='session_history',resolve,reject,timer:setTimeout(() => {
+        // Ambiguous commit. Do not retry the write; reconnect and read the canonical revision.
+        this.ready = false
+        this.finish(new Error('未收到保存确认，正在重新同步'))
+        endpoint.close()
+      }, 12_000)}
+      try { endpoint.send(packet) } catch (error) {
+        this.ready = false
+        this.finish(error instanceof Error ? error : stale())
+        endpoint.close()
+      }
+    })
+  }
+
+  // Called within run(): all local edits and MCP mutations share this path.
+  async persist(id: string) {
+    if (!this.durable) return
+    const gen = this.generation
+    try {
+      const snapshot = this.scene.snapshot()
+      await this.sendAndWait({type:'session_commit',id,baseRevision:this.revision,snapshot})
+      if (gen !== this.generation) throw stale()
+      this.canonical = snapshot
+      this.savedView = snapshot.view
+    } catch (error) {
+      if (gen === this.generation) {
+        this.scene.restore(this.canonical)
+        this.savedView = this.scene.view()
+      }
+      throw error
+    }
+  }
+
+  async saveGesture() {
+    if (!this.ready || !this.durable || !this.savedView || sameView(this.scene.view(),this.savedView)) return
+    await this.run(async () => {
+      // Recheck after any preceding MCP mutation or edit captured the same view.
+      if (!this.savedView || !sameView(this.scene.view(),this.savedView)) await this.persist(localId())
+    })
+  }
+
+  history(direction: 'undo' | 'redo') {
+    return this.run(async () => {
+      const gen = this.generation
+      await this.sendAndWait({type:'session_history',id:localId(),baseRevision:this.revision,direction})
+      // Updated geometry comes via session_sync, not via an optimistic local undo.
+      if (gen === this.generation) this.ready = false
+    })
+  }
+}

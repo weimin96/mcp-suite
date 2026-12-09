@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/server'
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server'
 import { z } from 'zod'
-import { mapToolSchemas, type MapToolName } from '@openlayers-mcp/contracts'
+import { mapToolSchemas, mapToolWrites, type MapToolName } from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
 import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import type { MapCommandBroker } from './command-broker.js'
@@ -22,8 +22,6 @@ const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   select_by_area: 'Find loaded vector features intersecting a WGS84 bounding box.',
   measure: 'Calculate geodesic length or area from a GeoJSON LineString or Polygon.',
 }
-
-const READ_ONLY_TOOLS = new Set<MapToolName>(['get_map_state', 'get_feature_geometry', 'list_layers', 'export_layer_geojson', 'select_by_area', 'measure'])
 
 function resultText(value: unknown): string {
   return JSON.stringify(value, null, 2)
@@ -58,7 +56,9 @@ export function createMapMcpServer(
       'Use get_map_state and list_layers to inspect the current map before editing.',
       'Use add_marker, add_polyline, add_polygon, and add_geojson_layer to create map content.',
       'Layer IDs returned by creation tools are stable identifiers for subsequent visibility and removal operations.',
-      'Map tools require the Viewer for the selected session to be open and connected.',
+      broker.durable
+        ? 'Layer listing, GeoJSON export and edit history use the committed SQLite session, even offline. Interactive edits need an open, hydrated Viewer.'
+        : 'Map tools require the Viewer for the selected session to be open and connected.',
     ].join(' '),
   })
 
@@ -116,9 +116,9 @@ export function createMapMcpServer(
       description: TOOL_DESCRIPTIONS[name],
       inputSchema: schema as z.ZodType,
       annotations: {
-        readOnlyHint: READ_ONLY_TOOLS.has(name),
+        readOnlyHint: !mapToolWrites[name],
         destructiveHint: name === 'remove_layer' || name === 'replace_feature_geometry',
-        idempotentHint: READ_ONLY_TOOLS.has(name) || name === 'set_view' || name === 'set_layer_visibility',
+        idempotentHint: !mapToolWrites[name] || name === 'set_view' || name === 'set_layer_visibility',
         openWorldHint: false,
       },
     }, async (rawParams) => {
@@ -146,14 +146,31 @@ export function createMapMcpServer(
     })
   }
 
+  if (broker.durable) for (const direction of ['undo','redo'] as const) {
+    server.registerTool(direction + '_map_edit', {
+      description: `${direction === 'undo' ? 'Undo' : 'Redo'} one committed content edit in this session, even if the Viewer is offline. Use get_runtime_status for expectedRevision. To safely retry, reuse the same operationId and expectedRevision.`,
+      inputSchema:z.object({
+        expectedRevision:z.number().int().nonnegative().optional(),
+        operationId:z.string().min(1).max(128).optional(),
+      }),
+      annotations:{readOnlyHint:false, destructiveHint:false, idempotentHint:false, openWorldHint:false},
+    }, async ({expectedRevision,operationId}) => {
+      try {
+        const result = broker.moveHistory(sessionId,direction,expectedRevision,operationId)
+        return {content:[{type:'text',text:resultText(result)}],structuredContent:{...result}}
+      } catch (error) {
+        return {isError:true,content:[{type:'text',text:error instanceof Error ? error.message : 'History operation failed'}]}
+      }
+    })
+  }
   server.registerTool('get_runtime_status', {
     description: 'Check whether the target OpenLayers Viewer is connected to the Runtime.',
     inputSchema: z.object({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async () => ({
-    content: [{ type: 'text', text: resultText({ sessionId, connected: broker.isConnected(sessionId) }) }],
-    structuredContent: { sessionId, connected: broker.isConnected(sessionId) },
-  }))
+  }, async () => {
+    const info = {sessionId,connected:broker.isConnected(sessionId),...broker.sessionStatus(sessionId)}
+    return {content:[{type:'text',text:resultText(info)}],structuredContent:info}
+  })
 
   return server
 }
