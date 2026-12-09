@@ -164,9 +164,45 @@ try {
     await assertShape(entityId,style)
     await assert.rejects(tool(service,'updateEntity',{entityId,coordinates}), /failed|not found/i)
   }
+  const {entityId: marker} = await tool(key,'addMarker',{ longitude: 18, latitude: 20, label: 'origin' })
+  await tool(key,'updateEntity',{entityId: marker, position:{longitude:20, latitude:30, height:100}, label:'moved'})
   // Reissue bootstrap tickets and create fresh Viewer instances. No local page
   // can retain a Cesium EntityCollection after the Chromium process exits.
   await closeViewers()
+  const entityIds = [marker, ...shapes.map(s => s.entityId)]
+  // No active WebSocket: this export must use only persisted, session-owned intents.
+  const exported = await tool(key, 'exportMapArtifact', {type:'entities', entityIds})
+  assert.deepEqual(exported.metadata.geometryTypes, ['LineString','Point','Polygon'])
+  assert.equal(exported.metadata.featureCount,3)
+  await assert.rejects(tool(service,'exportMapArtifact',{type:'entities',entityIds}), /failed|not found/i)
+  // Use the ticket issued to the synthetic owner, just like the Viewer download button.
+  const ownerPage = (await rpc(key, 'ui://cesium/viewer')).contents[0].text
+  const ownerTicket = JSON.parse(ownerPage.match(/var PARENT_TOKEN = ("[^"]+")/)[1])
+  const download = await fetch(runtime+exported.downloadUrl, {headers:{authorization:'Bearer '+ownerTicket}})
+  assert.equal(download.status,200)
+  assert.match(download.headers.get('content-type') || '', /application\/geo\+json/)
+  assert.match(download.headers.get('content-disposition') || '', /attachment/)
+  const fc = await download.json()
+  assert.equal(fc.type,'FeatureCollection')
+  assert.deepEqual(fc.features.map((f:{id:string})=>f.id),entityIds)
+  assert.deepEqual(fc.features.map((f:{geometry:{coordinates:unknown}})=>f.geometry.coordinates),[
+    [20,30,100], coordinates, [[coordinates[0],coordinates[2],coordinates[1],coordinates[0]]],
+  ])
+  assert.equal(fc.features[0].properties.label,'moved')
+  const ownerSession = new URL(exported.downloadUrl, runtime).searchParams.get('session')!
+  const endpoint = new URL('/api/sessions/'+encodeURIComponent(ownerSession)+'/exports',runtime)
+  endpoint.searchParams.set('session',ownerSession)
+  async function exportHttp(input: object) {
+    return fetch(endpoint, {method:'POST',headers:{authorization:'Bearer '+ownerTicket,'content-type':'application/json'},body:JSON.stringify(input)})
+  }
+  assert.equal((await exportHttp({type:'entities',entityIds:[marker, 'unknown-entity']})).status,404)
+  assert.equal((await exportHttp({type:'entities',entityIds:[marker, marker]})).status,400)
+  assert.equal((await exportHttp({type:'entities',format:'png',entityIds:[marker]})).status,400)
+  assert.equal((await exportHttp({type:'entities',entityIds:[marker]})).status,201)
+  const wrongSession = new URL(exported.downloadUrl,runtime)
+  wrongSession.searchParams.set('session','same-thread')
+  assert.equal((await fetch(wrongSession, {headers:{authorization:'Bearer '+service}})).status,404)
+  console.log('PASS: no-Viewer MCP GeoJSON export and authenticated artifact download round-tripped three edited shapes; other session denied.')
   await openViewers()
   for (const {entityId, style} of shapes) await assertShape(entityId,style)
   console.log('PASS: MCP tools reshaped a line and polygon in real Chromium; vertices, styles, stable IDs, tenant isolation and full Viewer reopen checked.')

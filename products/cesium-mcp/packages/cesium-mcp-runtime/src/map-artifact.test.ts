@@ -20,6 +20,60 @@ function session(overrides: Partial<MapSessionState> = {}): MapSessionState {
 }
 
 describe('createMapArtifact', () => {
+  it('downloads the requested live geometries in order, including moves, edits and right-hand rings, with no Viewer', async () => {
+    const store = new MemoryAssetStore(), runBrowserCommand = vi.fn()
+    const state = session({ connected: false, entities: [
+      { action: 'addMarker', entityId: 'point', layerId: 'p', createParams: { longitude: 3, latitude: 4, label: 'old' }, updateParams: { position: { longitude: 5, latitude: 6, height: 0 }, label: 'renamed' } },
+      { action: 'addPolyline', entityId: 'line', layerId: 'l', createParams: { coordinates: [[1,2], [4,5,123]] } },
+      { action: 'addPolygon', entityId: 'area', layerId: 'a', createParams: { coordinates: [[1,1,12],[1,2,13],[2,1,14]] }, updateParams: { position: { longitude: 99, latitude: 88 } } },
+      { action: 'addModel', entityId: 'other', layerId: 'm', createParams: { url: 'not-for-export' } },
+    ] })
+    const result = await createMapArtifact({ sessionId: 'thread-a', input: { type: 'entities', entityIds: ['area','line','point'] }, state, store, runBrowserCommand })
+    expect(runBrowserCommand).not.toHaveBeenCalled()
+    expect(result.asset).toMatchObject({ mimeType: 'application/geo+json', metadata: { featureCount: 3, artifactType: 'entities', geometryTypes: ['LineString','Point','Polygon'] } })
+    const points = (state.entities![2]!.createParams.coordinates as number[][])
+    expect(points).toHaveLength(3)
+    expect(JSON.parse(new TextDecoder().decode(store.getSource('thread-a',result.asset.assetId)))).toEqual({
+      type: 'FeatureCollection',
+      features: [
+        { type: 'Feature', id: 'area', properties: {}, geometry: { type: 'Polygon', coordinates: [[points[0],points[2],points[1],points[0]]] } },
+        { type: 'Feature', id: 'line', properties: {}, geometry: { type: 'LineString', coordinates: [[1,2],[4,5,123]] } },
+        { type: 'Feature', id: 'point', properties: { label: 'renamed' }, geometry: { type: 'Point', coordinates: [5,6,0] } },
+      ],
+    })
+    expect(store.getSource('another',result.asset.assetId)).toBeUndefined()
+  })
+
+  it('rejects invalid ID sets, missing or unsupported entities, and invalid persisted geometry atomically', async () => {
+    const store = new MemoryAssetStore(), runBrowserCommand = vi.fn()
+    const state = session({entities: [
+      { action: 'addMarker', entityId: 'point', layerId: 'p', createParams: { longitude: 0, latitude: 0 } },
+      { action: 'addPolygon', entityId: 'area', layerId: 'a', createParams: { coordinates: [[0,0],[1,1],[2,2]] } },
+      { action: 'addPolyline', entityId: 'line', layerId: 'l', createParams: { coordinates: [[0,0],[181,0]] } },
+      { action: 'addModel', entityId: 'model', layerId: 'm', createParams: { longitude: 1, latitude: 1 } },
+    ]})
+    const make = (ids?: string[], sid='thread-a') => createMapArtifact({ sessionId: sid, input: { type: 'entities', entityIds: ids }, state, store, runBrowserCommand })
+    for (const ids of [undefined, [], ['point', 'point'], ['point','unknown'], ['point','area'], ['line'], ['model'], Array.from({length:101},(_,i)=>String(i))]) {
+      await expect(make(ids)).rejects.toThrow()
+    }
+    await expect(make(['point'],'other')).rejects.toThrow()
+    expect(store.list('thread-a')).toEqual([])
+    expect(runBrowserCommand).not.toHaveBeenCalled()
+  })
+
+  it('bounds total exported vertices and avoids double closing rings across the antimeridian', async () => {
+    const store = new MemoryAssetStore(), runBrowserCommand = vi.fn()
+    const ring = [[179,0],[-179,0],[-179,1],[179,0]]
+    const state = session({entities: [{ action: 'addPolygon', entityId: 'ring', layerId: 'a', createParams: { coordinates: ring } }]})
+    const save = (ids: string[]) => createMapArtifact({sessionId:'thread-a', input: {type:'entities', entityIds: ids}, state, store, runBrowserCommand})
+    const saved = await save(['ring'])
+    expect(store.getGeoJson('thread-a', saved.asset.assetId)?.features[0]?.geometry?.coordinates).toEqual([ring])
+    const dense = Array.from({length:10000},(_,i) => [i%10,0])
+    state.entities = Array.from({length:6}, (_,i) => ({action:'addPolyline', entityId:String(i), layerId:String(i), createParams:{coordinates:dense}}))
+    await expect(save(state.entities.map(e=>e.entityId))).rejects.toThrow(/50000/)
+    expect(store.list('thread-a')).toHaveLength(1)
+  })
+
   it('stores a browser screenshot as PNG without returning base64', async () => {
     const store = new MemoryAssetStore({ now: () => Date.UTC(2026, 8, 21) })
     const runBrowserCommand = vi.fn().mockResolvedValue({

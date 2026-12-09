@@ -72,6 +72,16 @@ automatically moves an existing label anchor; an explicit `position` in the same
 call overrides it. Editing polygon holes or time-varying geometry is not supported.
 See the interactive drawing tools below for editing asset-backed annotations.
 
+Export the latest committed geometry without opening the Viewer: call
+`exportMapArtifact` with `{"type":"entities","entityIds":["<point>","<line>","<polygon>"]}`.
+It returns an authenticated GeoJSON download, not inline coordinates. IDs must
+belong to this map session and are exported in the requested order (1–100 unique
+IDs, up to 50,000 output positions). Features preserve the original IDs, optional
+labels and explicit vertex heights in metres; 2D input remains 2D. Polygons
+export a closed counter-clockwise outer ring, without extrusions or model files.
+Unknown, removed or unsupported IDs fail the entire export; nothing is silently
+omitted. This does not clip lines or polygons at the antimeridian.
+
 ## Interactive map drawing
 
 The built-in Viewer toolbar now has a **绘图** panel with point, open polyline,

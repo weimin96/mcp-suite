@@ -92,6 +92,7 @@ import {
   exportMapArtifactInputSchema,
   registerRuntimeSessionToolDefinitions,
 } from './runtime-session-tools.js'
+import { GeometryEntityNotFoundError } from './entity-geojson.js'
 import type { RuntimeSessionToolDependencies } from './runtime-session-tools.js'
 import {
   registerRuntimeSpecialToolDefinitions,
@@ -1093,7 +1094,7 @@ function writeAssetHttpError(res: ServerResponse, error: unknown): void {
       ? 409
     : error instanceof MapSessionCapacityError
       ? 503
-    : error instanceof SceneCheckpointNotFoundError
+    : error instanceof SceneCheckpointNotFoundError || error instanceof GeometryEntityNotFoundError
       ? 404
     : error instanceof MapSessionVersionConflictError
       ? 409
