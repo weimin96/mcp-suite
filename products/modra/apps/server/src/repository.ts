@@ -1,9 +1,10 @@
-import {readFileSync,renameSync,mkdirSync,readdirSync,existsSync,rmSync,openSync,writeFileSync,fsyncSync,closeSync} from 'node:fs';
+import {readFileSync,mkdirSync,readdirSync,existsSync,rmSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import type {Project,VersionSummary} from '@modra/shared';
 import {normalizeProject,restoreLegacyProject} from './model-document.js';
+import {publishRevision,writeAtomicFile} from './revision-files.js';
 
 type MigrationEnvelope={
   format:'modra-model-document';schemaVersion:2;
@@ -29,18 +30,7 @@ export class ProjectRepository {
     return join(this.root,id);
   }
   protected atomicWrite(path:string,content:string) {
-    const temp=path+'.'+crypto.randomUUID()+'.tmp';
-    let descriptor:number|undefined;
-    try{
-      descriptor=openSync(temp,'wx');
-      writeFileSync(descriptor,content);
-      fsyncSync(descriptor);
-      closeSync(descriptor);descriptor=undefined;
-      renameSync(temp,path);
-    }finally{
-      if(descriptor!==undefined)closeSync(descriptor);
-      if(existsSync(temp))rmSync(temp,{force:true});
-    }
+    writeAtomicFile(path,content);
   }
   private snapshotPath(id:string,revision:number){
     return join(this.directory(id),'versions',revision+'.json');
@@ -56,8 +46,14 @@ export class ProjectRepository {
    * A v1 write by an older server while v2 was active must fail closed.
    */
   primaryMode(id:string):'v1'|'v2'{
-    const source=this.readCurrent(id);
-    const file=this.primaryPath(id);
+    return this.readPrimary(id).format;
+  }
+  readPrimary(id:string){
+    const project=this.readCurrent(id);
+    return {project,format:this.primaryFormat(project)};
+  }
+  private primaryFormat(source:Project):'v1'|'v2'{
+    const file=this.primaryPath(source.id);
     if(!existsSync(file))return 'v1';
     const marker=JSON.parse(readFileSync(file,'utf8')) as PrimaryMarker;
     if(marker.format==='modra-primary-v1')return 'v1';
@@ -68,8 +64,8 @@ export class ProjectRepository {
     return 'v2';
   }
   activatePrimaryV2(id:string,expectedSourceRevision:number){
-    const project=this.get(id);
-    if(this.primaryMode(id)!=='v1')throw new Error('项目已经使用 v2 主格式');
+    const {project,format}=this.readPrimary(id);
+    if(format!=='v1')throw new Error('项目已经使用 v2 主格式');
     if(project.revision!==expectedSourceRevision)
       throw new Error('v1 版本已变化，必须先重新迁移原生分支');
     const marker:PrimaryMarker={
@@ -113,10 +109,16 @@ export class ProjectRepository {
   }
   getVersion(id:string,revision:number):Project {
     if(!Number.isSafeInteger(revision)||revision<1)throw new Error('无效的版本号');
-    const file=this.snapshotPath(id,revision);
+    return this.readVersion(this.get(id),revision);
+  }
+  private readVersion(head:Project,revision:number):Project{
+    if(revision===head.revision)return head;
+    const file=this.snapshotPath(head.id,revision);
     if(!existsSync(file))throw new Error('版本不存在');
-    if(revision>this.get(id).revision)throw new Error('版本尚未提交');
-    return JSON.parse(readFileSync(file,'utf8')) as Project;
+    if(revision>head.revision)throw new Error('版本尚未提交');
+    const snapshot=JSON.parse(readFileSync(file,'utf8')) as Project;
+    if(snapshot.id!==head.id||snapshot.revision!==revision)throw new Error('项目历史快照与版本号不一致');
+    return snapshot;
   }
   /** Reversible opt-in v2 sidecar. project.json and committed v1 history are
    * never overwritten, so old server binaries can continue reading the same
@@ -167,32 +169,26 @@ export class ProjectRepository {
     return {projectId:id,revision,removed:true};
   }
   save(project:Project,source:string) {
-    if(this.primaryModeForSave(project.id)==='v2')
-      throw new Error('v2 已是项目权威格式；旧版项目不可写入，请使用原生实例命令');
     const dir=this.directory(project.id);
     mkdirSync(join(dir,'versions'),{recursive:true});
     const head=join(dir,'project.json');
     if(existsSync(head)){
-      const committed=this.readCurrent(project.id);
+      const {project:committed,format}=this.readPrimary(project.id);
+      if(format==='v2')throw new Error('v2 已是项目权威格式；旧版项目不可写入，请使用原生实例命令');
       if(project.revision!==committed.revision+1)
         throw new Error('项目版本已变化，请重新加载后操作');
     }else if(project.revision!==1){
       throw new Error('首次保存项目时版本号必须为 1');
     }
     const payload=JSON.stringify(project,null,2);
-    this.atomicWrite(this.snapshotPath(project.id,project.revision),payload);
-    this.atomicWrite(join(dir,'versions',project.revision+'.meta.json'),JSON.stringify({source}));
-    // Head publication is the only commit point. Never move it earlier.
-    this.atomicWrite(head,payload);
-  }
-  private primaryModeForSave(id:string){
-    return existsSync(join(this.directory(id),'project.json'))?
-      this.primaryMode(id):'v1';
+    publishRevision({head,snapshot:this.snapshotPath(project.id,project.revision),
+      metadata:join(dir,'versions',project.revision+'.meta.json')},
+      payload,JSON.stringify({source}),(path,content)=>this.atomicWrite(path,content));
   }
   versions(id:string):VersionSummary[]{
     const current=this.get(id);
     return Array.from({length:current.revision},(_,i)=>current.revision-i).map(revision=>{
-      const snapshot=this.getVersion(id,revision);
+      const snapshot=this.readVersion(current,revision);
       const meta=join(this.directory(id),'versions',revision+'.meta.json');
       const source=existsSync(meta)?JSON.parse(readFileSync(meta,'utf8')).source:'unknown';
       return {revision,updatedAt:snapshot.updatedAt,objectCount:snapshot.objects.length,source};

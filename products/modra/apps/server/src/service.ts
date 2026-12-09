@@ -1,4 +1,3 @@
-import {EventEmitter} from 'node:events';
 import {createHash} from 'node:crypto';
 import {
   towerLayerDefaults,towerLayerKinds,towerLayerNames,
@@ -20,13 +19,16 @@ import {applyInstanceCommands,instanceCommandsSchema} from './native-instances.j
 import {materializeSharedObjects} from './model-document.js';
 import type {InstanceCommand,InstanceBranch} from '@modra/shared';
 import {compareSnapshots,validateComparison,type ComparisonInput} from './version-comparison.js';
-import {afterRevisionCommit,planRevisionTravel} from './version-travel.js';
+import {afterRevisionCommit,planRevisionTravel,type RevisionHistory} from './version-travel.js';
 
 type Preview={id:string;projectId:string;baseRevision:number;candidate:Project;mesh:MeshResult;createdAt:number};
+type ExportFormat='glb'|'obj'|'stl';
+type ExportComponent={objectId:string;component:TowerLayerKind;floor?:number};
+export type RevisionStream='project'|'native';
+export type ProjectChange={projectId:string;revision:number;source:string;format?:'v1'|'v2';removed?:boolean};
 
 export class ModraService {
-  readonly changes=new EventEmitter();
-  readonly previews=new Map<string,Preview>();
+  private readonly previews=new Map<string,Preview>();
   readonly meshCache=new MeshCache();
   readonly instanceCache=new MeshCache();
   readonly nativeTemplates=new NativeTemplateCache();
@@ -35,17 +37,27 @@ export class ModraService {
     stats:MeshEvaluationStats;revision:number;quality:MeshQualityReport;signature:string
   }>();
   private lastRebuild=new Map<string,{objectIds:string[];revision:number}>();
-  constructor(readonly repo=new ProjectRepository()){
-    this.instanceRepo=new NativeInstanceRepository(repo.root);
+  constructor(readonly repo=new ProjectRepository(),
+    private readonly publishChange?:(stream:RevisionStream,change:ProjectChange)=>void){
+    this.instanceRepo=new NativeInstanceRepository(repo);
+  }
+  private activeHead(id:string){
+    const {project,format}=this.repo.readPrimary(id);
+    if(format==='v1')return {format,project,revision:project.revision} as const;
+    const branch=this.instanceRepo.read(id);
+    if(branch.sourceRevision!==project.revision)
+      throw new Error('v2 权威分支来源版本与旧项目不一致');
+    return {format,project,branch,revision:branch.document.metadata.revision} as const;
   }
   primaryStatus(id:string){
-    const format=this.repo.primaryMode(id);
-    const legacyRevision=this.repo.get(id).revision;
-    if(format==='v1')return {projectId:id,format,revision:legacyRevision,legacyRevision};
-    const branch=this.instanceRepo.read(id);
-    if(branch.sourceRevision!==legacyRevision)
-      throw new Error('v2 权威分支来源版本与旧项目不一致');
-    return {projectId:id,format,revision:branch.document.metadata.revision,legacyRevision};
+    const head=this.activeHead(id);
+    return {projectId:id,format:head.format,revision:head.revision,legacyRevision:head.project.revision};
+  }
+  revisionSnapshot(id:string,stream:RevisionStream):ProjectChange{
+    const head=this.activeHead(id);
+    if(stream==='project')return {projectId:id,revision:head.revision,format:head.format,source:'connect'};
+    const branch=head.format==='v2'?head.branch:this.instanceRepo.readOptional(id);
+    return {projectId:id,revision:branch?.document.metadata.revision??0,source:'connect'};
   }
   activatePrimaryV2(id:string,expectedLegacyRevision:number,expectedNativeRevision:number){
     const legacy=this.repo.get(id),branch=this.instanceRepo.read(id);
@@ -59,9 +71,9 @@ export class ModraService {
     const rendered=this.nativeTemplates.render(branch)??this.instanceCache.render(projected);
     this.checkRenderedQuality(rendered.mesh,rendered.quality);
     this.repo.activatePrimaryV2(id,expectedLegacyRevision);
-    const result=this.primaryStatus(id);
-    this.changes.emit(id,{...result,source:'primary-activate'});
-    this.changes.emit(id+':native',{...result,source:'primary-activate'});
+    this.discardPreviews(id);
+    const result={projectId:id,format:'v2' as const,revision:expectedNativeRevision,legacyRevision:expectedLegacyRevision};
+    this.publishPrimarySwitch(result,'primary-activate');
     return result;
   }
   rollbackPrimaryV1(id:string,expectedNativeRevision:number){
@@ -69,24 +81,29 @@ export class ModraService {
     if(status.format!=='v2')throw new Error('项目未启用 v2 主格式');
     if(status.revision!==expectedNativeRevision)throw new ConflictError(status.revision);
     this.repo.rollbackPrimaryV1(id);
-    const result=this.primaryStatus(id);
-    this.changes.emit(id,{...result,source:'primary-rollback'});
-    this.changes.emit(id+':native',{...result,source:'primary-rollback'});
+    this.discardPreviews(id);
+    const result={...status,format:'v1' as const,revision:status.legacyRevision};
+    this.publishPrimarySwitch(result,'primary-rollback');
     return result;
   }
-  private legacyWritable(id:string){
-    if(this.repo.primaryMode(id)==='v2')
-      throw new Error('该项目正在使用 v2 主格式，请在原生实例工作台修改；旧版编辑操作已禁用');
+  private publishPrimarySwitch(head:ReturnType<ModraService['primaryStatus']>,source:string){
+    this.publishChange?.('project',{...head,source});
+    this.publishChange?.('native',{...head,source});
   }
-  private notifyNativeChange(id:string,revision:number,source:string){
+  private writableLegacyHead(id:string){
+    const head=this.repo.readPrimary(id);
+    if(head.format==='v2')
+      throw new Error('该项目正在使用 v2 主格式，请在原生实例工作台修改；旧版编辑操作已禁用');
+    return head.project;
+  }
+  private notifyNativeChange(id:string,format:'v1'|'v2',revision:number,source:string){
     const event={projectId:id,revision,source};
-    this.changes.emit(id+':native',event);
-    if(this.repo.primaryMode(id)==='v2')
-      this.changes.emit(id,{...event,format:'v2'});
+    this.publishChange?.('native',event);
+    if(format==='v2')this.publishChange?.('project',{...event,format});
   }
   nativeCreate(id:string){
-    const branch=this.instanceRepo.create(this.repo.get(id));
-    this.notifyNativeChange(id,branch.document.metadata.revision,'create');
+    const branch=this.instanceRepo.create(this.writableLegacyHead(id));
+    this.notifyNativeChange(id,'v1',branch.document.metadata.revision,'create');
     return branch;
   }
   nativeRead(id:string){return this.instanceRepo.read(id);}
@@ -94,56 +111,52 @@ export class ModraService {
     return this.instanceRepo.history(id,offset,limit);
   }
   nativeCommit(id:string,revision:number,commands:InstanceCommand[]){
-    const original=this.instanceRepo.read(id);
-    if(original.document.metadata.revision!==revision)
-      throw new ConflictError(original.document.metadata.revision);
+    const {format,branch:original}=this.writableNativeHead(id,revision);
     const next=applyInstanceCommands(original,instanceCommandsSchema.parse(commands));
-    // Verify the resulting shape before publishing the branch head; failed
-    // preview and quality checks must never advance the durable revision.
-    const projected=this.nativeAsProject(next);
-    this.checkEstimatedComplexity(projected);
-    const rendered=this.nativeTemplates.render(next)??this.instanceCache.render(projected);
-    this.checkRenderedQuality(rendered.mesh,rendered.quality);
-    const committed=this.instanceRepo.commit(id,revision,next,'instance-commands');
-    this.notifyNativeChange(id,committed.document.metadata.revision,'instance-commands');
-    return committed;
+    return this.publishNative(id,format,revision,next,'instance-commands');
   }
   nativeRestore(id:string,revision:number,targetRevision:number){
-    const current=this.instanceRepo.read(id);
-    if(current.document.metadata.revision!==revision)
-      throw new ConflictError(current.document.metadata.revision);
-    const target=this.instanceRepo.readVersion(id,targetRevision);
-    const projected=this.nativeAsProject(target);
-    this.checkEstimatedComplexity(projected);
-    const result=this.nativeTemplates.render(target)??this.instanceCache.render(projected);
-    this.checkRenderedQuality(result.mesh,result.quality);
-    const committed=this.instanceRepo.restore(id,revision,targetRevision);
-    this.notifyNativeChange(id,committed.document.metadata.revision,'restore');
-    return committed;
+    const {format,branch}=this.writableNativeHead(id,revision);
+    return this.publishNativeVersion(id,format,branch,targetRevision,'restore');
   }
   nativeTravel(id:string,revision:number,direction:'undo'|'redo'){
-    const current=this.instanceRepo.read(id);
-    if(current.document.metadata.revision!==revision)
-      throw new ConflictError(current.document.metadata.revision);
-    const {targetRevision}=planRevisionTravel(current.history??{},revision,direction);
+    const {format,branch}=this.writableNativeHead(id,revision);
+    const {targetRevision,...history}=planRevisionTravel(branch.history??{},revision,direction);
+    return this.publishNativeVersion(id,format,branch,targetRevision,direction,history);
+  }
+  private writableNativeHead(id:string,revision:number){
+    const head=this.activeHead(id);
+    const branch=head.format==='v2'?head.branch:this.instanceRepo.read(id);
+    this.requireRevision(branch.document.metadata.revision,revision);
+    return {format:head.format,branch};
+  }
+  private publishNativeVersion(id:string,format:'v1'|'v2',current:InstanceBranch,targetRevision:number,
+    source:string,history?:RevisionHistory){
     const target=this.instanceRepo.readVersion(id,targetRevision);
-    const projected=this.nativeAsProject(target);
+    const revision=current.document.metadata.revision;
+    target.document.metadata.revision=revision;
+    target.document.metadata.createdAt=current.document.metadata.createdAt;
+    return this.publishNative(id,format,revision,target,source,history);
+  }
+  private publishNative(id:string,format:'v1'|'v2',revision:number,candidate:InstanceBranch,
+    source:string,history?:RevisionHistory){
+    const projected=this.nativeAsProject(candidate);
     this.checkEstimatedComplexity(projected);
-    const rendered=this.nativeTemplates.render(target)??this.instanceCache.render(projected);
+    const rendered=this.nativeTemplates.render(candidate)??this.instanceCache.render(projected);
     this.checkRenderedQuality(rendered.mesh,rendered.quality);
-    const committed=this.instanceRepo.travel(id,revision,direction);
-    this.notifyNativeChange(id,committed.document.metadata.revision,direction);
+    const committed=this.instanceRepo.commit(id,revision,candidate,source,history);
+    this.notifyNativeChange(id,format,committed.document.metadata.revision,source);
     return committed;
   }
   nativeDrop(id:string,revision:number){
-    this.legacyWritable(id);
+    this.writableLegacyHead(id);
     const current=this.instanceRepo.read(id);
     if(current.document.metadata.revision!==revision)
       throw new ConflictError(current.document.metadata.revision);
     this.instanceRepo.drop(id,revision);
     this.instanceCache.clear();
     this.nativeTemplates.clear();
-    this.changes.emit(id+':native',{projectId:id,revision:0,
+    this.publishChange?.('native',{projectId:id,revision:0,
       source:'drop',removed:true});
     return {projectId:id,removed:true};
   }
@@ -165,8 +178,10 @@ export class ModraService {
       stats:prepared.stats,validation:prepared.validation,
       triangles:prepared.mesh.triangles,bounds:prepared.mesh.bounds};
   }
-  nativeExportBrepShell(id:string,shellId:string,format:'glb'|'obj'|'stl'){
-    return exportMesh(prepareShellMesh(this.nativeShellProject(id),shellId).mesh,format);
+  nativeExportBrepShell(id:string,shellId:string,format:ExportFormat,revision?:number){
+    const project=this.nativeShellProject(id);
+    this.requireRevision(project.revision,revision);
+    return exportMesh(prepareShellMesh(project,shellId).mesh,format);
   }
   nativeGeometryImpact(id:string,geometryId:string){
     const branch=this.instanceRepo.read(id);
@@ -193,48 +208,49 @@ export class ModraService {
       ...(document.groups!==undefined?{groups:document.groups}:{}),
       ...(document.shells!==undefined?{brepShells:document.shells}:{})};
   }
-  nativeMesh(id:string){
-    const branch=this.instanceRepo.read(id);
+  private renderNative(branch:InstanceBranch,revision?:number){
+    this.requireRevision(branch.document.metadata.revision,revision);
     const rendered=this.nativeTemplates.render(branch)??
       this.instanceCache.render(this.nativeAsProject(branch));
     return {revision:branch.document.metadata.revision,
       mesh:rendered.mesh,quality:rendered.quality,stats:rendered.stats};
   }
+  nativeMesh(id:string,revision?:number){
+    return this.renderNative(this.instanceRepo.read(id),revision);
+  }
   nativeRenderPlan(id:string){
     const branch=this.instanceRepo.read(id);
     const compact=this.nativeTemplates.plan(branch);
     if(compact)return compact;
-    const result=this.nativeMesh(id);
+    const result=this.renderNative(branch);
     return {
       revision:result.revision,mode:'legacy' as const,
       mesh:result.mesh,triangles:result.mesh.triangles,
       bounds:result.mesh.bounds,generatedTemplates:0,reusedTemplates:0
     };
   }
-  nativeExport(id:string,format:'glb'|'obj'|'stl'){
-    const rendered=this.nativeMesh(id);
+  private exportNative(branch:InstanceBranch,format:ExportFormat,revision?:number){
+    const rendered=this.renderNative(branch,revision);
     if(!rendered.quality.valid)
       throw new Error('原生实例导出失败：模型拓扑质量不符合要求');
     return {revision:rendered.revision,buffer:exportMesh(rendered.mesh,format)};
   }
-  list(){return this.repo.list().map(project=>this.repo.primaryMode(project.id)==='v2'?
-    this.nativeAsProject(this.instanceRepo.read(project.id)):project)
+  nativeExport(id:string,format:ExportFormat,revision?:number){
+    return this.exportNative(this.instanceRepo.read(id),format,revision);
+  }
+  list(){return this.repo.list().map(project=>this.repo.primaryMode(project.id)==='v2'?this.get(project.id):project)
     .sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));}
-  get(id:string){return this.repo.primaryMode(id)==='v2'?
-    this.nativeAsProject(this.instanceRepo.read(id)):this.repo.get(id);}
+  get(id:string){
+    const head=this.activeHead(id);
+    return head.format==='v2'?this.nativeAsProject(head.branch):head.project;
+  }
   versions(id:string){
-    if(this.repo.primaryMode(id)==='v1')return this.repo.versions(id);
-    const history=this.instanceRepo.history(id,0,100);
-    // The native repository pages metadata, so large native histories need
-    // only an inexpensive metadata walk, not hundreds of mesh snapshots.
-    const items=[...history.items];
-    for(let offset=items.length;offset<history.total;offset+=100)
-      items.push(...this.instanceRepo.history(id,offset,100).items);
-    return items.map(item=>({revision:item.revision,updatedAt:item.updatedAt,
+    if(this.activeHead(id).format==='v1')return this.repo.versions(id);
+    return this.instanceRepo.versions(id).map(item=>({revision:item.revision,updatedAt:item.updatedAt,
       objectCount:item.sceneCount,source:item.source}));
   }
   getVersion(id:string,revision:number){
-    return this.repo.primaryMode(id)==='v2'?
+    return this.activeHead(id).format==='v2'?
       this.nativeAsProject(this.instanceRepo.readVersion(id,revision)):
       this.repo.getVersion(id,revision);
   }
@@ -245,6 +261,10 @@ export class ModraService {
   }
   private render(project:Project){
     const result=this.meshCache.render(project);
+    this.recordRender(project,result);
+    return result;
+  }
+  private recordRender(project:Project,result:ReturnType<MeshCache['render']>){
     this.latest.set(project.id,{
       revision:project.revision,stats:result.stats,quality:result.quality,
       signature:this.geometrySignature(project)
@@ -254,10 +274,15 @@ export class ModraService {
         objectIds:result.stats.generated,revision:project.revision
       });
     }
-    return result;
   }
-  mesh(id:string){return this.repo.primaryMode(id)==='v2'?
-    this.nativeMesh(id).mesh:this.render(this.repo.get(id)).mesh;}
+  private requireRevision(actual:number,expected?:number){
+    if(expected!==undefined&&actual!==expected)throw new ConflictError(actual);
+  }
+  mesh(id:string,revision?:number){
+    const head=this.activeHead(id);
+    this.requireRevision(head.revision,revision);
+    return head.format==='v2'?this.renderNative(head.branch).mesh:this.render(head.project).mesh;
+  }
   nurbsPoint(projectId:string,objectId:string,u:number,v?:number){
     const project=this.get(projectId);
     const object=project.objects.find(entry=>entry.id===objectId);
@@ -290,20 +315,24 @@ export class ModraService {
       stats:prepared.stats,validation:prepared.validation,
       triangles:prepared.mesh.triangles,bounds:prepared.mesh.bounds};
   }
-  exportBrepShell(projectId:string,shellId:string,format:'glb'|'obj'|'stl'){
-    const prepared=this.brepShellMesh(projectId,shellId);
+  exportBrepShell(projectId:string,shellId:string,format:ExportFormat,revision?:number){
+    const project=this.get(projectId);
+    this.requireRevision(project.revision,revision);
+    const prepared=prepareShellMesh(project,shellId);
     return exportMesh(prepared.mesh,format);
   }
-  quality(id:string){
-    if(this.repo.primaryMode(id)==='v2'){
-      const result=this.nativeMesh(id);
+  quality(id:string,revision?:number){
+    const head=this.activeHead(id);
+    this.requireRevision(head.revision,revision);
+    if(head.format==='v2'){
+      const result=this.renderNative(head.branch);
       return {revision:result.revision,quality:result.quality,
         cache:{hits:this.instanceCache.counters.hits,misses:this.instanceCache.counters.misses,
           entries:this.instanceCache.size,bytes:this.instanceCache.usedBytes},
         latestEvaluation:{revision:result.revision,stats:result.stats},
         lastRebuild:{revision:result.revision,objectIds:result.stats.generated}};
     }
-    const project=this.repo.get(id);
+    const project=head.project;
     let previous=this.latest.get(id);
     if(!previous||previous.revision!==project.revision||
       previous.signature!==this.geometrySignature(project)){
@@ -317,18 +346,32 @@ export class ModraService {
       lastRebuild:this.lastRebuild.get(id)??null};
   }
   create(name?:string){
-    if(name && (name.length>120 || !name.trim()))throw new Error('无效的项目名称');
-    const project=newProject(name?.trim());
-    this.verify(project);
-    this.repo.save(project,'create');
-    return project;
+    return this.createProject(crypto.randomUUID(),name);
   }
-  verify(project:Project):MeshResult{
+  createProject(id:string,name?:string){
+    if(name && (name.length>120 || !name.trim()))throw new Error('无效的项目名称');
+    return this.publishLegacy(newProject(name?.trim(),id),'create');
+  }
+  deleteProject(id:string){
+    this.repo.delete(id);
+    this.discardPreviews(id);
+    this.latest.delete(id);
+    this.lastRebuild.delete(id);
+  }
+  private verify(project:Project){
     verifyProject(project);
     this.checkEstimatedComplexity(project);
-    const {mesh,quality}=this.render(project);
-    this.checkRenderedQuality(mesh,quality);
-    return mesh;
+    const result=this.meshCache.render(project);
+    this.checkRenderedQuality(result.mesh,result.quality);
+    return result;
+  }
+  private publishLegacy(project:Project,source:string){
+    const rendered=this.verify(project);
+    this.repo.save(project,source);
+    this.recordRender(project,rendered);
+    this.discardPreviews(project.id);
+    this.publishChange?.('project',{projectId:project.id,revision:project.revision,source});
+    return project;
   }
   private checkEstimatedComplexity(project:Project){
     const estimated=evaluateGeometry(project).filter(o=>o.visible).reduce((sum,o)=>{
@@ -364,13 +407,12 @@ export class ModraService {
     }
   }
   preview(id:string,revision:number,commands:unknown){
-    this.legacyWritable(id);
+    const current=this.writableLegacyHead(id);
     this.sweep();
     if(this.previews.size>=32)throw new Error('待提交的预览数量已达上限');
-    const current=this.repo.get(id);
-    if(current.revision!==revision)throw new ConflictError(current.revision);
+    this.requireRevision(current.revision,revision);
     const candidate=applyCommands(current,commands);
-    const mesh=this.verify(candidate);
+    const {mesh}=this.verify(candidate);
     const entry:Preview={
       id:crypto.randomUUID(),projectId:id,baseRevision:revision,
       candidate,mesh,createdAt:Date.now()
@@ -379,58 +421,52 @@ export class ModraService {
     return {previewId:entry.id,baseRevision:revision,project:candidate,mesh};
   }
   commit(id:string,revision:number,source:string,options:{previewId?:string;commands?:unknown}){
-    this.legacyWritable(id);
-    const current=this.repo.get(id);
-    if(current.revision!==revision)throw new ConflictError(current.revision);
+    const current=this.writableLegacyHead(id);
+    this.requireRevision(current.revision,revision);
+    this.sweep();
     let candidate:Project;
     if(options.previewId){
       const preview=this.previews.get(options.previewId);
-      if(!preview||preview.projectId!==id||preview.baseRevision!==revision||Date.now()-preview.createdAt>1200000)
+      if(!preview||preview.projectId!==id||preview.baseRevision!==revision)
         throw new Error('预览已过期，请重新生成');
       candidate=preview.candidate;
     } else if(options.commands){
       candidate=applyCommands(current,options.commands);
     } else throw new Error('缺少预览标识或建模命令');
-    this.verify(candidate);
-    candidate.revision=current.revision+1;
-    candidate.updatedAt=new Date().toISOString();
-    Object.assign(candidate,afterRevisionCommit(current,current.revision));
-    this.repo.save(candidate,source);
-    if(options.previewId)this.previews.delete(options.previewId);
-    this.changes.emit(id,{projectId:id,revision:candidate.revision,source});
-    return candidate;
+    return this.publishLegacy({...candidate,revision:current.revision+1,updatedAt:new Date().toISOString(),
+      ...afterRevisionCommit(current,current.revision)},source);
   }
   restore(id:string,revision:number,targetRevision:number){
-    this.legacyWritable(id);
-    const current=this.repo.get(id);
-    if(current.revision!==revision)throw new ConflictError(current.revision);
+    const current=this.writableLegacyHead(id);
+    this.requireRevision(current.revision,revision);
     const original=this.repo.getVersion(id,targetRevision);
     const next:Project={...original,id,revision:revision+1,createdAt:current.createdAt,
       updatedAt:new Date().toISOString(),
       ...afterRevisionCommit(current,revision)};
-    this.verify(next);
-    this.repo.save(next,'restore');
-    this.changes.emit(id,{projectId:id,revision:next.revision,source:'restore'});
-    return next;
+    return this.publishLegacy(next,'restore');
   }
   travel(id:string,revision:number,direction:'undo'|'redo'):Project{
-    this.legacyWritable(id);
-    const current=this.repo.get(id);
-    if(current.revision!==revision)throw new ConflictError(current.revision);
+    const current=this.writableLegacyHead(id);
+    this.requireRevision(current.revision,revision);
     const {targetRevision,...history}=planRevisionTravel(current,revision,direction);
     const original=this.repo.getVersion(id,targetRevision);
     const next:Project={...original,id,createdAt:current.createdAt,
       revision:revision+1,updatedAt:new Date().toISOString(),
       ...history};
-    this.verify(next);
-    this.repo.save(next,direction);
-    this.changes.emit(id,{projectId:id,revision:next.revision,source:direction});
-    return next;
+    return this.publishLegacy(next,direction);
   }
-  export(id:string,format:'glb'|'obj'|'stl',
-    selected?:{objectId:string;component:TowerLayerKind;floor?:number}){
-    if(this.repo.primaryMode(id)==='v2'&&!selected)return this.nativeExport(id,format).buffer;
-    const project=this.get(id);
+  export(id:string,format:ExportFormat,selected?:ExportComponent){
+    return this.exportCurrent(id,format,selected).buffer;
+  }
+  exportCurrent(id:string,format:ExportFormat,selected?:ExportComponent,revision?:number,expectedDigest?:string){
+    const head=this.activeHead(id);
+    this.requireRevision(head.revision,revision);
+    const digest=createHash('sha256').update(JSON.stringify({
+      format:head.format,snapshot:head.format==='v2'?head.branch:head.project
+    })).digest('hex');
+    if(expectedDigest!==undefined&&expectedDigest!==digest)throw new ConflictError(head.revision);
+    if(head.format==='v2'&&!selected)return {...this.exportNative(head.branch,format),digest};
+    const project=head.format==='v2'?this.nativeAsProject(head.branch):head.project;
     if(selected){
       const object=project.objects.find(o=>o.id===selected.objectId);
       if(object?.kind!=='latticeTower'||!towerLayerKinds.includes(selected.component)){
@@ -451,7 +487,7 @@ export class ModraService {
     }
     const rendered=this.render(project);
     if(!rendered.quality.valid)throw new Error('导出失败：模型拓扑质量不符合要求');
-    return exportMesh(rendered.mesh,format,selected);
+    return {revision:project.revision,digest,buffer:exportMesh(rendered.mesh,format,selected)};
   }
   // Read a committed snapshot in the requested store, never through the active
   // primary pointer. A dropped/recreated native fork may reuse revision numbers.
@@ -610,14 +646,16 @@ export class ModraService {
     this.sweep();
     const preview=this.previews.get(previewId);
     if(!preview||preview.projectId!==id)throw new Error('预览不存在或已过期');
-    const current=this.repo.get(id);
-    if(current.revision!==preview.baseRevision)
-      throw new ConflictError(current.revision);
+    const current=this.writableLegacyHead(id);
+    this.requireRevision(current.revision,preview.baseRevision);
     return preview.mesh;
   }
   cancelPreview(id:string,previewId:string){
     const preview=this.previews.get(previewId);
     if(preview?.projectId===id)this.previews.delete(previewId);
+  }
+  private discardPreviews(projectId:string){
+    for(const [id,preview] of this.previews)if(preview.projectId===projectId)this.previews.delete(id);
   }
   private sweep(){
     for(const [id,p] of this.previews)if(Date.now()-p.createdAt>1200000)this.previews.delete(id);

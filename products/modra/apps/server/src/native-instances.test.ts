@@ -456,7 +456,7 @@ test('legacy native snapshots without history remain traversable and become vers
 test('native snapshots cannot expose orphan writes or accept tampered revision heads',()=>fixture((service,root)=>{
   const project=service.create('integrity');
   const branch=service.nativeCreate(project.id);
-  const repo=new NativeInstanceRepository(root);
+  const repo=new NativeInstanceRepository(service.repo);
   const parent=join(root,project.id,'native-instances');
   writeFileSync(join(parent,'versions','2.json'),JSON.stringify({
     ...branch,document:{...branch.document,metadata:{

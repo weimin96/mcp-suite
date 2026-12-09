@@ -1,17 +1,10 @@
-import {AsyncLocalStorage} from 'node:async_hooks';
+import type {Response} from 'express';
+import {isSpaceId} from './worker-commands.js';
 
 export const DEFAULT_SPACE_ID='default';
 
-const spaceContext=new AsyncLocalStorage<string>();
-
-export function currentSpaceId(){
-  return spaceContext.getStore()??DEFAULT_SPACE_ID;
-}
-
-export function runInSpace<T>(spaceId:string,callback:()=>T):T{
-  return spaceContext.run(spaceId,callback);
-}
-
-export function scopedEventName(spaceId:string,event:string){
-  return spaceId===DEFAULT_SPACE_ID?event:`${spaceId}:${event}`;
+export function requestSpace(response:Response):string{
+  const spaceId:unknown=response.locals.modraSpaceId;
+  if(!isSpaceId(spaceId))throw new Error('请求缺少有效的授权资源空间');
+  return spaceId;
 }

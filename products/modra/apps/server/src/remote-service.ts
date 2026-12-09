@@ -1,51 +1,22 @@
+import {createHash,randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {Worker} from 'node:worker_threads';
-import type {ModraService} from './service.js';
 import {ConflictError} from './service.js';
-import {currentSpaceId,scopedEventName} from './request-context.js';
-
-const methodNames=[
-  'list','get','create','mesh','quality','versions','getVersion','legacyVersion','primaryStatus',
-  'activatePrimaryV2','rollbackPrimaryV1','nurbsPoint','brep',
-  'brepShell','brepShellTopology','brepShellMesh','brepShellMeshSummary','exportBrepShell',
-  'preview','commit','restore','travel','export','describeVersionExport','exportVersion','compareVersions','inspect','objectMesh',
-  'dependencies','featureGraph','featureRebuildPlan','modelDocument','sceneHierarchy',
-  'migrateRevisionV2','readMigrationV2','rollbackMigrationV2',
-  'nativeCreate','nativeRead','nativeHistory','nativeCommit','nativeRestore','nativeTravel',
-  'nativeDrop','nativeMesh','nativeExport','nativeSceneHierarchy','nativeFeatureGraph','nativeObjects',
-  'nativeRenderPlan','nativeGeometryImpact',
-  'nativeBrepShell','nativeBrepShellMeshSummary','nativeExportBrepShell',
-  'previewMesh','cancelPreview'
-] as const satisfies readonly (keyof ModraService)[];
-type Method=typeof methodNames[number];
-type AsyncMethods={
-  [K in Method]:ModraService[K] extends (...args:infer A)=>infer R?
-    (...args:A)=>Promise<Awaited<R>>:never
-};
-export type RemoteModraService=AsyncMethods&{
-  deleteProject:(id:string)=>Promise<void>;
-  readonly changes:EventEmitter;
-  close:()=>Promise<void>;
-};
+import {
+  isProjectId,isSpaceId,projectCommands,
+  type Command,type ProjectOperations,type ScopedModraService,type WorkerReply,type WorkerRequest
+} from './worker-commands.js';
 
 type Pending={
   resolve:(value:unknown)=>void;
   reject:(error:Error)=>void;
   workerIndex:number;
-  spaceId:string;
-  method:string;
-  projectId?:string;
 };
-type WorkerError={name:string;message:string;actualRevision?:number};
-type WorkerMessage={id?:number;ok?:boolean;result?:unknown;error?:WorkerError;
-  kind?:string;event?:string;value?:unknown;spaceId?:string};
 type WorkerSlot={worker:Worker|null;load:number};
 
-/** A project is pinned to one worker so its preview/cache state and JSON
- * single-writer invariant stay local. Different projects can run in parallel.
- * A failed worker rejects its own in-flight calls; writes are never replayed.
- */
-export function createRemoteService(options:{projectRoot?:string;workerCount?:number;maxQueue?:number}={}):RemoteModraService{
+export type ModraWorkerPool=ReturnType<typeof createRemoteService>;
+
+export function createRemoteService(options:{projectRoot?:string;workerCount?:number;maxQueue?:number}={}){
   const workerCount=options.workerCount??1;
   const maxQueue=options.maxQueue??64;
   if(!Number.isInteger(workerCount)||workerCount<1||workerCount>16)
@@ -54,16 +25,19 @@ export function createRemoteService(options:{projectRoot?:string;workerCount?:nu
     throw new Error('几何任务队列上限必须是正整数');
 
   const changes=new EventEmitter();
+  // There can be several SSE clients for the same project and stream.
+  changes.setMaxListeners(0);
   const slots:WorkerSlot[]=Array.from({length:workerCount},()=>({worker:null,load:0}));
   const pending=new Map<number,Pending>();
-  const projectWorkers=new Map<string,number>();
   let sequence=0;
   let nextWorker=0;
-  let closed=false;
+  let closing:Promise<void>|undefined;
 
-  const affinityKey=(spaceId:string,projectId:string)=>spaceId+'\0'+projectId;
-  const failWorker=(index:number,reason:Error)=>{
+  const eventName=(spaceId:string,projectId:string,stream:string)=>JSON.stringify([spaceId,projectId,stream]);
+  const failWorker=(index:number,instance:Worker,reason:Error)=>{
     const slot=slots[index];
+    if(slot.worker!==instance)return;
+    slot.worker=null;
     for(const [id,waiting] of pending){
       if(waiting.workerIndex!==index)continue;
       pending.delete(id);
@@ -74,43 +48,27 @@ export function createRemoteService(options:{projectRoot?:string;workerCount?:nu
   const start=(index:number)=>{
     const slot=slots[index];
     if(slot.worker)return slot.worker;
-    if(closed)throw new Error('Modra 计算服务已关闭');
     const dev=import.meta.url.endsWith('.ts');
     const instance=new Worker(new URL(dev?'./service-worker.ts':'./service-worker.js',import.meta.url),{
-      execArgv:dev?['--import','tsx']:[],workerData:options
+      execArgv:dev?['--import','tsx']:[],workerData:{projectRoot:options.projectRoot}
     });
     slot.worker=instance;
-    instance.on('message',(msg:WorkerMessage)=>{
+    instance.on('message',(msg:WorkerReply)=>{
+      if(slot.worker!==instance)return;
       if(msg.kind==='change'){
-        if(msg.event)changes.emit(scopedEventName(msg.spaceId??'default',msg.event),msg.value);
+        changes.emit(eventName(msg.spaceId,msg.change.projectId,msg.stream),msg.change);
         return;
       }
-      if(typeof msg.id!=='number')return;
       const waiting=pending.get(msg.id);
-      if(!waiting)return;
+      if(!waiting||waiting.workerIndex!==index)return;
       pending.delete(msg.id);
-      slot.load=Math.max(0,slot.load-1);
-      if(msg.ok){
-        if(waiting.method==='create'&&msg.result&&typeof msg.result==='object'&&
-          'id' in msg.result&&typeof msg.result.id==='string')
-          projectWorkers.set(affinityKey(waiting.spaceId,msg.result.id),index);
-        if(waiting.method==='repo.delete'&&waiting.projectId)
-          projectWorkers.delete(affinityKey(waiting.spaceId,waiting.projectId));
-        waiting.resolve(msg.result);
-      }else if(msg.error?.name==='ConflictError'||msg.error?.actualRevision!==undefined)
-        waiting.reject(new ConflictError(msg.error.actualRevision??0));
-      else waiting.reject(new Error(msg.error?.message??'几何计算服务执行失败'));
+      slot.load--;
+      if(msg.ok)waiting.resolve(msg.result);
+      else if(msg.error.actualRevision!==undefined)waiting.reject(new ConflictError(msg.error.actualRevision));
+      else waiting.reject(new Error(msg.error.message));
     });
-    instance.on('error',error=>{
-      if(slot.worker!==instance)return;
-      slot.worker=null;
-      failWorker(index,new Error('Modra 几何计算进程异常：'+error.message));
-    });
-    instance.on('exit',code=>{
-      if(slot.worker!==instance)return;
-      slot.worker=null;
-      failWorker(index,new Error('Modra 几何计算进程已退出（'+code+'），请重试请求'));
-    });
+    instance.on('error',error=>failWorker(index,instance,new Error('Modra 几何计算进程异常：'+error.message)));
+    instance.on('exit',code=>failWorker(index,instance,new Error('Modra 几何计算进程已退出（'+code+'），请重试请求')));
     return instance;
   };
 
@@ -124,46 +82,60 @@ export function createRemoteService(options:{projectRoot?:string;workerCount?:nu
     return selected;
   };
 
-  const request=(method:string,args:unknown[]):Promise<unknown>=>{
+  const request=(command:Command):Promise<unknown>=>{
+    if(closing)return Promise.reject(new Error('Modra 计算服务已关闭'));
     if(pending.size>=maxQueue)return Promise.reject(new Error(`几何任务队列已满（${maxQueue}），请稍后重试`));
-    const spaceId=currentSpaceId();
-    const first=args[0];
-    const projectId=method!=='create'&&method!=='list'&&typeof first==='string'&&
-      /^[0-9a-f-]{36}$/.test(first)?first:undefined;
-    const key=projectId?affinityKey(spaceId,projectId):undefined;
-    const workerIndex=key&&projectWorkers.has(key)?projectWorkers.get(key)!:leastLoadedWorker();
-    if(key)projectWorkers.set(key,workerIndex);
+    if(command.scope==='project'&&!isProjectId(command.projectId))
+      return Promise.reject(new Error('无效的项目 ID'));
+    // Allocate the ID before creation. Every operation for an existing or
+    // not-yet-published project then reaches the same writer for this pool.
+    const workerIndex=command.scope==='space'?leastLoadedWorker():
+      createHash('sha256').update(command.spaceId).update('\0').update(command.projectId)
+        .digest().readUInt32BE(0)%slots.length;
 
     return new Promise((resolve,reject)=>{
-      let id:number|undefined;
-      try{
-        const instance=start(workerIndex);
-        id=++sequence;
-        pending.set(id,{resolve,reject,workerIndex,spaceId,method,projectId});
-        slots[workerIndex].load++;
-        instance.postMessage({id,method,args,spaceId});
-      }catch(error){
-        if(id!==undefined)pending.delete(id);
-        slots[workerIndex].load=Math.max(0,slots[workerIndex].load-1);
+      const instance=start(workerIndex);
+      const id=++sequence;
+      pending.set(id,{resolve,reject,workerIndex});
+      slots[workerIndex].load++;
+      try{instance.postMessage({...command,id} satisfies WorkerRequest);}
+      catch(error){
+        pending.delete(id);
+        slots[workerIndex].load--;
         reject(error);
       }
     });
   };
 
-  const methods=Object.fromEntries(methodNames.map(name=>[
-    name,(...args:unknown[])=>request(name,args)
-  ]));
-  return {...methods,changes,
-    deleteProject:(id:string)=>request('repo.delete',[id]) as Promise<void>,
-    close:async()=>{
-      closed=true;
-      const workers=slots.map(slot=>slot.worker).filter((worker):worker is Worker=>worker!==null);
-      for(const slot of slots)slot.worker=null;
-      await Promise.all(workers.map(worker=>worker.terminate()));
-      const reason=new Error('Modra 计算服务已关闭');
-      for(const {reject} of pending.values())reject(reason);
+  const forSpace=(spaceId:string):ScopedModraService=>{
+    if(!isSpaceId(spaceId))throw new Error('无效的 API Key 资源空间');
+    const methods=Object.fromEntries(projectCommands.filter(name=>name!=='createProject').map(name=>[
+      name,(projectId:string,...args:unknown[])=>request({scope:'project',name,spaceId,projectId,args} as Command)
+    ])) as ProjectOperations;
+    return {
+      ...methods,spaceId,
+      create:name=>request({scope:'project',name:'createProject',projectId:randomUUID(),spaceId,args:[name]}) as
+        ReturnType<ScopedModraService['create']>,
+      list:()=>request({scope:'space',name:'list',spaceId}) as ReturnType<ScopedModraService['list']>,
+      subscribe(projectId,stream,listener){
+        const name=eventName(spaceId,projectId,stream);
+        changes.on(name,listener);
+        return ()=>{changes.off(name,listener);};
+      }
+    };
+  };
+  const close=()=>{
+    closing??=(async()=>{
+      const workers=slots.flatMap(slot=>slot.worker?[slot.worker]:[]);
+      for(const slot of slots){slot.worker=null;slot.load=0;}
+      const error=new Error('Modra 计算服务已关闭');
+      for(const {reject} of pending.values())reject(error);
       pending.clear();
-      for(const slot of slots)slot.load=0;
-    }
-  } as RemoteModraService;
+      changes.removeAllListeners();
+      await Promise.all(workers.map(worker=>worker.terminate()));
+    })();
+    return closing;
+  };
+
+  return {forSpace,close};
 }
