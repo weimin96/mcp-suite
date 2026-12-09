@@ -55,7 +55,15 @@ async function wfs(req,res){
   if(!res.destroyed){res.writeHead(200,{'Content-Type':'application/geo+json','Access-Control-Allow-Origin':origin,'Cache-Control':'no-store'})
     res.end(JSON.stringify({type:'FeatureCollection',features,numberReturned:features.length,numberMatched:matched}))}
 }
-const fixture=createServer((req,res)=>{void wfs(req,res).catch(e=>{errors.push(e);res.writeHead(400);res.end('Bad fixture request')})})
+// A desktop port monitor may independently send HEAD / to any new loopback port.
+// Never count that probe as a WFS request. A query, Viewer Origin, GIS Accept
+// header, GET or other path is not exempt: the full protocol checks still run.
+const isRootProbe=({method,url,headers})=>method==='HEAD'&&url==='/'&&headers.origin===undefined&&
+  (headers.accept===undefined||headers.accept==='*/*')
+const fixture=createServer((req,res)=>{
+  if(isRootProbe(req)){res.writeHead(404);res.end();return}
+  void wfs(req,res).catch(e=>{errors.push(e);res.writeHead(400);res.end('Bad fixture request')})
+})
 async function listen(s){s.listen(0,host);await once(s,'listening');return 'http://'+host+':'+s.address().port}
 const closeServer=s=>new Promise((resolve,reject)=>s.close(e=>e?reject(e):resolve()))
 async function until(label,check){
@@ -134,7 +142,14 @@ async function checkStyledPoint(){
   await until('categorized WFS point actually rendered in magenta',async()=>(await browser('eval',sample))==='true')
 }
 try{
-  fixtureOrigin=await listen(fixture);await cp(assets,dist,{recursive:true})
+  fixtureOrigin=await listen(fixture)
+  assert.equal((await fetch(fixtureOrigin+'/',{method:'HEAD'})).status,404,'non-WFS loopback monitor probe')
+  for(const [method,url,headers] of [
+    ['GET','/',{}],['HEAD','/?service=WFS',{}],['HEAD','/fixture/wfs',{}],
+    ['HEAD','/',{origin:'http://127.0.0.1'}],['HEAD','/',{accept:'application/geo+json'}],
+  ])assert.equal(isRootProbe({method,url,headers}),false,'must not mask malformed WFS request')
+  assert.equal(requests.length,0);assert.deepEqual(errors,[])
+  await cp(assets,dist,{recursive:true})
   await writeFile(join(dist,'business-layers.json'),JSON.stringify([{id:sourceId,name,kind:'wfs',url:fixtureOrigin+'/fixture/wfs',typeName:'demo:sites'}]))
   await startRuntime();await connect()
   const sources=await until('approved WFS',async()=>{const r=(await ok('list_business_sources')).result;return r.some(s=>s.id===sourceId&&s.kind==='wfs')&&r})
