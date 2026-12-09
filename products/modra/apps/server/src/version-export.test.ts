@@ -4,6 +4,65 @@ import {randomBytes} from 'node:crypto';
 import {versionExportPath} from '@modra/shared';
 import {api} from './test-http-fixture.js';
 
+test('current export and SSE identify the active format even when the revision number is unchanged',
+  {timeout:25000},async t=>{
+  const request=await api(t,{MODRA_WORKERS:'2'});
+  const project=await (await request('/api/projects','POST',undefined,{name:'Two active formats'})).json();
+  const path='/api/projects/'+project.id;
+  const commit=await request(path+'/commit','POST',undefined,{
+    baseRevision:1,commands:[{op:'rename_project',name:'v1 committed'}]
+  });
+  assert.equal(commit.status,200);
+  assert.equal((await request(path+'/native-instances','POST',undefined,{})).status,201);
+  const nativeChange=await request(path+'/native-instances/commands','POST',undefined,{
+    baseRevision:1,commands:[{op:'instantiate',sourceId:project.objects[0].id,id:crypto.randomUUID(),position:[100,0,0]}]
+  });
+  assert.equal(nativeChange.status,200);
+  const reply=await request('/mcp','POST',undefined,{
+    jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'model_export',arguments:{projectId:project.id,format:'glb'}}
+  },{accept:'application/json, text/event-stream'});
+  assert.equal(reply.status,200);
+  const rpc=await reply.json();
+  assert.ok(!rpc.result.isError);
+  const {downloadPath,revision}=JSON.parse(rpc.result.content[0].text);
+  assert.equal(revision,2);
+  const download=await request(downloadPath);
+  assert.equal(download.status,200);
+  assert.equal(Buffer.from(await download.arrayBuffer()).subarray(0,4).toString(),'glTF');
+
+  const events=await request(path+'/events');
+  assert.equal(events.status,200);
+  const reader=events.body!.getReader();
+  const decoder=new TextDecoder();
+  let buffer='';
+  const readChange=async()=>{
+    while(!buffer.includes('\n\n')){
+      const chunk=await reader.read();
+      assert.ok(!chunk.done,'revision stream closed before sending a revision');
+      buffer+=decoder.decode(chunk.value,{stream:true});
+    }
+    const separator=buffer.indexOf('\n\n'),frame=buffer.slice(0,separator);
+    buffer=buffer.slice(separator+2);
+    assert.match(frame,/^event: revision\ndata: /);
+    return JSON.parse(frame.slice(frame.indexOf('data: ')+6));
+  };
+  try{
+    assert.deepEqual(await readChange(),{projectId:project.id,revision:2,format:'v1',source:'connect'});
+    assert.equal((await request(path+'/primary-format/v2','POST',undefined,{
+      legacyRevision:2,nativeRevision:2
+    })).status,200);
+    const activated=await readChange();
+    assert.deepEqual([activated.revision,activated.format,activated.source],[2,'v2','primary-activate']);
+    const changed=await request(downloadPath);
+    assert.equal(changed.status,409,'a revision of another active format is a different export');
+    assert.equal((await changed.json()).actualRevision,2);
+    assert.equal((await request(path+'/primary-format/v1','POST',undefined,{nativeRevision:2})).status,200);
+    const rolledBack=await readChange();
+    assert.deepEqual([rolledBack.revision,rolledBack.format,rolledBack.source],[2,'v1','primary-rollback']);
+    assert.equal((await request(downloadPath)).status,200,'rollback restores the exact v1 snapshot');
+  }finally{await reader.cancel();}
+});
+
 test('MCP and history download use a committed, space-scoped snapshot, not the latest model', {timeout:30000},async t=>{
   const admin=randomBytes(32).toString('hex'),req=await api(t,{MODRA_ADMIN_TOKEN:admin});
   const issue=async(name:string)=>{

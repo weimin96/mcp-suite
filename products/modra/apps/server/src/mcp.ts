@@ -8,10 +8,9 @@ import {
   primitiveKinds,towerLayerKinds,towerTemplateIds,towerTemplates,versionExportPath
 } from '@modra/shared';
 import {commandSchema,objectSchema,towerFloorOverridesSchema,towerLayersSchema,towerSchema} from './domain.js';
-import type {RemoteModraService} from './remote-service.js';
+import type {ScopedModraService} from './worker-commands.js';
 import {instanceCommandsSchema} from './native-instances.js';
 import {comparisonInput,validateComparison} from './version-comparison.js';
-import {currentSpaceId} from './request-context.js';
 import type {RuntimeMonitor} from './monitor.js';
 
 const jsonResult=(data:ToolValue):CallToolResult=>({
@@ -19,7 +18,7 @@ const jsonResult=(data:ToolValue):CallToolResult=>({
 });
 type ToolValue=unknown;
 
-export function mcpServer(service:RemoteModraService,monitor?:RuntimeMonitor){
+export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor){
   const server=new McpServer({name:'modra',version:'0.1.0'});
   const tool=<T extends Record<string,z.ZodTypeAny>>(name:string,description:string,inputSchema:T,handler:(args:z.infer<z.ZodObject<T>>)=>ToolValue|Promise<ToolValue>)=>{
     const shape:Record<string,z.ZodTypeAny>=inputSchema;
@@ -27,7 +26,7 @@ export function mcpServer(service:RemoteModraService,monitor?:RuntimeMonitor){
       const values=args as z.infer<z.ZodObject<T>>;
       const projectId=typeof (values as {projectId?:unknown}).projectId==='string'?
         (values as {projectId:string}).projectId:undefined;
-      const finish=monitor?.beginTool(currentSpaceId(),{label:name,projectId});
+      const finish=monitor?.beginTool(service.spaceId,{label:name,projectId});
       try{
         const result=await handler(values);
         const response=jsonResult(result);
@@ -36,10 +35,10 @@ export function mcpServer(service:RemoteModraService,monitor?:RuntimeMonitor){
           (values as {baseRevision:number}).baseRevision:
           typeof resultValue?.baseRevision==='number'?resultValue.baseRevision:undefined;
         if(projectId&&typeof resultValue?.previewId==='string'&&baseRevision!==undefined)
-          monitor?.recordPreview(currentSpaceId(),projectId,resultValue.previewId,baseRevision);
+          monitor?.recordPreview(service.spaceId,projectId,resultValue.previewId,baseRevision);
         else if(projectId&&baseRevision!==undefined&&typeof resultValue?.revision==='number'&&
           resultValue.revision>baseRevision)
-          monitor?.clearPreview(currentSpaceId(),projectId);
+          monitor?.clearPreview(service.spaceId,projectId);
         finish?.(true);
         return response;
       }catch(error){
@@ -378,15 +377,15 @@ export function mcpServer(service:RemoteModraService,monitor?:RuntimeMonitor){
     component:z.enum(towerLayerKinds).optional(),
     floor:z.number().int().min(1).max(120).optional()
   },async({projectId,format,objectId,component,floor})=>{
-    const p=await service.get(projectId);
     if(Boolean(component)!==Boolean(objectId))throw new Error('独立导出必须同时提供 objectId 与 component');
     if(floor!==undefined&&component!=='floors')throw new Error('仅楼层构件支持 floor 参数');
-    await service.export(projectId,format,objectId&&component?{objectId,component,floor}:undefined);
+    const {revision,digest}=await service.exportCurrent(projectId,format,objectId&&component?{objectId,component,floor}:undefined);
     const query=new URLSearchParams({format});
     if(objectId&&component){query.set('objectId',objectId);query.set('component',component);}
     if(floor!==undefined)query.set('floor',String(floor));
-    query.set('revision',String(p.revision));
-    return {projectId,revision:p.revision,format,downloadPath:`/api/projects/${projectId}/export?${query}`};
+    query.set('revision',String(revision));
+    query.set('digest',digest);
+    return {projectId,revision,format,downloadPath:`/api/projects/${projectId}/export?${query}`};
   });
   tool('model_version_compare','只读比较两个已保存版本的场景对象（新增、删除、字段变化），非完整项目或网格差异。v2 先用 model_native_branch_history 获取两个 sha256。可通过 offset/limit 分页。',{
     projectId,...comparisonInput
@@ -418,7 +417,7 @@ export function mcpServer(service:RemoteModraService,monitor?:RuntimeMonitor){
 
 // SDK-provided Streamable HTTP transport; no custom JSON-RPC implementation.
 // Stateless requests share the durable project store, not protocol sessions.
-export async function handleMcp(service:RemoteModraService,req:Request,res:Response,monitor?:RuntimeMonitor){
+export async function handleMcp(service:ScopedModraService,req:Request,res:Response,monitor?:RuntimeMonitor){
   const server=mcpServer(service,monitor);
   const transport=new StreamableHTTPServerTransport({
     sessionIdGenerator:undefined,

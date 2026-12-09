@@ -4,15 +4,16 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createRemoteService} from './remote-service.js';
-import {runInSpace,scopedEventName} from './request-context.js';
+import {DEFAULT_SPACE_ID} from './request-context.js';
 
 test('worker API preserves previews, history, MCP-equivalent service semantics and CAS',async()=>{
   const root=mkdtempSync(join(tmpdir(),'modra-worker-'));
-  const remote=createRemoteService({projectRoot:root,workerCount:2});
+  const pool=createRemoteService({projectRoot:root,workerCount:2});
+  const remote=pool.forSpace(DEFAULT_SPACE_ID);
   try{
     let event:{revision:number}|undefined;
     const initial=await remote.create('worker project');
-    remote.changes.on(initial.id,(value:{revision:number})=>{event=value;});
+    remote.subscribe(initial.id,'project',value=>{event=value;});
     const source=initial.objects[0];
     const preview=await remote.preview(initial.id,1,[{
       op:'update',id:source.id,patch:{params:{...source.params,width:50}}
@@ -57,10 +58,10 @@ test('worker API preserves previews, history, MCP-equivalent service semantics a
     assert.equal(plan.fromRevision,1);
     assert.equal(event?.revision,2);
     assert.equal((await remote.mesh(initial.id)).triangles,12);
-    assert.ok((await remote.export(initial.id,'glb')).length>100);
+    assert.ok((await remote.exportCurrent(initial.id,'glb')).buffer.length>100);
     assert.equal((await remote.quality(initial.id)).quality.valid,true);
     let nativeEvent:{revision:number}|undefined;
-    remote.changes.on(initial.id+':native',(value:{revision:number})=>{nativeEvent=value;});
+    remote.subscribe(initial.id,'native',value=>{nativeEvent=value;});
     const native=await remote.nativeCreate(initial.id);
     assert.equal(native.document.metadata.revision,1);
     const copy=crypto.randomUUID();
@@ -78,14 +79,15 @@ test('worker API preserves previews, history, MCP-equivalent service semantics a
       error=>error instanceof Error&&error.name==='ConflictError');
     assert.equal((await remote.get(initial.id)).revision,2);
   }finally{
-    await remote.close();
+    await pool.close();
     rmSync(root,{recursive:true,force:true});
   }
 });
 
 test('slow geometry in worker does not block main-thread timers',async()=>{
   const root=mkdtempSync(join(tmpdir(),'modra-worker-responsive-'));
-  const remote=createRemoteService({projectRoot:root,workerCount:2});
+  const pool=createRemoteService({projectRoot:root,workerCount:2});
+  const remote=pool.forSpace(DEFAULT_SPACE_ID);
   try{
     let ticked=false;
     const creating=remote.create('event loop responsiveness');
@@ -95,45 +97,45 @@ test('slow geometry in worker does not block main-thread timers',async()=>{
     assert.equal(project.revision,1);
     assert.equal((await remote.list()).length,1);
   }finally{
-    await remote.close();
+    await pool.close();
     rmSync(root,{recursive:true,force:true});
   }
 });
 
 test('API key spaces isolate projects, previews, caches and revision events',async()=>{
   const root=mkdtempSync(join(tmpdir(),'modra-worker-spaces-'));
-  const remote=createRemoteService({projectRoot:root,workerCount:2});
-  const spaceA=crypto.randomUUID(),spaceB=crypto.randomUUID();
+  const pool=createRemoteService({projectRoot:root,workerCount:2});
+  const a=pool.forSpace(crypto.randomUUID()),b=pool.forSpace(crypto.randomUUID());
   try{
-    const projectA=await runInSpace(spaceA,()=>remote.create('space A'));
-    const projectB=await runInSpace(spaceB,()=>remote.create('space B'));
-    assert.equal((await runInSpace(spaceA,()=>remote.list())).length,1);
-    assert.equal((await runInSpace(spaceA,()=>remote.get(projectA.id))).name,'space A');
-    assert.equal((await runInSpace(spaceB,()=>remote.list())).length,1);
-    assert.equal((await runInSpace(spaceB,()=>remote.get(projectB.id))).name,'space B');
-    await assert.rejects(()=>runInSpace(spaceA,()=>remote.get(projectB.id)),/项目不存在/);
-    await assert.rejects(()=>runInSpace(spaceB,()=>remote.get(projectA.id)),/项目不存在/);
+    assert.throws(()=>pool.forSpace(''),/无效的 API Key 资源空间/);
+    const [projectA,projectB]=await Promise.all([a.create('space A'),b.create('space B')]);
+    assert.equal((await a.list()).length,1);
+    assert.equal((await b.list()).length,1);
+    assert.equal((await a.get(projectA.id)).name,'space A');
+    assert.equal((await b.get(projectB.id)).name,'space B');
+    await assert.rejects(()=>a.get(projectB.id),/项目不存在/);
+    await assert.rejects(()=>b.get(projectA.id),/项目不存在/);
 
     let eventA=0,eventB=0;
-    remote.changes.on(scopedEventName(spaceA,projectA.id),()=>eventA++);
-    remote.changes.on(scopedEventName(spaceB,projectA.id),()=>eventB++);
-    await runInSpace(spaceA,()=>remote.commit(projectA.id,1,'test',{
-      commands:[{op:'rename_project',name:'space A updated'}]
-    }));
+    a.subscribe(projectA.id,'project',()=>eventA++);
+    b.subscribe(projectA.id,'project',()=>eventB++);
+    await a.commit(projectA.id,1,'test',{commands:[{op:'rename_project',name:'space A updated'}]});
     assert.equal(eventA,1);
     assert.equal(eventB,0);
-    assert.equal((await runInSpace(spaceB,()=>remote.get(projectB.id))).revision,1);
+    assert.equal((await b.get(projectB.id)).revision,1);
   }finally{
-    await remote.close();
+    await pool.close();
     rmSync(root,{recursive:true,force:true});
   }
 });
 
 test('worker routes authoritative v2 reads and rollback without exposing stale legacy writes',async()=>{
   const root=mkdtempSync(join(tmpdir(),'modra-worker-primary-'));
-  const remote=createRemoteService({projectRoot:root});
+  const pool=createRemoteService({projectRoot:root});
+  const remote=pool.forSpace(DEFAULT_SPACE_ID);
   try{
     const legacy=await remote.create('primary from worker');
+    const preview=await remote.preview(legacy.id,1,[{op:'rename_project',name:'before format switch'}]);
     const native=await remote.nativeCreate(legacy.id);
     const copy=crypto.randomUUID();
     await remote.nativeCommit(legacy.id,1,[{
@@ -145,15 +147,17 @@ test('worker routes authoritative v2 reads and rollback without exposing stale l
     assert.equal((await remote.mesh(legacy.id)).parts.length,2);
     assert.deepEqual((await remote.versions(legacy.id)).map(entry=>entry.revision),[2,1]);
     assert.equal((await remote.legacyVersion(legacy.id,1)).objects.length,1);
+    await assert.rejects(()=>remote.previewMesh(legacy.id,preview.previewId),/预览不存在|v2 主格式/);
     await assert.rejects(()=>remote.commit(legacy.id,1,'mcp',{commands:[
       {op:'rename_project',name:'stale'}
     ]}),/v2 主格式/);
     assert.equal((await remote.rollbackPrimaryV1(legacy.id,2)).format,'v1');
+    await assert.rejects(()=>remote.commit(legacy.id,1,'mcp',{previewId:preview.previewId}),/预览已过期/);
     assert.equal((await remote.get(legacy.id)).objects.length,1);
     assert.equal((await remote.nativeRead(legacy.id)).document.scene.length,2);
     assert.equal(native.document.metadata.revision,1);
   }finally{
-    await remote.close();
+    await pool.close();
     rmSync(root,{recursive:true,force:true});
   }
 });

@@ -2,7 +2,6 @@ import express from 'express';
 import {randomBytes} from 'node:crypto';
 import {authorizeControlKey,ControlError,createRuntimeHeartbeat,introspectControlKey,type ControlConfig} from '@mcp-suite/control-client';
 import {createSessionCookies,productOriginAllowed} from './http-auth.js';
-import {runInSpace} from './request-context.js';
 
 type Grant={spaceId:string;keyId:string};
 const recheckMs=5000;
@@ -102,7 +101,8 @@ export function installManagedRuntime(app:express.Express,config:ControlConfig){
       const done=()=>{if(counted){counted=false;inFlight--;}};
       res.once('close',done);res.once('finish',done);
     }
-    runInSpace(grant.spaceId,next);
+    res.locals.modraSpaceId=grant.spaceId;
+    next();
   });
   // Modra's transport is stateless. SSE subscriptions are not Viewer instances or readiness ACKs.
   return ()=>createRuntimeHeartbeat(config,'modra',()=>({

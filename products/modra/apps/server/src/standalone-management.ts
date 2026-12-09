@@ -5,13 +5,14 @@ import {encodeMeshBinary} from '@modra/shared';
 import {controlProducts} from '@mcp-suite/control-contracts';
 import {ApiKeyRepository,type AuthenticatedApiKey} from './api-keys.js';
 import {ControlPlane} from './control-plane.js';
-import {runInSpace} from './request-context.js';
-import type {RemoteModraService} from './remote-service.js';
+import {DEFAULT_SPACE_ID} from './request-context.js';
+import type {ModraWorkerPool} from './remote-service.js';
+import type {ScopedModraService} from './worker-commands.js';
 import type {RuntimeMonitor} from './monitor.js';
 import {asAsync,authorizePath,createSessionCookies,equals,productOriginAllowed,type SessionPrincipal} from './http-auth.js';
 
 // Compatibility boundary: never mounted or initialized in externally managed mode.
-export function installStandaloneManagement(app:express.Express,service:RemoteModraService,monitor:RuntimeMonitor,host:string){
+export function installStandaloneManagement(app:express.Express,pool:ModraWorkerPool,monitor:RuntimeMonitor,host:string){
   const legacyToken=process.env.MODRA_API_TOKEN;
   const adminToken=process.env.MODRA_ADMIN_TOKEN||legacyToken;
   const apiKeys=new ApiKeyRepository(process.env.MODRA_API_KEYS_FILE);
@@ -112,7 +113,8 @@ export function installStandaloneManagement(app:express.Express,service:RemoteMo
         res.once('close',()=>finishRequest(connection||(res.writableFinished&&res.statusCode<400)));
       }
     }
-    runInSpace(principal?.spaceId??'default',next);
+    res.locals.modraSpaceId=principal?.spaceId??DEFAULT_SPACE_ID;
+    next();
   });
 
   const isControlAdmin=(req:express.Request)=>{
@@ -163,9 +165,9 @@ export function installStandaloneManagement(app:express.Express,service:RemoteMo
     const now=Date.now();
     const customers=await Promise.all(apiKeys.listCustomers().map(async customer=>{
       const runtime=monitor.snapshot(customer.id);
-      let projects:Awaited<ReturnType<typeof service.list>>=[];
+      let projects:Awaited<ReturnType<ScopedModraService['list']>>=[];
       let projectError:string|undefined;
-      try{if(customer.grants.includes('modra'))projects=await runInSpace(customer.id,()=>service.list());}
+      try{if(customer.grants.includes('modra'))projects=await pool.forSpace(customer.id).list();}
       catch(error){
         projects=[];
         projectError=error instanceof Error?error.message:'项目列表读取失败';
@@ -201,8 +203,8 @@ export function installStandaloneManagement(app:express.Express,service:RemoteMo
     const previewId=z.string().uuid().optional().parse(req.query.previewId);
     let mesh;
     try{
-      mesh=await runInSpace(spaceId,()=>previewId?
-        service.previewMesh(id,previewId):service.mesh(id));
+      const service=pool.forSpace(spaceId);
+      mesh=await (previewId?service.previewMesh(id,previewId):service.mesh(id));
     }catch(error){
       if(previewId)monitor.clearPreview(spaceId,id,previewId);
       throw error;

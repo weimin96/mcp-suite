@@ -446,11 +446,11 @@ export function applyCommands(project:Project, raw:unknown):Project {
   return result;
 }
 
-export function newProject(name='未命名项目'):Project{
+export function newProject(name='未命名项目',id:string=crypto.randomUUID()):Project{
   const now=new Date().toISOString();
   const object=createObject('box');
   return {
-    id:crypto.randomUUID(),name,revision:1,unit:'mm',objects:[object],groups:[],undoStack:[],redoStack:[],
+    id,name,revision:1,unit:'mm',objects:[object],groups:[],undoStack:[],redoStack:[],
     brepShells:[],
     createdAt:now,updatedAt:now
   };
