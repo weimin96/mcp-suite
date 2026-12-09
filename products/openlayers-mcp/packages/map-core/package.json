@@ -13,7 +13,11 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@openlayers-mcp/contracts": "0.1.0"
+    "@openlayers-mcp/contracts": "0.1.0",
+    "d3-geo": "1.7.1",
+    "jsts": "2.7.1"
+  },
+  "devDependencies": {
+    "@types/geojson": "7946.0.16"
   }
 }
-

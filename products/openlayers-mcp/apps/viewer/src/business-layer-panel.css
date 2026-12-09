@@ -1,0 +1,7 @@
+.business-layer-panel { font: inherit; color: inherit; }
+.business-layer-panel summary { cursor: pointer; font-weight: 600; padding: .35rem 0; }
+.business-layer-panel[open] > div, .business-layer-panel label, .business-layer-panel div > div:not([hidden]), .business-layer-panel details[open] { display: grid; gap: .35rem; }
+.business-layer-panel label, .business-layer-panel small, .business-layer-panel p { font-size: .8rem; }
+.business-layer-panel input, .business-layer-panel select, .business-layer-panel textarea { box-sizing: border-box; width: 100%; max-width: 100%; font: inherit; }
+.business-layer-panel p { overflow-wrap: anywhere; }
+.business-layer-panel [hidden] { display: none !important; }

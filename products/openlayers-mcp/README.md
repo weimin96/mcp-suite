@@ -45,6 +45,52 @@ Choose **编辑几何** in the Viewer and click a visible managed feature. The e
 
 Geometry edits are limited to 1 MiB. Replacing XYZ/XYZM with fewer ordinates requires explicit `allowDimensionLoss: true`. Generic GeoJSON/drawing layers may use `null` to clear geometry while retaining the feature; dedicated marker/line/polygon layers must keep their original type. With the default transient mode, download/export the layer to keep edits after a reload. With session persistence enabled, successful edits are saved to the Runtime database.
 
+### Import a file, query a layer, and edit individual features (P1)
+
+Use **导入本地文件** to choose a local WGS84 GeoJSON FeatureCollection (up to 32 MiB). For a Shapefile ZIP, see the format limits below. Open **属性表** on a vector layer to filter rows, page through attributes, add a feature, replace its properties or delete it. Tick rows and use **导出所选** to download exactly your selection. **地图框选** restricts the table to geometries intersecting the drawn rectangle, not merely to points with matching attributes.
+
+For MCP, the workflow uses the stable layer ID and the *typed* feature ID:
+
+1. `query_features` with `{"layerId":"roads","filter":{"field":"lanes","op":"gte","value":2},"fields":["name","lanes"],"limit":50}`. Optional `bbox:[west,south,east,north]` is WGS84. Rows list IDs, geometry types, revisions and attributes, not full coordinates. Pages are in numeric-ID-then-string-ID order. Use the returned `nextOffset` (null means done); default 50, max 200. A changing layer is not a frozen paged snapshot.
+2. `get_feature` with `{"layerId":"roads","featureId":0}` reads the complete feature and its revision. `update_feature_properties` takes the same IDs, `expectedRevision` and the **entire replacement object** (or null). `delete_feature` requires the same revision guard. A stale writer must re-read. `insert_feature` takes a full GeoJSON Feature and can generate a new ID when omitted.
+3. `export_selected_geojson` with `{"layerId":"roads","featureIds":[0,"road-42"]}` returns only those features. IDs must exist, retain their types and be distinct (1–1,000). The MCP result limit is 1 MiB. Use the Viewer to download a large selection. Feature edits, table queries and selected exports require the session's hydrated Viewer.
+
+Choose **顶点**, click a 2D feature, then drag a vertex (or a line segment to insert a vertex); **Alt + click** removes an eligible vertex. Each completed gesture is revision-checked. Use **编辑几何** instead for XYZ/XYZM or a GeometryCollection: adding a vertex with the pointer cannot infer its height or measure.
+
+### Business data and presentation (P2)
+
+**Shapefile:** choose one ZIP containing one matching `.shp`/`.dbf`/`.prj` set, optionally `.cpg` and index sidecars. The Viewer converts it locally into an ordinary WGS84 vector layer; the original archive is not uploaded. Supported: 2D Point, MultiPoint, PolyLine and Polygon, WGS84-based WKT1 projections, or explicit EPSG:4326, EPSG:3857 and WGS84 UTM codes. dBASE III character, numeric, float, date and logical fields are supported. Unknown/missing CRS and Z/M shapefiles are rejected, not guessed or flattened. Caps: 8 MiB compressed, 16 MiB expanded, 32 members, 30,000 records and 150,000 vertices. Convert FileGDB, other datums or larger datasets outside the Viewer first.
+
+For a full operator example and supported grids, see [业务图源与专题样式](docs/business-layers.md).
+
+**Raster catalog:** put a public, operator-controlled `business-layers.json` beside the served Viewer `index.html` (`apps/viewer/public/` before a build). The bundled default is empty. Entries can use approved HTTP(S) endpoints or same-origin paths; example paths below are illustrative, not built-in tile services:
+
+```json
+[
+  {"id":"city-base","name":"City imagery","kind":"xyz","url":"/tiles/{z}/{x}/{y}.png"},
+  {"id":"parcels","name":"Parcel map","kind":"wms","url":"/gis/wms","layers":"city:parcels","version":"1.3.0"},
+  {"id":"historic","name":"Historic map","kind":"wmts","url":"/gis/wmts","layer":"historic","style":"default","matrixSet":"WebMercatorQuad","matrixIds":["0","1","2","3"]}
+]
+```
+
+The **业务图源与图层样式** panel, or `list_business_sources` → `add_business_layer`, adds a catalog entry by ID. Tiles are requested by the browser; enable cross-origin tile access at your provider if needed. Do not put tokens, credentials or signed URLs in this public file. Runtime does not proxy upstream requests. Tiled WMS 1.1.1/1.3.0 uses EPSG:3857. WMTS is KVP, EPSG:3857, 256-pixel northwest-origin WebMercatorQuad-compatible matrices starting at zoom zero; provide the actual matrix IDs. Arbitrary regional tile grids, capabilities discovery and WFS feature editing are not supported.
+
+`move_layer` sets an absolute zero-based index in bottom-to-top **managed** layer order (not the basemap). `set_layer_opacity` uses 0–1 without changing visibility. On vectors, `set_layer_field_style` takes e.g. `{"id":"roads","fieldStyle":{"field":"class","categories":[{"value":"arterial","color":"#d64252"}],"fallback":"#737373"}}`; comparisons preserve JSON types. Pass `fieldStyle:null` to reset. With SQLite enabled, order, opacity, field styles and raster **source IDs** survive a restart. Tile bytes, upstream URLs and credentials are not copied into the saved map. Removing a source from the catalog leaves a restorable, empty raster layer; unrelated vector data remains accessible. Raster images have no editable or exportable features.
+
+### Select, summarize, buffer and overlay (P3)
+
+| MCP tool | Input and result |
+|---|---|
+| `select_by_polygon` | `layerId` + 2D WGS84 GeoJSON `polygon` (Polygon/MultiPolygon, holes allowed). Selects actual geometry intersections, including boundary contact; a feature wholly inside a hole does not match. Returns total and pages of typed IDs in source order, not the bounding-box candidates. |
+| `selection_statistics` | Same spatial filter; optional numeric `field` and scalar `groupBy`. Counts *all* matches, not the current page. Returns geometry counts and numeric count/sum/min/max/mean, with missing and nonnumeric values counted separately. Numeric strings are not numbers. Up to 100 groups. |
+| `buffer_feature` | `{"layerId":"sites","featureId":0,"distance":500,"unit":"meters"}`. Positive local buffers (also `kilometers`), max 100 km, source extent at most 10° on each axis and latitudes within ±85°. Uses a local spherical azimuthal-equidistant projection, not survey-grade geodesy. |
+| `clip_feature` | `layerId`, typed `featureId` of a polygonal feature, and a clipping `polygon`. Returns the 2D overlapping area, or `geometry:null` when empty or only touching. |
+| `overlay_features` | `layerId`, `featureId`, `otherLayerId`, `otherFeatureId` and `operation`: `intersection`, `union` or `difference` (first minus second). Both stored features must be polygonal and in this session. |
+
+All five are **read-only**. Hidden layers are included. Buffer/clip/overlay return `{geometry}`; to display a non-null result, wrap it as a GeoJSON Feature in a FeatureCollection and call `add_geojson_layer` under a new ID. With SQLite, spatial tools read the last committed state even with the Viewer closed; in transient mode they require a connected Viewer.
+
+Analysis uses XY and never alters source Z/M. Topology is regional/planar in lon/lat, not globe wrapping: no poles, antimeridian crossings or hemisphere-spanning rings. Invalid topology and excessive work return errors, not partial results. Per call: at most 4,096 positions per input geometry, 20,000 scanned features, 100,000 scanned positions, 2 million candidate vertex pairs, 200 returned IDs per page and 256 KiB of result.
+
 ### Resume a map after a reload or Runtime restart (optional, SQLite)
 
 From the Monorepo root, using Node 24 or Node 22.13+:
@@ -57,9 +103,9 @@ OPENLAYERS_STATE_PATH="$HOME/.local/share/openlayers-mcp/sessions.sqlite" \
 
 `OPENLAYERS_STATE_PATH` must be an **absolute local filename** in a private, writable directory. Use a dedicated map database, not the control-plane registry. A new file is created privately; an existing file with the wrong format or unsafe permissions is refused, not overwritten. Use a single Runtime per file and a local filesystem that supports SQLite WAL. The default is **unset** (transient Viewer state); an empty value is not a substitute. No PostgreSQL, control plane, account, or external service is required for standalone use.
 
-- **What returns:** ordered vector layers, display names, visibility and styles; WGS84 geometries (including Z/M), feature IDs and attributes; view center, zoom and rotation. Basemap tiles, current selection, unfinished sketches and unsaved editor drafts are not part of a session. GeoJSON export still exports data only, not a session or its history.
+- **What returns:** ordered vector layers and catalog raster references, display names, visibility, opacity and styles; WGS84 geometries (including Z/M), feature IDs and attributes; view center, zoom and rotation. Basemap tiles, current selection, unfinished sketches and unsaved editor drafts are not part of a session. GeoJSON export still exports data only, not a session or its history.
 - **How to reconnect:** use the same session name and database. With managed access, obtain a fresh Viewer ticket through the usual MCP App flow: the same external session name in another authorized Space resolves to a different map. A new Viewer synchronizes before accepting edits. A successful mutation is acknowledged after the Runtime saves it; if an acknowledgement is lost, reconnect and inspect the committed map before retrying.
-- **When the Viewer is closed:** `list_layers` and `export_layer_geojson` read the committed state; `get_runtime_status` reports `durable`, `revision`, `canUndo` and `canRedo`. Interactive operations such as adding features or reading the live view still need a connected Viewer.
+- **When the Viewer is closed:** `list_layers` and `export_layer_geojson` read the committed state; `get_runtime_status` reports `durable`, `revision`, `canUndo` and `canRedo`. Polygon selection, statistics, buffer, clip and overlay also read committed data offline. Feature table operations, catalog access, adding features and reading the live view still need a connected Viewer.
 - **Undo and redo:** use the Viewer controls or `undo_map_edit` / `redo_map_edit`, including while offline. Use the map-level integer `expectedRevision` from `get_runtime_status` and a fresh `operationId`. For a retry of the *same* operation, reuse both values. This is not the feature-level revision returned by `get_feature_geometry`. History covers content changes, including visibility; camera navigation alone is not a separate undo step. A new content edit clears redo. The per-session history is bounded (20 entries and 32 MiB combined); it is not an archival backup.
 - **Size and backups:** a snapshot supports up to 256 managed layers, 100,000 features total and 32 MiB. The 1 MiB per-response MCP GeoJSON export cap still applies. To take a consistent backup, stop the Runtime before copying its SQLite files, or use a SQLite-aware backup while running; do not copy just the main file while WAL writes are active. To revert to transient behavior, stop the Runtime, unset `OPENLAYERS_STATE_PATH` and restart; the saved file is not deleted.
 
@@ -71,6 +117,15 @@ node products/openlayers-mcp/scripts/smoke-session-persistence.mjs
 ```
 
 This test uses random loopback ports, fresh browser sessions, two temporary SQLite databases (map and control) and generated test keys. It imports and edits real GeoJSON through MCP and the Viewer, closes Chromium, restarts the Runtime, and verifies the restored map, including a rendered custom stroke. It compares the freshly restored Viewer’s downloaded GeoJSON with the offline MCP export, and checks same-name session isolation across two real Spaces, undo/redo, stale/repeated operations, offline access and the opt-in/opt-out boundary. No existing database, remote service, deployment or user browser profile is used.
+
+For the P1–P3 workflows, run the combined acceptance test from the suite root (no control-plane build needed):
+
+```sh
+npm run build:openlayers
+node products/openlayers-mcp/scripts/smoke-p123.mjs
+```
+
+The test serves a temporary Viewer copy, a local tile catalog and generated colored tile fixtures. It exercises local file import, real table and vertex edits, and checks actual rendered colors and restored layer order/opacity. It compares polygon selection, statistics and area results through the public MCP interface. It does not contact a live GIS provider.
 
 ## MCP over stdio
 
@@ -116,7 +171,7 @@ packages/map-core              packages/openlayers-adapter
 
 Geographic data is stored and exchanged as WGS84 longitude/latitude and GeoJSON. The adapter converts to EPSG:3857 for rendering. Stable layer and feature IDs belong to the domain, not OpenLayers objects.
 
-## Initial scope
+## Scope
 
 - Map view inspection and navigation.
 - Marker, polyline, polygon, and GeoJSON layers.
@@ -125,5 +180,5 @@ Geographic data is stored and exchanged as WGS84 longitude/latitude and GeoJSON.
 - MCP App resource for embedding the interactive Viewer.
 - Browser connection status and explicit command timeout/failure semantics.
 
-Optional durable SQLite sessions and bounded content undo/redo are implemented as described above. SHP ingestion, named history checkpoints and advanced GIS visualizations are not included.
+Optional durable SQLite sessions and bounded content undo/redo are implemented as described above. Bounded Shapefile ZIP ingestion, catalog rasters and regional vector analysis are supported as described above. FileGDB, arbitrary remote data URLs, named history checkpoints, 3D analysis and global/geodesic overlays are not included.
 

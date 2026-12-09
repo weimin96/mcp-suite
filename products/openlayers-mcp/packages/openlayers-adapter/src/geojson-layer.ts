@@ -30,7 +30,7 @@ function geometryOf(feature: Feature<Geometry>): Row['geometry'] {
 // Identify an actual geometry revision, not style/selection changes. A newly
 // created feature with the same business ID must never accept an old editor's save.
 const versions = new WeakMap<Feature<Geometry>, {geom: Geometry | undefined; revision: number | undefined; token: string}>()
-function geometryVersion(feature: Feature<Geometry>): string {
+export function geometryVersion(feature: Feature<Geometry>): string {
   const geom = feature.getGeometry(), revision = geom?.getRevision()
   const known = versions.get(feature)
   if (known && known.geom === geom && known.revision === revision) return known.token
@@ -45,6 +45,22 @@ export function readFeatureGeometry(feature: Feature<Geometry>) {
   if (new TextEncoder().encode(JSON.stringify(geometry)).byteLength > EDIT_LIMIT)
     throw new RangeError('Geometry exceeds the 1 MiB edit limit; download the layer from the Viewer')
   return {revision:geometryVersion(feature), geometry}
+}
+
+// All edits to a domain record invalidate the same optimistic revision.
+// Attributes live outside OpenLayers properties so names such as "geometry"
+// and "layerId" remain valid and may not mutate the renderer's own fields.
+export function replaceFeatureProperties(feature: Feature<Geometry>, expectedRevision: unknown, properties: unknown) {
+  if (geometryVersion(feature) !== expectedRevision) throw new Error('Feature changed; read it again before saving')
+  if (properties === undefined) throw new TypeError('Expected a properties object or null')
+  const row = parseFeatureCollection({type:'FeatureCollection',features:[{type:'Feature',geometry:null,properties}]},
+    {maxFeatures:1,maxSerializedBytes:EDIT_LIMIT}).features[0]!
+  const geom = feature.getGeometry(), cached=imports.get(feature)
+  const wgs84 = cached && cached.projected===geom && cached.revision===geom?.getRevision() ? cached.wgs84 : geometryOf(feature)
+  imports.set(feature,{properties:structuredClone(row.properties),wgs84,projected:geom,revision:geom?.getRevision()})
+  versions.delete(feature)
+  feature.changed()
+  return {revision:geometryVersion(feature)}
 }
 
 // Flatten position dimensions only, never properties or other GeoJSON members.
@@ -95,6 +111,7 @@ export function readLayerFeatures(data: GeoJsonFeatureCollection, layerId: strin
   const reserved = new Set<string>()
   for (const {id} of data.features) {
     if (id === undefined) continue
+    if (Object.hasOwn(Object.prototype,String(id))) throw new TypeError('Feature ID reserved by the renderer: '+id)
     if (reserved.has(String(id))) throw new TypeError('Duplicate GeoJSON feature ID: ' + id)
     reserved.add(String(id))
   }

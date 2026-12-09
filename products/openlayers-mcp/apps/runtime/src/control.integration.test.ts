@@ -1,6 +1,9 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { WebSocket } from 'ws'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { RuntimeHandle } from './server.js'
@@ -68,16 +71,16 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     await new Promise<void>(resolve => control.close(() => resolve()))
     vi.unstubAllEnvs()
   })
-  const rpc = (query: string, key: string, method: string, params: object) =>
-    fetch(runtime.origin + '/mcp' + query, {
+  const rpc = (query: string, key: string, method: string, params: object, runtimeOrigin = runtime.origin) =>
+    fetch(runtimeOrigin + '/mcp' + query, {
       method: 'POST', headers: {
         accept: 'application/json, text/event-stream', 'content-type':'application/json',
         'mcp-protocol-version': '2025-11-25', authorization: 'Bearer ' + key,
       }, body: JSON.stringify({ jsonrpc:'2.0', id: ++id, method, params }),
       signal: AbortSignal.timeout(5000),
     })
-  async function result(query: string, key: string, method: string, params: object) {
-    const res = await rpc(query, key, method, params)
+  async function result(query: string, key: string, method: string, params: object, runtimeOrigin = runtime.origin) {
+    const res = await rpc(query, key, method, params, runtimeOrigin)
     const txt = await res.text()
     expect(res.status, txt).toBe(200)
     const record = JSON.parse((txt.match(/^data:\s*([^\n]+)/m)?.[1] ?? txt).trim())
@@ -87,8 +90,26 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
   const status = (key?: string) => fetch(runtime.origin + '/api/control/v1/status', {
     headers: key ? { authorization: 'Bearer ' + key } : {},
   })
-  async function readViewer(key: string, query = '?sessionId=same') {
-    const data = await result(query, key, 'resources/read', {uri: 'ui://openlayers/map-viewer'})
+  it('advertises complete JSON schemas and correct write hints for every new tool over real MCP', async () => {
+    const {tools} = await result('?sessionId=map', keyA, 'tools/list', {})
+    const expected = {
+      get_feature:false, query_features:false, insert_feature:true, update_feature_properties:true,
+      delete_feature:true, export_selected_geojson:false, list_business_sources:false,
+      add_business_layer:true, set_layer_opacity:true, set_layer_field_style:true, move_layer:true,
+      select_by_polygon:false, selection_statistics:false, buffer_feature:false, clip_feature:false,
+      overlay_features:false,
+    }
+    for (const [name,writes] of Object.entries(expected)) {
+      const tool = tools.find((t:{name:string}) => t.name === name)
+      expect(tool, name).toMatchObject({name,inputSchema:{type:'object'},annotations:{readOnlyHint:!writes}})
+      expect(tool.description.length).toBeGreaterThan(10)
+    }
+    const input = tools.find((t:{name:string}) => t.name === 'select_by_polygon').inputSchema
+    expect(input.required).toEqual(expect.arrayContaining(['layerId','polygon']))
+    expect(tools.find((t:{name:string}) => t.name === 'delete_feature').annotations.destructiveHint).toBe(true)
+  })
+  async function readViewer(key: string, query = '?sessionId=same', runtimeOrigin = runtime.origin) {
+    const data = await result(query, key, 'resources/read', {uri: 'ui://openlayers/map-viewer'}, runtimeOrigin)
     const src = data.contents[0].text.match(/src="([^"]+)"/)[1]
     const link = new URL(src)
     return { session: link.searchParams.get('sessionId')!, ticket: new URLSearchParams(link.hash.slice(1)).get('ticket')! }
@@ -124,6 +145,34 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
       socket.once('error', reject)
     })
   }
+  it('runs spatial tools through HTTP against only the authorized committed Space, without a Viewer', async () => {
+    const dir = await mkdtemp(join(tmpdir(),'ol-offline-spatial-'))
+    const statePath = join(dir,'map.db')
+    let durable: RuntimeHandle | undefined
+    try {
+      durable = await (await import('./server.js')).startRuntime({port:0,statePath})
+      const query = '?sessionId=shared', endpoint = durable.origin
+      const [alice,bob] = await Promise.all([readViewer(keyA,query,endpoint),readViewer(keyB,query,endpoint)])
+      const store = new (await import('./session-store.js')).SessionStore(statePath)
+      try {
+        for (const [binding,id] of [[alice,'alice-only'],[bob,7]] as const) {
+          store.commit(binding.session,0,'saved',{version:1,view:{center:[0,0],zoom:8,rotation:0},layers:[{
+            id:'same-layer',name:'Layer',visible:true,type:'geojson',style:{},data:{type:'FeatureCollection',
+              features:[{type:'Feature',id,geometry:{type:'Point',coordinates:[1,1]},properties:{}}]},
+          }]})
+        }
+      } finally { store.close() }
+      const args = {layerId:'same-layer',polygon:{type:'Polygon',coordinates:[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}}
+      const select = (key:string) => result(query,key,'tools/call',{name:'select_by_polygon',arguments:args},endpoint)
+      expect((await select(keyA)).structuredContent).toMatchObject({featureIds:['alice-only'],total:1})
+      expect((await select(keyB)).structuredContent).toMatchObject({featureIds:[7],total:1})
+      expect((await result(query,keyA,'tools/call',{name:'get_runtime_status',arguments:{}}, endpoint)).structuredContent)
+        .toMatchObject({connected:false,durable:true,revision:1})
+      expect((await rpc(query,'mcpctl_revoked','tools/call',{name:'select_by_polygon',arguments:args},endpoint)).status).toBe(401)
+    } finally {
+      try { await durable?.close() } finally { await rm(dir,{recursive:true,force:true}) }
+    }
+  })
   it('requires a separate service credential and never falls back on invalid authorization', async () => {
     expect((await status()).status).toBe(401)
     for (const key of [keyA, legacyKey]) expect((await status(key)).status).toBe(401)
@@ -156,6 +205,12 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     })).structuredContent
     expect(await Promise.all([exportMap(keyA),exportMap(keyB)])).toEqual([
       {label:'A',action:'export_layer_geojson'}, {label:'B',action:'export_layer_geojson'},
+    ])
+    const readFeature = async (key:string) => (await result('?sessionId=same',key,'tools/call',{
+      name:'get_feature',arguments:{layerId:'same-layer',featureId:7},
+    })).structuredContent
+    expect(await Promise.all([readFeature(keyA),readFeature(keyB)])).toEqual([
+      {label:'A',action:'get_feature'},{label:'B',action:'get_feature'},
     ])
     expect(await (await status(serviceKey)).json()).toEqual({product:'openlayers',viewerConnected:2,viewerReady:2})
     const publicHealth = await (await fetch(runtime.origin + '/health')).text()

@@ -82,3 +82,52 @@ button { font: inherit; }
 #geometry-error { color: #b42318; font-size: 13px; }
 #geometry-editor footer { display: flex; gap: 8px; justify-content: flex-end; }
 #geometry-editor button { cursor: pointer; padding: 6px 11px; }
+
+.feature-file-bar { padding:0 5px 10px; }
+.feature-file-bar button, #feature-table button, #feature-table input, #feature-table select {
+  border:1px solid #ced5df; border-radius:5px; background:#fff; color:#344054; font:inherit; font-size:13px; padding:5px 8px;
+}
+.feature-file-bar button, #feature-table button { cursor:pointer; }
+#feature-table button:disabled { opacity:.5; cursor:default; }
+#feature-table { width:min(830px,94vw); max-height:90dvh; padding:18px; border:1px solid var(--border); border-radius:9px; color:#344054; }
+#feature-table::backdrop { background:#15233566; }
+#feature-table header, .feature-controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin:0 0 10px; }
+#feature-table header { justify-content:space-between; }
+#feature-table h2 { margin:0; font-size:18px; }
+.feature-controls label, #feature-edit-label, #feature-page { font-size:13px; }
+.feature-controls input { max-width:135px; }
+#feature-layer { max-width:min(320px,60vw); }
+.feature-content { max-height:40dvh; overflow:auto; margin:6px 0 12px; }
+.feature-content table { width:100%; border-collapse:collapse; font-size:13px; }
+.feature-content th, .feature-content td { border-bottom:1px solid var(--border); padding:6px; text-align:left; overflow-wrap:anywhere; }
+.feature-content th { background:#f7f8fa; position:sticky; top:0; }
+.feature-content td:last-child { white-space:nowrap; }
+#feature-rows button { font-size:12px; margin-right:4px; }
+#feature-edit-json { display:block; resize:vertical; box-sizing:border-box; width:100%; margin:5px 0; font:13px/1.5 ui-monospace,monospace; }
+#feature-edit-json[hidden] { display:none; }
+#feature-error { color:#a32a1c; font-size:13px; overflow-wrap:anywhere; }
+#feature-error:empty { display:none; }
+.toolbar { min-width:0; overflow-x:auto; }
+.toolbar button { flex-shrink:0; white-space:nowrap; }
+.sidebar { overflow-y:auto; }
+.layer-list { flex-shrink:0; }
+.layer-remove:focus-visible { opacity:1; }
+@media(max-width:640px){
+  #app { min-width:0; }
+  .topbar { height:auto; flex:0 0 auto; flex-wrap:wrap; gap:5px; padding-block:6px; }
+  .brand { flex:1; }
+  .connection { order:1; }
+  .toolbar { order:2; flex:1 0 100%; }
+  .workspace { flex-direction:column-reverse; }
+  .sidebar { width:100%; flex:0 0 auto; max-height:28dvh; padding:6px; border-right:0; border-top:1px solid var(--border); }
+  .sidebar-heading,.feature-file-bar { padding-bottom:4px; }
+  .sidebar-bottom { display:none; }
+  .map-panel { min-height:100px; }
+  .statusbar { font-size:10px; gap:4px; }
+  #runtime-status { display:none; }
+}
+/* A record editor replaces the scrollable table instead of landing below it.
+   Keep the user's draft and its primary action inside the same visible viewport. */
+#feature-table { overflow:auto; }
+#feature-table[data-editing] > :not(header):not(#feature-record):not(#feature-error) { display:none; }
+#feature-table[data-editing] #feature-edit-json { max-height:40dvh; }

@@ -1,5 +1,10 @@
 import Collection from 'ol/Collection.js'
 import { MCP_EXPORT_BYTES, propertiesOf, readFeatureGeometry, replaceFeatureGeometry, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
+import {BusinessLayers} from './business-layer.js'
+import {isSpatialAnalysisTool} from '@openlayers-mcp/contracts'
+import {runSpatialAnalysis} from '@openlayers-mcp/core'
+import {executeFeatureWorkflow, selectedGeoJson} from './feature-workflow.js'
+import {installVertexEditor} from './feature-workflow-vertices.js'
 import OlMap from 'ol/Map.js'
 import View from 'ol/View.js'
 import Feature from 'ol/Feature.js'
@@ -26,7 +31,7 @@ export interface OpenLayersAdapterOptions {
 }
 
 export interface MapViewerEvent {
-  type: 'map:ready' | 'map:state' | 'map:pointer' | 'feature:edit' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
+  type: 'map:ready' | 'map:state' | 'map:pointer' | 'feature:edit' | 'feature:vertices' | 'feature:hint' | 'feature:box' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
   data?: unknown
 }
 
@@ -34,6 +39,7 @@ export type MapInteractionMode =
   | 'none'
   | 'select'
   | 'edit-geometry'
+  | 'vertices'
   | 'box-select'
   | 'draw-point'
   | 'draw-line'
@@ -84,8 +90,10 @@ function makeStyle(color: string, options: { width?: number; fillOpacity?: numbe
 export class OpenLayersMapAdapter {
   private readonly map: OlMap
 
+  private readonly business:BusinessLayers
   private readonly managedLayers = new Map<string, ManagedLayer>()
   private readonly onEvent: ((event: MapViewerEvent) => void) | undefined
+  private releaseVertexEditor?: () => void
   private activeInteractions: Interaction[] = []
   private measurementLayer?: VectorLayer<VectorSource<Feature<Geometry>>>
 
@@ -105,6 +113,13 @@ export class OpenLayersMapAdapter {
       }),
     })
 
+    const vectorStyle=(color:string,summary:MapLayerSummary,style:ManagedLayer['style'])=>
+      makeStyle(color,{...style,...(summary.type==='marker'?{name:summary.name}:{})})
+    this.business=new BusinessLayers(this.map,{
+      getVector:id=>this.managedLayers.get(id),
+      baseStyle:(summary,style)=>vectorStyle(style.color??'#2563eb',summary,style),
+      colorStyle:vectorStyle,
+    })
     this.map.on('moveend', () => {
       this.onEvent?.({ type: 'map:state', data: this.getMapState() })
     })
@@ -116,10 +131,17 @@ export class OpenLayersMapAdapter {
     this.onEvent?.({ type: 'map:ready', data: this.getMapState() })
   }
 
+  configureBusinessSources(value:unknown):void { this.business.configure(value) }
+
   setInteractionMode(mode: MapInteractionMode): void {
     this.clearInteractions()
     if (mode === 'none') return
 
+    if (mode === 'vertices') {
+      this.releaseVertexEditor = installVertexEditor(this.map,makeStyle('#d97706'),data=>this.onEvent?.({type:'feature:vertices',data}),
+        data=>this.onEvent?.({type:'feature:hint',data}))
+      return
+    }
     if (mode === 'select' || mode === 'edit-geometry') {
       const interaction = new Select({ layers: layer => layer.get('managed') === true })
       interaction.on('select', event => {
@@ -156,8 +178,7 @@ export class OpenLayersMapAdapter {
       interaction.on('boxend', () => {
         const extent = interaction.getGeometry().getExtent()
         const bounds = transformExtent(extent, 'EPSG:3857', 'EPSG:4326')
-        const result = this.selectByArea({ bbox: bounds })
-        this.onEvent?.({ type: 'feature:selected', data: result })
+        this.onEvent?.({ type: 'feature:box', data: {bbox:bounds} })
       })
       this.addInteraction(interaction)
       return
@@ -203,7 +224,17 @@ export class OpenLayersMapAdapter {
   }
 
   async execute(action: MapToolName, params: CommandParams, animate = true): Promise<unknown> {
+    if(isSpatialAnalysisTool(action)) return runSpatialAnalysis(action,params,id=>this.exportLayer(id))
     switch (action) {
+      case 'list_business_sources': case 'add_business_layer': case 'move_layer': case 'set_layer_opacity': case 'set_layer_field_style':
+        return this.business.execute(action,params)
+      case 'get_feature': case 'query_features': case 'insert_feature': case 'delete_feature':
+      case 'update_feature_properties': case 'export_selected_geojson': {
+        const managed=this.managedLayers.get(String(params.layerId)), source=managed?.layer.getSource()
+        if (!managed || !source) throw new Error('Vector layer not found: '+params.layerId)
+        const fixed=managed.summary.type==='marker'?'Point':managed.summary.type==='line'?'LineString':managed.summary.type==='polygon'?'Polygon':undefined
+        return executeFeatureWorkflow(action,params,source,fixed)
+      }
       case 'get_map_state':
         return this.getMapState()
       case 'set_view':
@@ -225,7 +256,7 @@ export class OpenLayersMapAdapter {
         if (!managed) throw new Error('Layer not found: ' + layerId)
         const feature = managed.layer.getSource()?.getFeatureById(featureId)
         if (!feature || Array.isArray(feature) || feature.getId() !== featureId) throw new Error('Feature not found: ' + featureId)
-        const fixedType = {marker:'Point', line:'LineString', polygon:'Polygon', drawing:undefined, geojson:undefined}[managed.summary.type]
+        const fixedType = managed.summary.type==='marker'?'Point':managed.summary.type==='line'?'LineString':managed.summary.type==='polygon'?'Polygon':undefined
         return {layerId,featureId,...(action === 'get_feature_geometry' ? readFeatureGeometry(feature)
           : replaceFeatureGeometry(feature,params.expectedRevision,params.geometry,fixedType,params.allowDimensionLoss === true))}
       }
@@ -234,9 +265,9 @@ export class OpenLayersMapAdapter {
       case 'list_layers':
         return this.listLayers()
       case 'set_layer_visibility':
-        return this.setLayerVisibility(params)
+        return this.business.hasRaster(String(params.id)) ? this.business.execute(action,params) : this.setLayerVisibility(params)
       case 'remove_layer':
-        return this.removeLayer(params)
+        return this.business.hasRaster(String(params.id)) ? this.business.execute(action,params) : this.removeLayer(params)
       case 'select_by_area':
         return this.selectByArea(params)
       case 'measure':
@@ -332,7 +363,7 @@ export class OpenLayersMapAdapter {
   }
 
   private registerLayer(summary: MapLayerSummary, layer: VectorLayer<VectorSource<Feature<Geometry>>>, style: ManagedLayer['style']): void {
-    if (this.managedLayers.has(summary.id)) throw new Error(`Layer already exists: ${summary.id}`)
+    if (this.managedLayers.has(summary.id) || this.business.hasRaster(summary.id)) throw new Error(`Layer already exists: ${summary.id}`)
     layer.set('id', summary.id)
     layer.set('name', summary.name)
     layer.set('managed', true)
@@ -373,12 +404,20 @@ export class OpenLayersMapAdapter {
   }
 
   private clearInteractions(): void {
+    this.releaseVertexEditor?.(); delete this.releaseVertexEditor
     for (const interaction of this.activeInteractions) this.map.removeInteraction(interaction)
     this.activeInteractions = []
     this.measurementLayer?.getSource()?.clear()
   }
 
+  exportSelection(id:string,featureIds:(string|number)[]) {
+    const source=this.managedLayers.get(id)?.layer.getSource()
+    if(!source) throw new Error('Vector layer not found: '+id)
+    return selectedGeoJson(source,featureIds)
+  }
+
   exportLayer(id: string, maxBytes?: number) {
+    if(this.business.hasRaster(id)) throw new Error('Raster layers have no vector features to export: '+id)
     const managed = this.managedLayers.get(id)
     if (!managed) throw new Error('Layer not found: ' + id)
     const source = managed.layer.getSource()
@@ -387,11 +426,11 @@ export class OpenLayersMapAdapter {
   }
 
   private listLayers(): MapLayerSummary[] {
-    return [...this.managedLayers.values()].map(({ summary, layer }) => ({
+    return this.business.joinSummaries([...this.managedLayers.values()].map(({ summary, layer }) => ({
       ...summary,
       visible: layer.getVisible(),
       featureCount: layer.getSource()?.getFeatures().length ?? 0,
-    }))
+    })))
   }
 
   private setLayerVisibility(params: CommandParams): { id: string; visible: boolean } {
@@ -480,25 +519,31 @@ export class OpenLayersMapAdapter {
 
   snapshot(): MapSessionSnapshot {
     const {center,zoom,rotation} = this.getMapState()
-    return {version:1,view:{center,zoom,rotation},layers:[...this.managedLayers.values()].map(({summary,layer,style}) => ({
-      id:summary.id,name:summary.name,type:summary.type,visible:layer.getVisible(),style:{...style},
+    return {version:1,view:{center,zoom,rotation},layers:this.business.joinSnapshots([...this.managedLayers.values()].map(({summary,layer,style}) => ({
+      id:summary.id,name:summary.name,type:summary.type,visible:layer.getVisible(),style:structuredClone(style),
       data:this.exportLayer(summary.id),
-    }))}
+    })))}
   }
 
   /** Prepare layers first; hydration never partially clears the current map, animates or auto-fits. */
   restore(snapshot: MapSessionSnapshot | null): void {
     if (snapshot) parseSessionSnapshot(snapshot)
-    const layers = (snapshot?.layers ?? []).map(({id,name,type,visible,style,data}) => ({
-      summary:{id,name,type,visible,featureCount:data.features.length},style,
-      layer:this.makeVectorLayer(data, id, name, type, style),
-    }))
+    const layers = (snapshot?.layers ?? []).map(doc => {
+      if(doc.type==='raster') return {raster:this.business.prepareRaster(doc)}
+      const {id,name,type,visible,data,opacity}=doc, style=structuredClone(doc.style)
+      const layer=this.makeVectorLayer(data,id,name,type,style)
+      layer.setVisible(visible);layer.setOpacity(opacity??1)
+      return {vector:{summary:{id,name,type,visible,featureCount:data.features.length},style,layer}}
+    })
     this.clearInteractions()
+    this.business.clearRasters()
     for (const {layer} of this.managedLayers.values()) this.map.removeLayer(layer)
     this.managedLayers.clear()
-    for (const {summary,style,layer} of layers) {
-      layer.setVisible(summary.visible)
+    for (const record of layers) {
+      if(record.raster){this.business.attachRaster(record.raster);continue}
+      const {summary,style,layer}=record.vector!
       this.registerLayer(summary,layer,style)
+      if(style.fieldStyle) this.business.applyVectorStyle(summary.id)
     }
     const view = this.map.getView(), state = snapshot?.view ?? {center:DEFAULT_CENTER,zoom:10,rotation:0}
     view.cancelAnimations()
@@ -509,6 +554,7 @@ export class OpenLayersMapAdapter {
 
   dispose(): void {
     this.clearInteractions()
+    this.business.clearRasters()
     this.managedLayers.clear()
     this.map.setTarget(undefined)
   }

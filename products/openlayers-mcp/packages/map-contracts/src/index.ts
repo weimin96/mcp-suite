@@ -1,4 +1,11 @@
 import { z } from 'zod'
+import { featureWorkflowSchemas, featureWorkflowWrites } from './feature-workflow.js'
+import { businessLayerToolSchemas, businessLayerToolWrites, type FieldStyle } from './business-layer.js'
+import { spatialAnalysisSchemas, spatialAnalysisWrites } from './spatial-analysis.js'
+
+export * from './feature-workflow.js'
+export * from './business-layer.js'
+export * from './spatial-analysis.js'
 
 export const coordinateSchema = z.tuple([
   z.number().min(-180).max(180),
@@ -19,6 +26,9 @@ const featureAddress = {
 }
 
 export const mapToolSchemas = {
+  ...featureWorkflowSchemas,
+  ...businessLayerToolSchemas,
+  ...spatialAnalysisSchemas,
   get_feature_geometry: z.object(featureAddress),
   replace_feature_geometry: z.object({
     ...featureAddress, expectedRevision: z.string().uuid(), allowDimensionLoss: z.boolean().optional(),
@@ -100,9 +110,13 @@ export interface MapCommandResult<T = unknown> {
 export interface MapLayerSummary {
   id: string
   name: string
-  type: 'marker' | 'line' | 'polygon' | 'geojson' | 'drawing'
+  type: 'marker' | 'line' | 'polygon' | 'geojson' | 'drawing' | 'raster'
   visible: boolean
   featureCount: number
+  opacity?: number
+  /** Opaque public catalog identifier, not a request URL or credential. */
+  sourceId?: string
+  fieldStyle?: FieldStyle
 }
 
 export interface MapViewState {
@@ -149,13 +163,18 @@ export interface MapSessionSnapshot {
   version: 1
   view: Pick<MapViewState, 'center' | 'zoom' | 'rotation'>
   layers: Array<Pick<MapLayerSummary, 'id' | 'name' | 'type' | 'visible'> & {
-    style: {color?: string; width?: number; fillOpacity?: number}
+    opacity?: number
+    sourceId?: string
+    style: {color?: string; width?: number; fillOpacity?: number; fieldStyle?: FieldStyle}
     data: GeoJsonFeatureCollection
   }>
 }
 
 // Read/write classification is shared by command ACK gating, Viewer commits and MCP annotations.
 export const mapToolWrites = {
+  ...featureWorkflowWrites,
+  ...businessLayerToolWrites,
+  ...spatialAnalysisWrites,
   get_map_state: false, get_feature_geometry: false, list_layers: false, export_layer_geojson: false,
   select_by_area: false, measure: false, set_view: true, add_marker: true, add_polyline: true,
   add_polygon: true, add_geojson_layer: true, set_layer_visibility: true, remove_layer: true,
