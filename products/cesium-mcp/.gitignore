@@ -1,0 +1,34 @@
+node_modules/
+dist/
+*.tgz
+.turbo/
+coverage/
+.env
+.env.jenkins
+# Keep the original deployment token in the local checkout, never in Git.
+.secrets.local/
+# Only the encrypted JSON backup under deploy/secrets/ may be versioned.
+deploy/secrets/*.env
+deploy/secrets/*.key
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/mcp.json
+.cursor/
+work-logs/
+.mcpregistry_*
+mcp-publisher.exe
+
+# Build artifacts
+packages/cesium-mcp-bridge/dist-iife/
+
+# Temporary / generated
+.playwright-mcp/
+articles/
+integration-*.png
+.codegraph/
+.claude/
+
+# Local agent workflow scaffolding
+COPILOT_ENHANCE_LOOP_PROMPT*

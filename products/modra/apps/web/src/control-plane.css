@@ -1,0 +1,16 @@
+.keys-create.control-key-create{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+.control-key-create>label{grid-column:1/-1}
+.control-key-create>input{grid-column:1/-1}
+.control-grants{display:flex;flex-wrap:wrap;gap:.6rem 1rem;min-width:0;padding:0;border:0;margin:0}
+.control-grants legend{font-size:.8rem;margin:0 0 .4rem;color:inherit}
+.control-grants label,.keys-create .control-grants label{display:flex;align-items:center;gap:.4rem;width:auto;margin:0;grid-column:auto;font-size:.85rem}
+.control-grants input,.keys-create .control-grants input{height:1rem;width:1rem;margin:0;flex:none;accent-color:#70baf4}
+.keys-item:has(.control-key-edit){flex-wrap:wrap}
+.control-key-edit{display:flex;gap:.7rem;flex-wrap:wrap;align-items:end;flex-basis:100%;padding-top:.4rem}
+.control-key-edit>button:not(.keys-primary){padding:.5rem .8rem;border:0;background:transparent;color:inherit;cursor:pointer}
+.control-key-products{font-size:12px;color:#cbd9e7}
+.runtime-directory{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0 0 16px}
+.runtime-directory article{border:1px solid #344457;border-radius:8px;padding:12px;color:#d3dfeb;background:#1b2532;font-size:13px}
+.runtime-directory h2{display:inline-block;margin:0 12px 8px 0;font-size:15px}
+.runtime-directory article>div+div{margin-top:5px}
+@media(max-width:600px){.runtime-directory,.keys-create.control-key-create{grid-template-columns:minmax(0,1fr)}.control-key-create>button{justify-self:start}.keys-item{flex-wrap:wrap;gap:8px}}

@@ -1,0 +1,116 @@
+import { z } from 'zod'
+
+export const coordinateSchema = z.tuple([
+  z.number().min(-180).max(180),
+  z.number().min(-90).max(90),
+])
+
+export const lineCoordinatesSchema = z.array(coordinateSchema).min(2).max(100_000)
+const polygonRingSchema = z.array(coordinateSchema).min(4).max(100_000).refine(ring => {
+  const first = ring[0]
+  const last = ring.at(-1)
+  return Boolean(first && last && first[0] === last[0] && first[1] === last[1])
+}, { message: 'Polygon rings must be closed' })
+export const polygonCoordinatesSchema = z.array(polygonRingSchema).min(1).max(10_000)
+
+export const mapToolSchemas = {
+  get_map_state: z.object({}),
+  set_view: z.object({
+    longitude: z.number().min(-180).max(180),
+    latitude: z.number().min(-90).max(90),
+    zoom: z.number().min(0).max(28).optional(),
+    durationMs: z.number().int().min(0).max(10_000).optional(),
+  }),
+  add_marker: z.object({
+    longitude: z.number().min(-180).max(180),
+    latitude: z.number().min(-90).max(90),
+    id: z.string().min(1).max(128).optional(),
+    name: z.string().max(200).optional(),
+    color: z.string().max(64).optional(),
+  }),
+  add_polyline: z.object({
+    coordinates: lineCoordinatesSchema,
+    id: z.string().min(1).max(128).optional(),
+    name: z.string().max(200).optional(),
+    color: z.string().max(64).optional(),
+    width: z.number().min(0.5).max(32).optional(),
+  }),
+  add_polygon: z.object({
+    coordinates: polygonCoordinatesSchema,
+    id: z.string().min(1).max(128).optional(),
+    name: z.string().max(200).optional(),
+    color: z.string().max(64).optional(),
+    fillOpacity: z.number().min(0).max(1).optional(),
+  }),
+  add_geojson_layer: z.object({
+    data: z.unknown(),
+    id: z.string().min(1).max(128).optional(),
+    name: z.string().max(200).optional(),
+    color: z.string().max(64).optional(),
+  }),
+  list_layers: z.object({}),
+  set_layer_visibility: z.object({
+    id: z.string().min(1).max(128),
+    visible: z.boolean(),
+  }),
+  remove_layer: z.object({ id: z.string().min(1).max(128) }),
+  select_by_area: z.object({
+    bbox: z.tuple([
+      z.number().min(-180).max(180),
+      z.number().min(-90).max(90),
+      z.number().min(-180).max(180),
+      z.number().min(-90).max(90),
+    ]).refine(([west, south, east, north]) => west <= east && south <= north, {
+      message: 'bbox must be ordered as west <= east and south <= north',
+    }),
+  }),
+  measure: z.object({
+    geometry: z.unknown(),
+  }),
+} as const
+
+export type MapToolName = keyof typeof mapToolSchemas
+export type Coordinate = [longitude: number, latitude: number]
+export type Bbox = [west: number, south: number, east: number, north: number]
+
+export interface MapCommand {
+  id: string
+  sessionId: string
+  action: MapToolName
+  params: Record<string, unknown>
+}
+
+export interface MapCommandResult<T = unknown> {
+  success: boolean
+  data?: T
+  error?: string
+}
+
+export interface MapLayerSummary {
+  id: string
+  name: string
+  type: 'marker' | 'line' | 'polygon' | 'geojson' | 'drawing'
+  visible: boolean
+  featureCount: number
+}
+
+export interface MapViewState {
+  center: Coordinate
+  zoom: number
+  rotation: number
+  bounds: Bbox
+  projection: 'EPSG:3857'
+}
+
+export interface MapViewerStatus {
+  sessionId: string
+  connected: boolean
+  engine: 'openlayers'
+  protocolVersion: 1
+  connectedAt?: string
+}
+
+export function isMapToolName(value: string): value is MapToolName {
+  return Object.prototype.hasOwnProperty.call(mapToolSchemas, value)
+}
+

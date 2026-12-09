@@ -1,0 +1,13 @@
+{
+  "name": "@local/mcp-map-connection",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "sync": "node scripts/sync-consumer.mjs"
+  }
+}

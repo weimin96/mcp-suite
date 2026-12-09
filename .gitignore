@@ -1,0 +1,15 @@
+node_modules/
+**/node_modules/
+**/dist/
+**/target/
+**/coverage/
+**/.turbo/
+**/.vite/
+.env
+.env.*.local
+!.env.example
+**/data/
+**/*.log
+.DS_Store
+**/deploy/secrets/
+**/.idea/

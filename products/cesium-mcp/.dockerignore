@@ -1,0 +1,10 @@
+.env
+.git
+.DS_Store
+node_modules
+packages/*/node_modules
+packages/*/dist
+*.pre-*
+nginx.conf*
+compose*.yaml
+docx

@@ -1,0 +1,132 @@
+pipeline {
+  agent { label 'cesium-mcp-arm64' }
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+    timeout(time: 60, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '15'))
+    skipDefaultCheckout(true)
+  }
+
+  triggers {
+    pollSCM('H/5 * * * *')
+  }
+
+  environment {
+    REGISTRY = 'fuyao.local-harbor.domain'
+    PROJECT = 'cesium-mcp'
+    NAMESPACE = 'cesium-mcp'
+    KUBECONFIG = '/home/jenkins/.ssh/cesium-mcp-kubeconfig'
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          def sha = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+          env.RELEASE_TAG = "sha-${sha.take(12)}-${env.BUILD_NUMBER}"
+          env.RUNTIME_IMAGE = "${env.REGISTRY}/${env.PROJECT}/runtime:${env.RELEASE_TAG}"
+          env.WEB_IMAGE = "${env.REGISTRY}/${env.PROJECT}/web:${env.RELEASE_TAG}"
+        }
+      }
+    }
+
+    stage('Verify') {
+      steps {
+        sh '''#!/bin/sh
+          set -eu
+          npm ci
+          npm run typecheck
+          npm test -- --run
+          sh deploy/nginx/test-configure-embedding.sh
+        '''
+      }
+    }
+
+    stage('Build ARM64 images') {
+      steps {
+        sh '''#!/bin/sh
+          set -eu
+          docker build --platform linux/arm64 -f Dockerfile -t "$RUNTIME_IMAGE" .
+          docker build --platform linux/arm64 -f deploy/docker/Dockerfile.proxy -t "$WEB_IMAGE" .
+        '''
+      }
+    }
+
+    stage('Ensure Harbor project') {
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'Harbor', usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASSWORD')]) {
+          sh '''#!/bin/sh
+            set -eu
+            response="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              -u "$HARBOR_USER:$HARBOR_PASSWORD" \
+              -H 'Content-Type: application/json' \
+              -d '{"project_name":"cesium-mcp","public":false}' \
+              "http://$REGISTRY/api/v2.0/projects")"
+            case "$response" in
+              201|409) echo "Harbor project available ($response)" ;;
+              *) echo "Harbor project unavailable (HTTP $response)" >&2; exit 1 ;;
+            esac
+          '''
+        }
+      }
+    }
+
+    stage('Push Harbor') {
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'Harbor', usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASSWORD')]) {
+          sh '''#!/bin/sh
+            set -eu
+            export DOCKER_CONFIG="$(mktemp -d)"
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            printf '%s' "$HARBOR_PASSWORD" | docker login "$REGISTRY" -u "$HARBOR_USER" --password-stdin
+            docker push "$RUNTIME_IMAGE"
+            docker push "$WEB_IMAGE"
+          '''
+        }
+      }
+    }
+
+    stage('Deploy Kubernetes') {
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'Harbor', usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASSWORD')]) {
+          sh '''#!/bin/sh
+            set -eu
+            test -r "$KUBECONFIG"
+            kubectl -n "$NAMESPACE" create secret docker-registry harbor-cesium-mcp \
+              --docker-server="$REGISTRY" \
+              --docker-username="$HARBOR_USER" \
+              --docker-password="$HARBOR_PASSWORD" \
+              --dry-run=client -o yaml | kubectl -n "$NAMESPACE" apply -f -
+            kubectl -n "$NAMESPACE" apply -f deploy/k8s/app/service.yaml
+            sed -e "s|__RUNTIME_IMAGE__|$RUNTIME_IMAGE|g" \
+                -e "s|__WEB_IMAGE__|$WEB_IMAGE|g" \
+                deploy/k8s/app/deployment.yaml | kubectl -n "$NAMESPACE" apply -f -
+            kubectl -n "$NAMESPACE" rollout status deployment/cesium-mcp-runtime --timeout=300s
+            kubectl -n "$NAMESPACE" rollout status deployment/cesium-mcp-web --timeout=300s
+            kubectl -n "$NAMESPACE" get deployments -o wide
+          '''
+        }
+      }
+    }
+
+    stage('Public HTTP smoke') {
+      steps {
+        sh '''#!/bin/sh
+          set -eu
+          curl --fail --silent --show-error --max-time 15 'http://172.18.0.3:31581/healthz' >/dev/null
+          curl --fail --silent --show-error --max-time 15 'http://172.18.0.3:31581/' >/dev/null
+          status="$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' 'http://172.18.0.3:31581/api/status')"
+          test "$status" = 401 || { echo "Expected unauthenticated API 401, got $status" >&2; exit 1; }
+        '''
+      }
+    }
+  }
+
+  post {
+    success { echo "Published ${env.RUNTIME_IMAGE} and ${env.WEB_IMAGE}" }
+    failure { echo 'Cesium MCP release failed; inspect the failed stage. Do not delete its persistent volume.' }
+  }
+}

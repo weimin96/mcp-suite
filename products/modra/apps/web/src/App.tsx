@@ -1,0 +1,1151 @@
+import {lazy,Suspense,useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {
+  Box,Check,ChevronDown,ChevronRight,ChevronUp,Clock3,Code2,Copy,Download,Eye,EyeOff,
+  Building2,FileBox,FolderOpen,History,Info,Layers3,Move3D,MoreHorizontal,Pencil,Plus,RefreshCcw,Scan,
+  Rotate3D,RotateCcw,Scaling,Scissors,Settings2,Shapes,Trash2,X,Link2
+} from 'lucide-react';
+import {
+  cantonTowerDefaults,createObject,createTowerFromTemplate,placeNewObject,
+  towerLayerDefaults,towerLayerKinds,towerLayerNames,towerTemplates,
+  type FeatureGraph,type GeometryStatus,type MeshResult,type ModelCommand,type ModelObject,type PrimitiveKind,type Project,
+  type TowerFloorOverride,type TowerLayerKind,type TowerLayerStyle,type TowerParams,type TowerTemplateId,
+  type VersionSummary
+} from '@modra/shared';
+import {api,RevisionChangedError} from './api';
+import {BooleanDialog} from './BooleanDialog';
+import {SketchEditor} from './SketchEditor';
+import {LoftEditor,PathEditor} from './ParametricEditors';
+import {NurbsCurveEditor,NurbsSurfaceEditor} from './NurbsEditor';
+import {ArrayDialog,GroupDialog} from './SceneOperations';
+import {BrepShellDialog} from './BrepShellDialog';
+import {GeometryReferences} from './GeometryReferences';
+import {FeatureGraphPanel} from './FeatureGraphPanel';
+import {NativeInstancesWorkbench} from './NativeInstancesWorkbench';
+
+const Viewport=lazy(async()=>({default:(await import('./Viewport')).Viewport}));
+type GizmoMode='translate'|'rotate'|'scale'|null;
+type ModelPatch=Extract<ModelCommand,{op:'update'}>['patch'];
+const selectedProjectKey='modra:active-project';
+function lastOpenedProject():string|null{
+  try{return window.localStorage.getItem(selectedProjectKey);}
+  catch{return null;}
+}
+function rememberOpenedProject(id:string):void{
+  try{window.localStorage.setItem(selectedProjectKey,id);}
+  catch{/* Browsers that block storage can still use the in-memory selection. */}
+}
+
+const labels:Record<PrimitiveKind,string>={
+  box:'立方体',cylinder:'圆柱体',cone:'圆锥体',sphere:'球体',tube:'空心圆管',torus:'圆环',
+  polyline:'折线',spline:'样条曲线',nurbsCurve:'NURBS 曲线',
+  nurbsSurface:'NURBS 曲面',profile:'封闭截面',
+  extrusion:'草图拉伸',revolve:'旋转成型',loft:'放样',sweep:'路径扫掠',latticeTower:'建筑网架塔'
+};
+const kinds=Object.entries(labels) as [PrimitiveKind,string][];
+
+const towerSections: Array<{title:string;fields:Array<[keyof TowerParams,string,number]>}>=[
+  {title:'建筑高度',fields:[['bodyHeight','主体高度',1],['antennaHeight','天线高度',1]]},
+  {title:'底部椭圆半径',fields:[['baseRadiusX','X 半径',0.5],['baseRadiusZ','Z 半径',0.5]]},
+  {title:'腰部椭圆半径',fields:[['waistRadiusX','X 半径',0.25],['waistRadiusZ','Z 半径',0.25],['waistLevel','腰部高度比例',0.01]]},
+  {title:'顶部椭圆半径',fields:[['topRadiusX','X 半径',0.5],['topRadiusZ','Z 半径',0.5]]},
+  {title:'外部网架',fields:[
+    ['twistDegrees','扭转角度 °',5],['columnCount','柱数',1],['ringCount','环梁数',1],
+    ['columnRadius','柱半径',0.05],['ringRadius','环梁半径',0.05]
+  ]},
+  {title:'内部核心筒',fields:[['coreRadiusX','核心筒 X 半径',0.25],['coreRadiusZ','核心筒 Z 半径',0.25]]},
+  {title:'楼层',fields:[['floorCount','楼层数',1],['floorThickness','楼板厚度',0.05],['floorRadiusRatio','楼板覆盖比例',0.01]]}
+];
+
+function IconButton({label,onClick,children,disabled,className=''}:{
+  label:string;onClick:()=>void;children:React.ReactNode;disabled?:boolean;className?:string;
+}){
+  return <button type="button" className={`icon-button ${className}`} title={label}
+    aria-label={label} onClick={onClick} disabled={disabled}>{children}</button>;
+}
+
+function NumberField({name,value,step=1,min,max,disabled,onCommit}:{
+  name:string;value:number;step?:number;min?:number;max?:number;disabled?:boolean;onCommit:(v:number)=>void;
+}){
+  const displayed=Math.round(value*10000)/10000;
+  return <label className="number-field"><span>{name}</span>
+    <input aria-label={name} type="number" defaultValue={displayed} step={step} min={min} max={max} disabled={disabled}
+      onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();}}
+      onBlur={e=>{
+        if(!e.currentTarget.value.trim()){e.currentTarget.value=String(displayed);return;}
+        const number=Number(e.currentTarget.value);
+        if(!Number.isFinite(number)){e.currentTarget.value=String(displayed);return;}
+        if(Math.abs(number-displayed)>0.00005){
+          onCommit(number);
+          e.currentTarget.value=String(displayed);
+        }
+      }}/>
+  </label>;
+}
+
+function Inspector({project,object,revision,disabled,selectedComponent,selectedFloor,onUpdate,onDuplicate,onRemove,onSelectObject,onSelectComponent,onSelectFloor,onBoolean,onRemoveFeature,onToggleFeature,onMoveFeature}:{
+  project:Project|null;object:ModelObject|null;revision:number;disabled:boolean;
+  selectedComponent:TowerLayerKind|null;selectedFloor:number|null;
+  onUpdate:(patch:ModelPatch)=>void;onDuplicate:()=>void;onRemove:()=>void;
+  onSelectObject:(id:string)=>void;onSelectComponent:(key:TowerLayerKind)=>void;onSelectFloor:(floor:number|null)=>void;
+  onBoolean:()=>void;onRemoveFeature:(featureId:string)=>void;
+  onToggleFeature:(featureId:string,enabled:boolean)=>void;
+  onMoveFeature:(featureId:string,direction:'up'|'down')=>void;
+}){
+  const scrollRef=useRef<HTMLDivElement|null>(null);
+  const savedScroll=useRef(0);
+  const previousObject=useRef<string|null>(null);
+  useLayoutEffect(()=>{
+    if(previousObject.current!==object?.id){
+      savedScroll.current=0;
+      previousObject.current=object?.id??null;
+    }
+    if(scrollRef.current)scrollRef.current.scrollTop=savedScroll.current;
+  },[revision,object?.id]);
+  useEffect(()=>{
+    if(selectedFloor!==null)scrollRef.current?.querySelector('.tower-floor-editor')?.scrollIntoView({block:'nearest'});
+  },[selectedFloor,object?.id]);
+  if(!object) return <aside className="inspector"><div className="panel-title"><Settings2 size={16}/>属性</div>
+    <div className="inspector-empty"><Shapes size={35}/><span>选择一个对象以编辑属性</span></div></aside>;
+  const param=(key:keyof ModelObject['params'],value:number)=>
+    onUpdate({params:{...object.params,[key]:value}});
+  const updateTower=(key:keyof TowerParams,value:number)=>{
+    if(!object.tower)return;
+    if(key==='floorCount'){
+      const floorCount=Math.round(value);
+      const overrides=Object.fromEntries(Object.entries(object.towerFloorOverrides??{})
+        .filter(([floor])=>Number(floor)<=floorCount));
+      onUpdate({tower:{...object.tower,floorCount},towerFloorOverrides:overrides});
+      if(selectedFloor!==null&&selectedFloor>floorCount)onSelectFloor(null);
+    }else onUpdate({tower:{...object.tower,[key]:value}});
+  };
+  const towerStyle=(key:TowerLayerKind):TowerLayerStyle=>
+    object.towerLayers?.[key]??towerLayerDefaults[key];
+  const updateLayer=(key:TowerLayerKind,patch:Partial<TowerLayerStyle>)=>{
+    onUpdate({towerLayers:{
+      ...object.towerLayers,
+      [key]:{...towerStyle(key),...patch}
+    }});
+  };
+  const selectedFloorOverride=object.towerFloorOverrides?.[String(selectedFloor)]??{};
+  const updateFloor=(patch:TowerFloorOverride)=>{
+    if(selectedFloor===null)return;
+    onUpdate({towerFloorOverrides:{
+      ...object.towerFloorOverrides,
+      [String(selectedFloor)]:{...selectedFloorOverride,...patch}
+    }});
+  };
+  const clearFloor=()=>{
+    if(selectedFloor===null)return;
+    const remaining={...object.towerFloorOverrides};
+    delete remaining[String(selectedFloor)];
+    onUpdate({towerFloorOverrides:remaining});
+  };
+  const vec=(key:'position'|'rotation'|'scale',index:number,value:number)=>{
+    const next=[...object[key]] as [number,number,number];next[index]=value;onUpdate({[key]:next});
+  };
+  const owner=project?.objects.find(item=>item.modifiers?.some(m=>m.toolId===object.id));
+  const fields:([keyof ModelObject['params'],string])[]=object.kind==='box'?
+    [['width','宽度'],['height','高度'],['depth','深度'],['bevel','倒角半径']]:
+    object.kind==='latticeTower'?[]:
+    object.kind==='extrusion'?[['height','拉伸高度']]:
+    object.kind==='revolve'?[['segments','旋转精度']]:
+    ['polyline','spline','profile','nurbsCurve'].includes(object.kind)?
+      [['radius','显示线宽'],['segments','采样精度']]:
+    object.kind==='nurbsSurface'?[['segments','曲面采样精度']]:
+    ['sweep','loft'].includes(object.kind)?[]:
+    object.kind==='sphere'?[['radius','半径'],['segments','精度']]:
+    object.kind==='torus'?[['radius','主半径'],['innerRadius','截面半径'],['segments','精度']]:
+    object.kind==='tube'?[['radius','外半径'],['innerRadius','内半径'],['height','高度'],['segments','精度']]:
+    object.kind==='cone'?[['radius','底部半径'],['topRadius','顶部半径'],['height','高度'],['segments','精度']]:
+    [['radius','半径'],['height','高度'],['segments','精度']];
+  return <aside className="inspector">
+    <div className="panel-title"><Settings2 size={16}/>属性</div>
+    <div className="inspector-scroll" key={object.id+'-'+revision} ref={scrollRef}
+      onScroll={event=>{savedScroll.current=event.currentTarget.scrollTop;}}>
+      <div className="selected-heading">
+        <div className="object-icon large"><Box size={20}/></div>
+        <div className="selected-text"><strong>{object.name}</strong><span>{labels[object.kind]}</span></div>
+        <IconButton label="复制对象" onClick={onDuplicate} disabled={disabled}><Copy size={16}/></IconButton>
+      </div>
+      {owner&&<div className="boolean-tool-owner">
+        <Scissors size={15}/>
+        <span>布尔工具</span>
+        <button type="button" onClick={()=>onSelectObject(owner.id)}>{owner.name}</button>
+      </div>}
+      <div className="property-section">
+        <div className="section-title">基础信息</div>
+        <label className="text-field"><span>名称</span>
+          <input defaultValue={object.name} aria-label="对象名称" maxLength={80} disabled={disabled}
+            onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();}}
+            onBlur={e=>{const v=e.currentTarget.value.trim();if(v&&v!==object.name)onUpdate({name:v});}}/>
+        </label>
+        <label className="text-field"><span>颜色</span>
+          <input type="color" aria-label="对象颜色" defaultValue={object.color}
+            onBlur={e=>{if(e.currentTarget.value!==object.color)onUpdate({color:e.currentTarget.value});}}
+            disabled={disabled}/>
+        </label>
+      </div>
+      {fields.length>0&&<div className="property-section">
+        <div className="section-title">几何参数 <span>mm</span></div>
+        <div className="property-fields">
+          {fields.map(([key,name])=><NumberField key={key} name={name} value={object.params[key]??0}
+            step={key==='segments'?1:0.5} min={key==='topRadius'||key==='bevel'?0:key==='segments'?6:0.01}
+            max={key==='segments'?128:100000} disabled={disabled} onCommit={v=>param(key,v)}/>)}
+        </div>
+      </div>}
+      {object.kind==='latticeTower'&&object.tower&&<>
+        <div className="tower-scale-note">
+          {towerTemplates.find(template=>template.id===(object.towerTemplate??'canton'))?.name??'参数化建筑模型'}
+          {' · 概念模型 · 单位 mm'}
+        </div>
+        <div className="property-section">
+          <div className="section-title">建筑构件 <span>{towerLayerKinds.length} 组</span></div>
+          <div className="tower-layer-panel">
+          {towerLayerKinds.map(key=>{
+            const style=towerStyle(key);
+            return <div className={`tower-layer-row ${selectedComponent===key?'active':''}`} key={key}>
+              <button type="button" className="tower-layer-label" onClick={()=>onSelectComponent(key)}
+                title={`选中${towerLayerNames[key]}`}>{towerLayerNames[key]}</button>
+              <input aria-label={`${towerLayerNames[key]}颜色`} type="color"
+                defaultValue={style.color} disabled={disabled}
+                onBlur={event=>{if(event.currentTarget.value!==style.color)
+                  updateLayer(key,{color:event.currentTarget.value});}}/>
+              <IconButton label={`${style.visible?'隐藏':'显示'}${towerLayerNames[key]}`}
+                disabled={disabled} onClick={()=>updateLayer(key,{visible:!style.visible})}>
+                {style.visible?<Eye size={15}/>:<EyeOff size={15}/>}
+              </IconButton>
+            </div>;
+          })}
+          </div>
+          {selectedComponent&&<div className="tower-layer-detail">
+            <div className="section-title">{towerLayerNames[selectedComponent]}<span>构件属性</span></div>
+            <label className="text-field tower-hex-color">
+              <span>颜色</span>
+              <input type="text" aria-label={`${towerLayerNames[selectedComponent]}十六进制颜色`}
+                maxLength={7} defaultValue={towerStyle(selectedComponent).color} disabled={disabled}
+                onKeyDown={event=>{if(event.key==='Enter')event.currentTarget.blur();}}
+                onBlur={event=>{
+                  const value=event.currentTarget.value.trim();
+                  if(/^#[0-9a-fA-F]{6}$/.test(value)&&value.toLowerCase()!==towerStyle(selectedComponent).color.toLowerCase()){
+                    updateLayer(selectedComponent,{color:value.toLowerCase()});
+                  }else if(!/^#[0-9a-fA-F]{6}$/.test(value)){
+                    event.currentTarget.value=towerStyle(selectedComponent).color;
+                  }
+                }}/>
+            </label>
+            <NumberField name="透明度" value={towerStyle(selectedComponent).opacity} step={0.05} min={0.05} max={1}
+              disabled={disabled} onCommit={opacity=>updateLayer(selectedComponent,{opacity})}/>
+            {project&&towerStyle(selectedComponent).visible&&<a className="tower-export-link"
+              href={`/api/projects/${project.id}/export?format=glb&objectId=${object.id}&component=${selectedComponent}`}
+              download><Download size={14}/>单独导出 {towerLayerNames[selectedComponent]} GLB</a>}
+          </div>}
+          {selectedComponent==='floors'&&object.tower&&<div className="tower-floor-editor" key={selectedFloor??'none'}>
+            <div className="section-title">独立楼层 <span>F1–F{object.tower.floorCount??72}</span></div>
+            <label className="tower-floor-selector"><span>当前楼层</span>
+              <select aria-label="选择建筑楼层" value={selectedFloor??''}
+                onChange={event=>onSelectFloor(Number(event.currentTarget.value))}>
+                <option value="" disabled>选择楼层</option>
+                {Array.from({length:object.tower.floorCount??72},(_,i)=><option key={i+1} value={i+1}>F{i+1}</option>)}
+              </select>
+            </label>
+            {selectedFloor!==null&&selectedFloor<=(object.tower.floorCount??72)&&<>
+              <label className="tower-floor-toggle">
+                <span>显示 F{selectedFloor} 楼板</span>
+                <input aria-label={`F${selectedFloor} 可见`} type="checkbox" checked={selectedFloorOverride.visible!==false}
+                  disabled={disabled} onChange={event=>updateFloor({visible:event.currentTarget.checked})}/>
+              </label>
+              <NumberField name="标高偏移 mm" value={selectedFloorOverride.offset??0} step={0.1}
+                disabled={disabled} onCommit={offset=>updateFloor({offset})}/>
+              <NumberField name="楼板厚度 mm" value={selectedFloorOverride.thickness??object.tower.floorThickness??0.42}
+                step={0.05} min={0.1} max={3} disabled={disabled} onCommit={thickness=>updateFloor({thickness})}/>
+              <NumberField name="覆盖比例" value={selectedFloorOverride.radiusRatio??object.tower.floorRadiusRatio??0.8}
+                step={0.01} min={0.4} max={0.95} disabled={disabled}
+                onCommit={radiusRatio=>updateFloor({radiusRatio})}/>
+              <label className="text-field tower-hex-color">
+                <span>楼板颜色</span>
+                <input aria-label={`F${selectedFloor} 颜色`} maxLength={7} type="text"
+                  defaultValue={selectedFloorOverride.color??towerStyle('floors').color} disabled={disabled}
+                  onKeyDown={event=>{if(event.key==='Enter')event.currentTarget.blur();}}
+                  onBlur={event=>{
+                    const value=event.currentTarget.value.trim();
+                    if(/^#[0-9a-fA-F]{6}$/.test(value)&&value.toLowerCase()!==(selectedFloorOverride.color??towerStyle('floors').color).toLowerCase()){
+                      updateFloor({color:value.toLowerCase()});
+                    }else if(!/^#[0-9a-fA-F]{6}$/.test(value))event.currentTarget.value=selectedFloorOverride.color??towerStyle('floors').color;
+                  }}/>
+              </label>
+              <NumberField name="楼板透明度" value={selectedFloorOverride.opacity??towerStyle('floors').opacity}
+                step={0.05} min={0.05} max={1} disabled={disabled}
+                onCommit={opacity=>updateFloor({opacity})}/>
+              <div className="tower-floor-actions">
+                <button type="button" onClick={clearFloor} disabled={disabled||!Object.keys(selectedFloorOverride).length}>恢复楼层默认值</button>
+                {project&&selectedFloorOverride.visible!==false&&towerStyle('floors').visible&&<a
+                  href={`/api/projects/${project.id}/export?format=glb&objectId=${object.id}&component=floors&floor=${selectedFloor}`}
+                  download><Download size={14}/>导出 F{selectedFloor} GLB</a>}
+              </div>
+            </>}
+          </div>}
+        </div>
+        {towerSections.map(section=><div className="property-section" key={section.title}>
+          <div className="section-title">{section.title}<span>参数化</span></div>
+          <div className="property-fields">
+            {section.fields.map(([key,label,step])=><NumberField key={key} name={label}
+              value={object.tower![key]??cantonTowerDefaults()[key]??0} step={step} disabled={disabled}
+              onCommit={value=>updateTower(key,value)}/>)}
+          </div>
+        </div>)}
+      </>}
+      {project&&<GeometryReferences project={project} object={object} disabled={disabled}
+        onUpdate={onUpdate} onSelectObject={onSelectObject}/>}
+      {object.sketch&&!object.profileRef&&<div className="property-section">
+        <div className="section-title">截面轮廓<span>{object.sketch.length} 个点</span></div>
+        <SketchEditor points={object.sketch} holes={object.sketchHoles??[]}
+          constraints={object.sketchConstraints??[]} disabled={disabled}
+          allowHoles={object.kind==='extrusion'} allowConstraints={object.kind==='extrusion'}
+          onChange={sketch=>onUpdate({sketch})}
+          onHolesChange={(sketchHoles,removedIndex)=>{
+            if(removedIndex===undefined){onUpdate({sketchHoles});return;}
+            const oldRing=removedIndex+1;
+            const sketchConstraints=(object.sketchConstraints??[])
+              .filter(c=>c.ring!==oldRing)
+              .map(c=>c.ring>oldRing?{...c,ring:c.ring-1}:c);
+            onUpdate({sketchHoles,sketchConstraints});
+          }}
+          onConstraintsChange={sketchConstraints=>onUpdate({sketchConstraints})}/>
+      </div>}
+      {object.path&&!object.pathRef&&<div className="property-section">
+        <div className="section-title">路径控制点<span>{object.path.length} 个</span></div>
+        <PathEditor points={object.path} disabled={disabled}
+          minPoints={object.kind==='spline'?3:2} onChange={path=>onUpdate({path})}/>
+      </div>}
+      {object.sections&&!object.loftRefs&&<div className="property-section">
+        <div className="section-title">放样截面<span>{object.sections.length} 组</span></div>
+        <LoftEditor sections={object.sections} disabled={disabled}
+          onChange={sections=>onUpdate({sections})}/>
+      </div>}
+      {object.nurbsCurve&&<div className="property-section">
+        <div className="section-title">NURBS 曲线控制网<span>{object.nurbsCurve.controls.length} 个控制点</span></div>
+        <NurbsCurveEditor curve={object.nurbsCurve} disabled={disabled}
+          onChange={nurbsCurve=>onUpdate({nurbsCurve})}/>
+      </div>}
+      {object.nurbsSurface&&<div className="property-section">
+        <div className="section-title">NURBS 曲面控制网<span>
+          {object.nurbsSurface.controls.length} × {object.nurbsSurface.controls[0].length}
+        </span></div>
+        <NurbsSurfaceEditor surface={object.nurbsSurface} disabled={disabled}
+          onChange={nurbsSurface=>onUpdate({nurbsSurface})}/>
+      </div>}
+      {([['position','位置','mm'],['rotation','旋转','°'],['scale','缩放','×']] as const).map(([key,label,unit])=>
+        <div className="property-section" key={key}>
+          <div className="section-title">{label}<span>{unit}</span></div>
+          <div className="vector-fields">{(['X','Y','Z'] as const).map((axis,i)=>
+            <NumberField key={axis} name={axis} value={object[key][i]}
+              step={key==='scale'?0.1:1} disabled={disabled} onCommit={v=>vec(key,i,v)}/>)}
+          </div>
+        </div>
+      )}
+      {!owner&&!['latticeTower','nurbsCurve','nurbsSurface'].includes(object.kind)&&<div className="property-section">
+        <div className="section-title">布尔特征<span>{object.modifiers?.length??0}</span></div>
+        {(object.modifiers??[]).map((feature,index)=>{
+          const tool=project?.objects.find(item=>item.id===feature.toolId);
+          return <div className={'modifier-row'+(feature.enabled===false?' feature-disabled':'')} key={feature.id}>
+            <span className="modifier-operation">{feature.operation==='subtract'?'差集':feature.operation==='union'?'并集':'交集'}</span>
+            <button type="button" className="modifier-tool" onClick={()=>onSelectObject(feature.toolId)}>
+              {tool?.name??'工具不存在'}
+            </button>
+            <div className="modifier-controls">
+              <IconButton label={feature.enabled===false?'启用布尔特征':'停用布尔特征'}
+                onClick={()=>onToggleFeature(feature.id,feature.enabled===false)} disabled={disabled}>
+                {feature.enabled===false?<EyeOff size={14}/>:<Eye size={14}/>}
+              </IconButton>
+              <IconButton label="上移布尔特征" onClick={()=>onMoveFeature(feature.id,'up')}
+                disabled={disabled||index===0}><ChevronUp size={14}/></IconButton>
+              <IconButton label="下移布尔特征" onClick={()=>onMoveFeature(feature.id,'down')}
+                disabled={disabled||index===(object.modifiers?.length??1)-1}><ChevronDown size={14}/></IconButton>
+            </div>
+            <IconButton label="移除布尔特征" onClick={()=>onRemoveFeature(feature.id)} disabled={disabled}><X size={15}/></IconButton>
+          </div>;
+        })}
+        <button type="button" className="property-add" onClick={onBoolean} disabled={disabled}>
+          <Plus size={15}/>添加布尔特征
+        </button>
+      </div>}
+      <button className="danger-action" onClick={onRemove} disabled={disabled}><Trash2 size={15}/>删除对象</button>
+    </div>
+  </aside>;
+}
+
+export function App(){
+  const [projects,setProjects]=useState<Project[]>([]);
+  const [project,setProject]=useState<Project|null>(null);
+  const [mesh,setMesh]=useState<MeshResult|null>(null);
+  const [selectedId,setSelectedId]=useState<string|null>(null);
+  const [selectedComponent,setSelectedComponent]=useState<TowerLayerKind|null>(null);
+  const [selectedFloor,setSelectedFloor]=useState<number|null>(null);
+  const [expandedFloors,setExpandedFloors]=useState<Set<string>>(()=>new Set());
+  const [versions,setVersions]=useState<VersionSummary[]>([]);
+  const [featureGraph,setFeatureGraph]=useState<FeatureGraph|null>(null);
+  const [panel,setPanel]=useState<'objects'|'features'|'history'>('objects');
+  const [addOpen,setAddOpen]=useState(false);
+  const [mcpOpen,setMcpOpen]=useState(false);
+  const [nativeWorkbenchOpen,setNativeWorkbenchOpen]=useState(false);
+  const [primaryFormat,setPrimaryFormat]=useState<'v1'|'v2'>('v1');
+  const [exportOpen,setExportOpen]=useState(false);
+  const [projectMenuOpen,setProjectMenuOpen]=useState(false);
+  const [editingName,setEditingName]=useState(false);
+  const [booleanOpen,setBooleanOpen]=useState(false);
+  const [arrayOpen,setArrayOpen]=useState(false);
+  const [groupOpen,setGroupOpen]=useState(false);
+  const [shellOpen,setShellOpen]=useState(false);
+  const [pendingPreview,setPendingPreview]=useState<Awaited<ReturnType<typeof api.preview>>|null>(null);
+  const [ghostMesh,setGhostMesh]=useState<MeshResult|null>(null);
+  const [geometryStatus,setGeometryStatus]=useState<GeometryStatus|null>(null);
+  const [qualityOpen,setQualityOpen]=useState(false);
+  const [gizmoMode,setGizmoMode]=useState<GizmoMode>(null);
+  const [fitToken,setFitToken]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [nativeBusy,setNativeBusy]=useState(false);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState('');
+  const [inspectorOpen,setInspectorOpen]=useState(window.innerWidth>900);
+  const [authRequired,setAuthRequired]=useState(false);
+  const [authToken,setAuthToken]=useState('');
+  const active=useRef<string|null>(null);
+  // Project ID alone cannot distinguish overlapping refreshes of the same
+  // document (e.g. an SSE update racing with a user-initiated reload).
+  const openGeneration=useRef(0);
+  const current=useRef<Project|null>(null);
+  const primaryRef=useRef<'v1'|'v2'>('v1');
+  current.current=project;
+  const displayProject=pendingPreview?.project??project;
+  const displayMesh=pendingPreview?.mesh??mesh;
+  const selected=displayProject?.objects.find(o=>o.id===selectedId)??null;
+  const usedTools=new Set(displayProject?.objects.flatMap(o=>o.modifiers?.map(m=>m.toolId)??[])??[]);
+  const memberGroup=new Map(displayProject?.groups?.flatMap(group=>group.objectIds.map(id=>[id,group.name] as const))??[]);
+  const owner=displayProject?.objects.find(o=>o.modifiers?.some(m=>m.toolId===selectedId));
+  const booleanTarget=owner??selected;
+  const chooseObject=(id:string|null,component:TowerLayerKind|null=null,floor:number|null=null)=>{
+    setSelectedId(id);
+    setSelectedComponent(id?component:null);
+    setSelectedFloor(id&&component==='floors'?floor:null);
+    if(id&&window.innerWidth<=900)setInspectorOpen(true);
+  };
+  useEffect(()=>{
+    const keydown=(event:KeyboardEvent)=>{
+      if(primaryRef.current==='v2'||nativeWorkbenchOpen)return;
+      const active=event.target as HTMLElement|null;
+      if(active?.closest('input,textarea,select,[contenteditable="true"]')||
+        event.ctrlKey||event.metaKey||event.altKey)return;
+      if(event.key==='f'||event.key==='F'){setFitToken(n=>n+1);return;}
+      if(!selectedId)return;
+      if(event.key==='g'||event.key==='G')setGizmoMode('translate');
+      if(event.key==='r'||event.key==='R')setGizmoMode('rotate');
+      if(event.key==='s'||event.key==='S')setGizmoMode('scale');
+      if(event.key==='Escape')setGizmoMode(null);
+    };
+    window.addEventListener('keydown',keydown);
+    return()=>window.removeEventListener('keydown',keydown);
+  },[selectedId,nativeWorkbenchOpen]);
+  useEffect(()=>{
+    const resize=()=>{if(window.innerWidth>900)setInspectorOpen(true);};
+    window.addEventListener('resize',resize);
+    return()=>window.removeEventListener('resize',resize);
+  },[]);
+
+  const reloadList=useCallback(async()=>setProjects(await api.list()),[]);
+  const openProject=useCallback(async(id:string,resetSelection=true)=>{
+    const switching=active.current!==id;
+    active.current=id;
+    const generation=++openGeneration.current;
+    if(switching){
+      // Do not leave the previous project's editor editable while the next
+      // project's primary-format and revision are still being resolved.
+      setLoading(true);
+      setProject(null);current.current=null;
+      setMesh(null);setNativeWorkbenchOpen(false);
+    }
+    setQualityOpen(false);setGeometryStatus(null);
+    setPendingPreview(null);
+    setGhostMesh(null);
+    if(resetSelection){setProjectMenuOpen(false);setExportOpen(false);}
+    try{
+    for(let attempt=0;attempt<3;attempt++){
+      const status=await api.primary.status(id);
+      const next=await api.get(id);
+      if(active.current!==id||openGeneration.current!==generation)return;
+      // v2 has one authoritative scene and mesh reader in its native editor.
+      // Fetching the legacy projection's mesh, graph and history here causes
+      // a second expensive Rust evaluation and mounts a stale read-only UI.
+      if(status.format==='v2'){
+        const latestStatus=await api.primary.status(id);
+        if(latestStatus.format!=='v2'||latestStatus.revision!==next.revision)continue;
+        if(active.current!==id||openGeneration.current!==generation)return;
+        setPrimaryFormat('v2');primaryRef.current='v2';
+        setNativeWorkbenchOpen(false);
+        setProject(next);current.current=next;
+        setMesh(null);setVersions([]);setGeometryStatus(null);setFeatureGraph(null);
+        rememberOpenedProject(id);
+        setError('');
+        return;
+      }
+      try{
+        const [geometry,history,diagnostics,features]=await Promise.all([
+          api.mesh(id,next.revision),api.history(id),api.geometryStatus(id,next.revision),
+          api.featureGraph(id,next.revision)
+        ]);
+        if(active.current!==id||openGeneration.current!==generation)return;
+        if(diagnostics.revision!==next.revision||features.revision!==next.revision)continue;
+        const latestStatus=await api.primary.status(id);
+        if(latestStatus.format!==status.format||latestStatus.revision!==next.revision)continue;
+        if(active.current!==id||openGeneration.current!==generation)return;
+        setPrimaryFormat(status.format);
+        if(resetSelection||status.format!==primaryRef.current)
+          setNativeWorkbenchOpen(false);
+        primaryRef.current=status.format;
+        setProject(next);current.current=next;setMesh(geometry);setVersions(history);
+        setGeometryStatus(diagnostics);setFeatureGraph(features);
+        rememberOpenedProject(id);
+        if(resetSelection){
+          setSelectedId(next.objects[0]?.id??null);
+          setSelectedComponent(null);setSelectedFloor(null);
+        }
+        setError('');
+        return;
+      }catch(error){
+        if(!(error instanceof RevisionChangedError))throw error;
+      }
+    }
+    throw new Error('项目版本持续变化，无法取得一致的模型快照');
+    }finally{
+      if(active.current===id&&openGeneration.current===generation)setLoading(false);
+    }
+  },[]);
+  useEffect(()=>{
+    let cancelled=false;
+    (async()=>{
+      try{
+        let items=await api.list();
+        if(!items.length){await api.create('我的第一个模型');items=await api.list();}
+        if(cancelled)return;
+        setProjects(items);
+        const previous=lastOpenedProject();
+        await openProject(items.find(item=>item.id===previous)?.id??items[0].id);
+      }catch(e){if(!cancelled){
+        if((e as Error).message==='需要认证')setAuthRequired(true);
+        else setError((e as Error).message);
+      }}
+      finally{if(!cancelled)setLoading(false);}
+    })();
+    return()=>{cancelled=true;active.current=null;openGeneration.current++;};
+  },[openProject]);
+
+  useEffect(()=>{
+    if(!project)return;
+    const id=project.id;
+    const events=new EventSource(`/api/projects/${id}/events`);
+    events.addEventListener('revision',(event)=>{
+      const data=JSON.parse((event as MessageEvent).data) as {revision:number;format?:'v1'|'v2'};
+      if((data.format&&data.format!==primaryRef.current||
+        data.revision>(current.current?.revision??0))&&active.current===id){
+        void openProject(id,false).then(reloadList).catch(e=>setError((e as Error).message));
+      }
+    });
+    return()=>events.close();
+  },[project?.id,openProject,reloadList]);
+  useEffect(()=>{
+    if(!displayProject||!selectedId||!usedTools.has(selectedId)){
+      setGhostMesh(null);return;
+    }
+    // Preview-only tools have not yet been persisted; their editable ghost
+    // becomes available immediately after the preview is committed.
+    if(pendingPreview&&!project?.objects.some(o=>o.id===selectedId)){
+      setGhostMesh(null);return;
+    }
+    let valid=true;
+    void api.objectMesh(displayProject.id,selectedId).then(result=>{
+      if(valid)setGhostMesh(result);
+    }).catch(error=>{
+      if(valid){setGhostMesh(null);setError((error as Error).message);}
+    });
+    return()=>{valid=false;};
+  },[project?.id,project?.revision,selectedId,pendingPreview?.previewId]);
+
+  const command=useCallback(async(commands:ModelCommand[])=>{
+    const item=current.current;
+    if(!item||busy||pendingPreview)return false;
+    if(primaryRef.current==='v2'){
+      setError('当前项目已启用 v2 主格式，请在共享实例工作台编辑');return false;
+    }
+    setBusy(true);setError('');
+    try{
+      const next=await api.commit(item.id,item.revision,commands);
+      const [geometry,history,diagnostics,features]=await Promise.all([
+        api.mesh(item.id,next.revision),api.history(item.id),api.geometryStatus(item.id,next.revision),
+        api.featureGraph(item.id,next.revision)
+      ]);
+      if(active.current===item.id){
+        current.current=next;
+        setProject(next);
+        setMesh(geometry);setVersions(history);
+        setGeometryStatus(diagnostics);setFeatureGraph(features);
+      }
+      await reloadList();
+      return true;
+    }catch(e){
+      setError((e as Error).message);
+      if(e instanceof RevisionChangedError||(e as Error).message.includes('版本'))
+        void openProject(item.id,false);
+      return false;
+    }finally{setBusy(false);}
+  },[busy,openProject,reloadList,pendingPreview]);
+  const previewBoolean=async(commands:ModelCommand[])=>{
+    if(!project||busy||pendingPreview||primaryRef.current==='v2')return;
+    setBusy(true);setError('');
+    try{
+      const preview=await api.preview(project.id,project.revision,commands);
+      setPendingPreview(preview);
+      setBooleanOpen(false);
+      const target=commands.find(c=>c.op==='add_boolean');
+      if(target&&target.op==='add_boolean')chooseObject(target.targetId);
+    }catch(error){setError((error as Error).message);}
+    finally{setBusy(false);}
+  };
+  const confirmPreview=async()=>{
+    if(!project||!pendingPreview||busy||primaryRef.current==='v2')return;
+    setBusy(true);setError('');
+    try{
+      const next=await api.commitPreview(project.id,pendingPreview.baseRevision,pendingPreview.previewId);
+      const [geometry,history,diagnostics,features]=await Promise.all([
+        api.mesh(next.id,next.revision),api.history(next.id),api.geometryStatus(next.id,next.revision),
+        api.featureGraph(next.id,next.revision)
+      ]);
+      if(active.current===next.id){
+        current.current=next;
+        setPendingPreview(null);setProject(next);
+        setMesh(geometry);setVersions(history);
+        setGeometryStatus(diagnostics);setFeatureGraph(features);
+      }
+      await reloadList();
+    }catch(error){
+      setError((error as Error).message);
+      void api.cancelPreview(project.id,pendingPreview.previewId).catch(()=>{});
+      setPendingPreview(null);
+      await openProject(project.id,false).catch(()=>{});
+    }finally{setBusy(false);}
+  };
+  const cancelPreview=()=>{
+    if(pendingPreview&&project){
+      void api.cancelPreview(project.id,pendingPreview.previewId).catch(error=>
+        setError((error as Error).message)
+      );
+    }
+    setPendingPreview(null);
+  };
+  const update=(patch:ModelPatch)=>{if(selected)void command([{op:'update',id:selected.id,patch}]);};
+  const add=(kind:PrimitiveKind)=>{
+    const item=placeNewObject(createObject(kind),project?.objects.length??0);
+    setAddOpen(false);
+    void command([{op:'add',object:item}]).then(ok=>{if(ok)chooseObject(item.id);});
+  };
+  const addTemplate=(template:TowerTemplateId)=>{
+    const item=placeNewObject(createTowerFromTemplate(template),project?.objects.length??0);
+    setAddOpen(false);
+    void command([{op:'add',object:item}]).then(ok=>{if(ok)chooseObject(item.id);});
+  };
+  const duplicate=()=>{
+    if(!selected)return;
+    const newId=crypto.randomUUID();
+    void command([{op:'duplicate',id:selected.id,newId}]).then(ok=>{
+      if(ok)chooseObject(newId);
+    });
+  };
+  const removeFeature=(featureId:string)=>{
+    if(selected)void command([{op:'remove_boolean',targetId:selected.id,featureId}]);
+  };
+  const toggleFeature=(featureId:string,enabled:boolean)=>{
+    if(selected)void command([{op:'set_boolean_enabled',
+      targetId:selected.id,featureId,enabled}]);
+  };
+  const moveFeature=(featureId:string,direction:'up'|'down')=>{
+    if(selected)void command([{op:'move_boolean_feature',
+      targetId:selected.id,featureId,direction}]);
+  };
+  const remove=()=>{
+    if(!selected)return;
+    void command([{op:'remove',id:selected.id}]).then(ok=>{
+      if(ok)chooseObject(null);
+    });
+  };
+  const create=async()=>{
+    setBusy(true);
+    try{
+      const next=await api.create('未命名项目');
+      await reloadList();await openProject(next.id);setPanel('objects');
+    }catch(e){setError((e as Error).message);}
+    finally{setBusy(false);}
+  };
+  const removeProject=async()=>{
+    if(!project||busy||!window.confirm(`确定删除“${project.name}”及其全部历史版本？此操作无法撤销。`))return;
+    setBusy(true);
+    try{
+      await api.remove(project.id);
+      let items=await api.list();
+      if(!items.length){await api.create('我的第一个模型');items=await api.list();}
+      setProjects(items);
+      await openProject(items[0].id);
+      setProjectMenuOpen(false);
+    }catch(e){setError((e as Error).message);}
+    finally{setBusy(false);}
+  };
+  const restore=async(targetRevision:number)=>{
+    if(!project||busy||primaryRef.current==='v2'||targetRevision===project.revision)return;
+    setBusy(true);
+    try{
+      await api.restore(project.id,project.revision,targetRevision);
+      await openProject(project.id);await reloadList();
+    }catch(e){setError((e as Error).message);}
+    finally{setBusy(false);}
+  };
+  const travel=useCallback(async(direction:'undo'|'redo')=>{
+    const item=current.current;
+    if(!item||busy||pendingPreview||primaryRef.current==='v2')return;
+    setBusy(true);setError('');
+    try{
+      const next=await api[direction](item.id,item.revision);
+      current.current=next;
+      await openProject(item.id,false);
+      await reloadList();
+    }catch(e){setError((e as Error).message);}
+    finally{setBusy(false);}
+  },[busy,pendingPreview,openProject,reloadList]);
+  useEffect(()=>{
+    const keydown=(event:KeyboardEvent)=>{
+      if(primaryRef.current==='v2'||nativeWorkbenchOpen)return;
+      if(!(event.metaKey||event.ctrlKey)||event.altKey||event.key.toLowerCase()!=='z'||
+        (event.target as HTMLElement|null)?.closest('input,textarea,select,[contenteditable="true"]'))return;
+      event.preventDefault();
+      void travel(event.shiftKey?'redo':'undo');
+    };
+    window.addEventListener('keydown',keydown);
+    return()=>window.removeEventListener('keydown',keydown);
+  },[travel,nativeWorkbenchOpen]);
+  const mcpUrl=window.location.port==='3210'
+    ?`${window.location.protocol}//${window.location.hostname}:3211/mcp`
+    :new URL('/mcp',window.location.href).toString();
+
+  if(authRequired)return <div className="auth-screen"><form className="auth-panel" onSubmit={async e=>{
+    e.preventDefault();setError('');
+    try{await api.login(authToken);window.location.reload();}
+    catch(err){setError((err as Error).message);}
+  }}>
+    <div className="brand"><div className="brand-symbol"><Box size={21}/></div>Modra</div>
+    <h1>连接工作空间</h1>
+    <label>访问密钥<input type="password" autoFocus value={authToken} required
+      onChange={e=>setAuthToken(e.target.value)} placeholder="输入服务访问密钥"/></label>
+    {error&&<p role="alert" className="auth-error">{error}</p>}
+    <button className="primary-button" type="submit">进入工作台</button>
+  </form></div>;
+
+  return <div className="app-shell">
+    <header className="topbar">
+      <div className="brand"><div className="brand-symbol"><Box size={19} strokeWidth={2.1}/></div><span>Modra</span></div>
+      <div className="header-divider"/>
+      <div className="breadcrumb"><FolderOpen size={15}/>
+        {primaryFormat==='v2'?<span className="native-crumb-name">{project?.name??'项目'}</span>:
+        editingName&&project?
+          <input className="project-name-input" defaultValue={project.name} autoFocus maxLength={120}
+            onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();if(e.key==='Escape'){setEditingName(false);}}}
+            onBlur={e=>{const name=e.currentTarget.value.trim();setEditingName(false);
+              if(name&&name!==project.name)void command([{op:'rename_project',name}]);}}/>
+          :<button className="project-name-button" title="重命名项目"
+            onClick={()=>setEditingName(true)}>
+            <span className="crumb-truncate">{project?.name??'项目'}</span><Pencil size={12}/>
+          </button>}
+        <ChevronRight size={14} className="subtle"/>
+        <span className="breadcrumb-current">{primaryFormat==='v2'?'原生建模':'编辑器'}</span>
+      </div>
+      <div className={`header-actions ${primaryFormat==='v2'?'native-header-actions':''}`}>
+        {primaryFormat==='v2'?<>
+          <div className="native-topbar-controls">
+            <select aria-label="切换项目" className="native-topbar-project"
+              value={project?.id??''} disabled={loading||busy||nativeBusy||Boolean(pendingPreview)}
+              onChange={event=>void openProject(event.target.value).catch(e=>
+                setError((e as Error).message))}>
+              {projects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+            <IconButton label="新建项目" onClick={()=>void create()}
+              disabled={loading||busy||nativeBusy}>
+              <Plus size={17}/>
+            </IconButton>
+            <div className="menu-anchor">
+              <IconButton label="项目操作" onClick={()=>setProjectMenuOpen(value=>!value)}>
+                <MoreHorizontal size={17}/>
+              </IconButton>
+              {projectMenuOpen&&<div className="project-menu native-project-menu">
+                <button type="button" onClick={()=>{
+                  setProjectMenuOpen(false);
+                  const input=document.querySelector<HTMLInputElement>(
+                    '.native-integrated .native-project-name');
+                  input?.focus();input?.select();
+                }}><Pencil size={15}/>重命名</button>
+                <button type="button" className="destructive" disabled={loading||busy||nativeBusy}
+                  onClick={()=>void removeProject()}><Trash2 size={15}/>删除项目</button>
+              </div>}
+            </div>
+          </div>
+          <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}>
+            <Code2 size={18}/>
+          </IconButton>
+          <div className="menu-anchor">
+            <button type="button" className="primary-button native-topbar-export"
+              disabled={loading||!project||nativeBusy} aria-expanded={exportOpen}
+              aria-label="导出" onClick={()=>setExportOpen(value=>!value)}>
+              <Download size={16}/><span>导出</span><ChevronDown size={14}/>
+            </button>
+            {exportOpen&&<div className="popup export-popup">
+              {(['glb','obj','stl'] as const).map(format=>
+                <a key={format}
+                  href={`/api/projects/${project?.id}/export?format=${format}`}
+                  download onClick={()=>setExportOpen(false)}>
+                  {format.toUpperCase()}
+                  <span>{format==='glb'?'通用 3D 模型':format==='stl'?'3D 打印':'网格数据'}</span>
+                </a>)}
+            </div>}
+          </div>
+        </>:<>
+        <span className="save-state"><span className={`status-dot ${busy?'processing':''}`}/>
+          {busy?'正在计算':pendingPreview?'待确认预览':'已保存'}
+        </span>
+        <div className="menu-anchor">
+          <button type="button" className="quality-trigger" aria-expanded={qualityOpen}
+            aria-label="几何质量" onClick={()=>{setQualityOpen(value=>!value);setExportOpen(false);}}
+            disabled={!project}>
+            <Scan size={16}/>
+            <span>质量检查</span>
+            {geometryStatus?.quality.issues.length? <span className="quality-count">
+              {geometryStatus.quality.issues.length}</span>:null}
+          </button>
+          {qualityOpen&&geometryStatus&&<div className="popup quality-popup">
+            <div className="quality-heading">
+              <strong>网格质量</strong>
+              <button type="button" aria-label="关闭质量检查" onClick={()=>setQualityOpen(false)}><X size={15}/></button>
+            </div>
+            <div className="quality-summary">
+              <div><strong>{geometryStatus.quality.triangles.toLocaleString()}</strong><span>三角面</span></div>
+              <div><strong>{geometryStatus.quality.boundaryEdges}</strong><span>开放边</span></div>
+              <div><strong>{geometryStatus.quality.nonManifoldEdges}</strong><span>非流形边</span></div>
+              <div><strong>{geometryStatus.quality.degenerateTriangles}</strong><span>退化面</span></div>
+              <div><strong>{geometryStatus.quality.selfIntersections}</strong><span>自交对</span></div>
+            </div>
+            {!geometryStatus.quality.selfIntersectionComplete&&<div className="quality-partial">
+              自交检查达到计算预算，报告仅包含已检测的部分结果
+            </div>}
+            <div className="quality-cache-summary">
+              <span>网格复用 {geometryStatus.cache.hits} 次</span>
+              <span>生成 {geometryStatus.cache.misses} 次</span>
+            </div>
+            {geometryStatus.quality.issues.length?
+              <div className="quality-issue-list">{geometryStatus.quality.issues.map((issue,index)=>
+                <button type="button" key={index} onClick={()=>{
+                  chooseObject(issue.objectId,issue.component??null,issue.floor??null);
+                  setQualityOpen(false);
+                }}>
+                  <span className={`quality-issue-severity ${issue.severity}`}>{issue.severity==='error'?'错误':'提示'}</span>
+                  <span><strong>{issue.objectName}</strong><small>{issue.description} · {issue.count}
+                    {issue.trianglePairs?.length? `（三角面 ${issue.trianglePairs[0][0]} / ${issue.trianglePairs[0][1]}）`:''}
+                  </small></span>
+                  <ChevronRight size={14}/>
+                </button>)}</div>:
+              <div className="quality-clean"><Check size={15}/>未发现网格拓扑异常</div>}
+          </div>}
+        </div>
+        <IconButton label="撤销 (⌘Z)" onClick={()=>void travel('undo')}
+          disabled={busy||Boolean(pendingPreview)||!project||(
+            project.undoStack?project.undoStack.length===0:project.revision<=1)}>
+          <RotateCcw size={16}/>
+        </IconButton>
+        <IconButton label="重做 (⌘⇧Z)" onClick={()=>void travel('redo')}
+          disabled={busy||Boolean(pendingPreview)||!project?.redoStack?.length}>
+          <RefreshCcw size={16}/>
+        </IconButton>
+        <div className="header-divider"/>
+        <button type="button" className="quality-trigger"
+          onClick={()=>setNativeWorkbenchOpen(true)} disabled={!project||busy||Boolean(pendingPreview)}>
+          <Link2 size={16}/>共享实例
+        </button>
+        <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}><Code2 size={18}/></IconButton>
+        <div className="menu-anchor">
+          <button className="primary-button" onClick={()=>setExportOpen(!exportOpen)} disabled={!project||Boolean(pendingPreview)}>
+            <Download size={16}/>导出<ChevronDown size={14}/>
+          </button>
+          {exportOpen&&<div className="popup export-popup">
+            {(['glb','obj','stl'] as const).map(format=>
+              <a key={format} href={`/api/projects/${project?.id}/export?format=${format}`}
+                download onClick={()=>setExportOpen(false)}>{format.toUpperCase()}<span>{format==='glb'?'通用 3D 模型':format==='stl'?'3D 打印':'网格数据'}</span></a>)}
+          </div>}
+        </div>
+        </>}
+      </div>
+    </header>
+    {loading?<div className="workspace-loading" role="status" aria-live="polite">
+      正在打开建模项目…
+    </div>:primaryFormat==='v2'&&project?
+      <NativeInstancesWorkbench key={project.id} projectId={project.id}
+        presentation="workspace" onBusyChange={setNativeBusy}
+        onPrimaryChanged={()=>void openProject(project.id,false).then(reloadList)
+          .catch(e=>setError((e as Error).message))}/>:
+    <div className="workspace">
+      <aside className="left-panel">
+        <div className="project-switcher">
+          <div className="sidebar-caption">工作空间</div>
+          <select aria-label="切换项目" value={project?.id??''} disabled={busy||Boolean(pendingPreview)}
+            onChange={e=>{void openProject(e.target.value);}}>
+            {projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <IconButton label="新建项目" onClick={()=>void create()} disabled={busy||Boolean(pendingPreview)}><Plus size={17}/></IconButton>
+          <IconButton label="项目操作" onClick={()=>setProjectMenuOpen(v=>!v)}><MoreHorizontal size={17}/></IconButton>
+          {projectMenuOpen&&<div className="project-menu">
+            <button onClick={()=>{setProjectMenuOpen(false);setEditingName(true);}}>
+              <Pencil size={15}/>重命名</button>
+            <button className="destructive" onClick={()=>void removeProject()}><Trash2 size={15}/>删除项目</button>
+          </div>}
+        </div>
+        <div className="sidebar-tabs">
+          <button className={panel==='objects'?'active':''} onClick={()=>setPanel('objects')}><Layers3 size={16}/>对象</button>
+          <button className={panel==='features'?'active':''} onClick={()=>setPanel('features')}><Link2 size={16}/>特征</button>
+          <button className={panel==='history'?'active':''} onClick={()=>setPanel('history')}><History size={16}/>历史</button>
+        </div>
+        {panel==='objects'?<div className="tree-content">
+          <div className="tree-heading"><span>场景集合</span>
+            <button className="tree-group-action" type="button" disabled={busy||Boolean(pendingPreview)}
+              onClick={()=>setGroupOpen(true)}><Layers3 size={14}/>分组 ({displayProject?.groups?.length??0})</button>
+            <span>{displayProject?.objects.length??0}</span>
+          </div>
+          {displayProject&&<div className="brep-shell-sidebar">
+            <button type="button" onClick={()=>setShellOpen(true)}
+              disabled={busy||Boolean(pendingPreview)}>
+              <Layers3 size={14}/>B-rep 壳体
+              <span>{displayProject.brepShells?.length??0}</span>
+              <Plus size={13}/>
+            </button>
+          </div>}
+          {displayProject?.objects.filter(object=>!usedTools.has(object.id)).map(object=>
+            <div className="tree-group" key={object.id}>
+              <div className={`tree-object ${selectedId===object.id&&!selectedComponent?'selected':''}`}>
+                <button className="object-name" onClick={()=>chooseObject(object.id)}>
+                  <span className="object-icon"><Box size={15}/></span><span title={object.name}>{object.name}</span>
+                  {memberGroup.get(object.id)&&<span className="tree-group-mark">{memberGroup.get(object.id)}</span>}
+                </button>
+                <IconButton label={object.visible?'隐藏对象':'显示对象'} onClick={()=>
+                  void command([{op:'update',id:object.id,patch:{visible:!object.visible}}])}
+                  disabled={busy||Boolean(pendingPreview)}>
+                  {object.visible?<Eye size={14}/>:<EyeOff size={14}/>}
+                </IconButton>
+              </div>
+              {[
+                ...(object.profileRef?[{id:object.profileRef,label:'截面'}]:[]),
+                ...(object.pathRef?[{id:object.pathRef,label:'路径'}]:[]),
+                ...(object.loftRefs?.map((ref,index)=>({id:ref.profileId,label:`截面 ${index+1}`}))??[])
+              ].map((link,index)=>{
+                const source=displayProject.objects.find(item=>item.id===link.id);
+                return <button key={index} type="button" className="tree-reference"
+                  title={`编辑${link.label}：${source?.name??link.id}`}
+                  onClick={()=>chooseObject(link.id)}>
+                  <Link2 size={12}/><span>{link.label}</span><span>{source?.name??'源对象不存在'}</span>
+                </button>;
+              })}
+              {object.kind==='latticeTower'&&towerLayerKinds.map(key=>{
+                const style=object.towerLayers?.[key]??towerLayerDefaults[key];
+                const open=expandedFloors.has(object.id);
+                return <div className="tree-component-wrapper" key={key}>
+                  <div className={`tree-object tree-component ${selectedId===object.id&&selectedComponent===key&&selectedFloor===null?'selected':''}`}>
+                    {key==='floors'&&<button type="button" className="tower-floor-expand" aria-label={open?'折叠楼层':'展开楼层'}
+                      onClick={()=>setExpandedFloors(previous=>{
+                        const next=new Set(previous);
+                        if(next.has(object.id))next.delete(object.id);else next.add(object.id);
+                        return next;
+                      })}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}</button>}
+                    <button type="button" className="object-name"
+                      onClick={()=>chooseObject(object.id,key)}>
+                      <span className="tower-layer-dot" style={{backgroundColor:style.color}}/>
+                      <span>{towerLayerNames[key]}{key==='floors'?` (${object.tower?.floorCount??72})`:''}</span>
+                    </button>
+                    <IconButton label={`${style.visible?'隐藏':'显示'}${towerLayerNames[key]}`}
+                      disabled={busy||Boolean(pendingPreview)}
+                      onClick={()=>void command([{op:'update',id:object.id,patch:{
+                        towerLayers:{...object.towerLayers,[key]:{...style,visible:!style.visible}}
+                      }}])}>
+                      {style.visible?<Eye size={14}/>:<EyeOff size={14}/>}
+                    </IconButton>
+                  </div>
+                  {key==='floors'&&open&&<div className="tower-floor-tree">
+                    {Array.from({length:object.tower?.floorCount??72},(_,index)=>{
+                      const floor=index+1;
+                      const override=object.towerFloorOverrides?.[String(floor)]??{};
+                      const visible=override.visible!==false;
+                      return <div className={`tree-object tree-floor ${selectedId===object.id&&selectedComponent==='floors'&&selectedFloor===floor?'selected':''}`}
+                        key={floor}>
+                        <button type="button" className="object-name"
+                          onClick={()=>chooseObject(object.id,'floors',floor)}>
+                          <span className="tower-floor-mark">F{floor}</span>
+                          <span>{Object.keys(override).length?'自定义楼层':'楼层板'}</span>
+                        </button>
+                        <IconButton label={`${visible?'隐藏':'显示'} F${floor} 楼层`} disabled={busy||Boolean(pendingPreview)}
+                          onClick={()=>void command([{op:'update',id:object.id,patch:{
+                            towerFloorOverrides:{...object.towerFloorOverrides,
+                              [String(floor)]:{...override,visible:!visible}}
+                          }}])}>
+                          {visible?<Eye size={14}/>:<EyeOff size={14}/>}
+                        </IconButton>
+                      </div>;
+                    })}
+                  </div>}
+                </div>;
+              })}
+              {object.modifiers?.map(feature=>{
+                const tool=displayProject.objects.find(item=>item.id===feature.toolId);
+                if(!tool)return null;
+                return <div key={feature.id} className={`tree-object tree-tool ${selectedId===tool.id?'selected':''}`}>
+                  <button className="object-name" onClick={()=>chooseObject(tool.id)}>
+                    <span className="object-icon"><Scissors size={14}/></span>
+                    <span title={tool.name}>{tool.name}</span>
+                  </button>
+            <span className="tree-tool-badge">{feature.enabled===false?'停用 · ':''}{feature.operation==='subtract'?'差集':feature.operation==='union'?'并集':'交集'}</span>
+                </div>;
+              })}
+            </div>)}
+          {displayProject?.objects.length===0&&<div className="sidebar-empty">当前没有对象</div>}
+        </div>:panel==='features'?<FeatureGraphPanel graph={featureGraph}
+          selectedId={selectedId} onSelect={id=>chooseObject(id)}
+          onOpenShell={()=>setShellOpen(true)} previewing={Boolean(pendingPreview)}/>
+        :<div className="history-content">
+          {versions.map(v=><div className="version-row" key={v.revision}>
+            <div className="version-number">v{v.revision}</div>
+            <div className="version-details"><strong>{v.source==='mcp'?'MCP 更新':v.source==='restore'?'版本恢复':v.source==='undo'?'撤销':v.source==='redo'?'重做':v.source==='create'?'项目创建':'手动编辑'}</strong>
+              <span>{new Date(v.updatedAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} · {v.objectCount} 个对象</span>
+            </div>
+            {v.revision!==project?.revision&&<IconButton label={`恢复到 v${v.revision}`} onClick={()=>void restore(v.revision)} disabled={busy}><RotateCcw size={15}/></IconButton>}
+          </div>)}
+        </div>}
+        <div className="sidebar-bottom">
+          <button className="add-main" onClick={()=>setAddOpen(!addOpen)} disabled={busy||Boolean(pendingPreview)}>
+            <Plus size={17}/>添加几何体<ChevronDown size={15}/>
+          </button>
+          {addOpen&&<div className="add-menu">
+            <div className="add-menu-title">基础几何</div>
+            {kinds.filter(([kind])=>['box','cylinder','cone','sphere','tube','torus'].includes(kind)).map(([kind,label])=>
+              <button key={kind} onClick={()=>add(kind)}><Box size={16}/>{label}</button>)}
+            <div className="add-menu-title add-menu-divider">曲线与成型</div>
+            {kinds.filter(([kind])=>['polyline','spline','nurbsCurve','nurbsSurface','profile','extrusion','revolve','loft','sweep'].includes(kind)).map(([kind,label])=>
+              <button key={kind} onClick={()=>add(kind)}><Shapes size={16}/>{label}</button>)}
+            <div className="add-menu-title add-menu-divider">建筑模板</div>
+            {towerTemplates.map(template=><button type="button" className="tower-template-option"
+              key={template.id} onClick={()=>addTemplate(template.id)}>
+              <Building2 size={17}/>
+              <span><strong>{template.name}</strong><small>{template.description}</small></span>
+            </button>)}
+          </div>}
+        </div>
+      </aside>
+      <main className="stage">
+        <div className="stage-toolbar">
+          <div className="toolbar-group"><span className="toolbar-label">透视视图</span><ChevronDown size={13}/></div>
+          <span className="toolbar-separator"/>
+          <IconButton label="重新加载模型" onClick={()=>project&&void openProject(project.id,false)}><RefreshCcw size={16}/></IconButton>
+          <IconButton label="布尔运算" onClick={()=>setBooleanOpen(true)}
+            disabled={!booleanTarget||['latticeTower','nurbsCurve','nurbsSurface'].includes(booleanTarget.kind)||busy||Boolean(pendingPreview)}><Scissors size={17}/></IconButton>
+          <IconButton label="阵列复制" onClick={()=>setArrayOpen(true)}
+            disabled={!selected||busy||Boolean(pendingPreview)}><Layers3 size={17}/></IconButton>
+          <IconButton label="聚焦整个模型 (F)" onClick={()=>setFitToken(n=>n+1)}><Scan size={17}/></IconButton>
+          <IconButton label="移动选中对象 (G)" onClick={()=>setGizmoMode(v=>v==='translate'?null:'translate')}
+            className={gizmoMode==='translate'?'tool-active':''} disabled={!selectedId||busy||Boolean(pendingPreview)}><Move3D size={17}/></IconButton>
+          <IconButton label="旋转选中对象 (R)" onClick={()=>setGizmoMode(v=>v==='rotate'?null:'rotate')}
+            className={gizmoMode==='rotate'?'tool-active':''} disabled={!selectedId||busy||Boolean(pendingPreview)||Boolean(selected?.modifiers?.length)}><Rotate3D size={17}/></IconButton>
+          <IconButton label="缩放选中对象 (S)" onClick={()=>setGizmoMode(v=>v==='scale'?null:'scale')}
+            className={gizmoMode==='scale'?'tool-active':''} disabled={!selectedId||busy||Boolean(pendingPreview)||Boolean(selected?.modifiers?.length)}><Scaling size={17}/></IconButton>
+          <div className="mobile-inspector-toggle"><IconButton label={inspectorOpen?'收起属性':'打开属性'} onClick={()=>setInspectorOpen(v=>!v)}><Settings2 size={17}/></IconButton></div>
+          <div className="toolbar-spacer"/>
+          <span className="toolbar-hint">左键选择 · 拖拽旋转 · 滚轮缩放</span>
+        </div>
+        <div className="viewport-wrap">
+          <Suspense fallback={<div className="overlay-message">正在加载三维视口…</div>}>
+            <Viewport mesh={displayMesh} ghostMesh={ghostMesh} objects={displayProject?.objects??[]}
+              selectedId={selectedId} selectedComponent={selectedComponent} selectedFloor={selectedFloor}
+              mode={!busy&&!pendingPreview?gizmoMode:null}
+              projectId={displayProject?.id??''} fitToken={fitToken}
+              onSelect={chooseObject} onTransform={(id,patch)=>void command([{op:'update',id,patch}])}/>
+          </Suspense>
+          {pendingPreview&&<div className="preview-actions">
+            <div className="preview-label">预览变更 · 未保存</div>
+            <button type="button" className="secondary-action" onClick={cancelPreview} disabled={busy}>取消</button>
+            <button type="button" className="primary-button" onClick={()=>void confirmPreview()} disabled={busy}>
+              <Check size={16}/>{busy?'提交中…':'应用变更'}
+            </button>
+          </div>}
+          {!loading&&!project&&<div className="overlay-message"><strong>无法加载工作空间</strong><button onClick={()=>window.location.reload()}>重新连接</button></div>}
+          {loading&&<div className="overlay-message">正在加载项目…</div>}
+          {!loading&&project?.objects.length===0&&<div className="empty-model"><FileBox size={34}/><strong>空场景</strong><button onClick={()=>add('box')}>添加立方体</button></div>}
+          <div className="viewport-badge">WORLD · mm</div>
+        </div>
+        <div className="stage-status">
+          <div><span className="live-marker"/>{displayMesh?.parts.length??0} 个可见网格</div>
+          <span className="status-divider"/>
+          <span>{displayMesh?.triangles.toLocaleString()??0} 个三角面</span>
+          <div className="stage-status-right"><Clock3 size={13}/>v{project?.revision??'-'}<span className="status-divider"/>Rust Kernel</div>
+        </div>
+      </main>
+      <div className={`inspector-container ${inspectorOpen?'inspector-open':''}`}>
+        <div className="inspector-close"><IconButton label="收起属性面板" onClick={()=>setInspectorOpen(false)}><X size={17}/></IconButton></div>
+        <Inspector project={displayProject} object={selected} revision={project?.revision??0}
+          selectedComponent={selectedComponent} selectedFloor={selectedFloor}
+          disabled={busy||Boolean(pendingPreview)}
+          onUpdate={update} onDuplicate={duplicate} onRemove={remove}
+          onSelectObject={chooseObject} onSelectComponent={key=>selected&&chooseObject(selected.id,key)}
+          onSelectFloor={floor=>selected&&chooseObject(selected.id,'floors',floor)}
+          onBoolean={()=>setBooleanOpen(true)} onRemoveFeature={removeFeature}
+          onToggleFeature={toggleFeature} onMoveFeature={moveFeature}/>
+      </div>
+    </div>}
+    {error&&<div role="alert" className="error-toast"><Info size={17}/><span>{error}</span>
+      <IconButton label="关闭错误" onClick={()=>setError('')}><X size={16}/></IconButton></div>}
+    {nativeWorkbenchOpen&&primaryFormat==='v1'&&project&&<NativeInstancesWorkbench key={project.id}
+      projectId={project.id} onClose={()=>setNativeWorkbenchOpen(false)}
+      onPrimaryChanged={()=>void openProject(project.id,false).then(reloadList)
+        .catch(e=>setError((e as Error).message))}/>}
+    {booleanOpen&&project&&booleanTarget&&<BooleanDialog project={project} target={booleanTarget}
+      onClose={()=>setBooleanOpen(false)} onPreview={previewBoolean} loading={busy}/>}
+    {arrayOpen&&selected&&<ArrayDialog object={selected} loading={busy} onClose={()=>setArrayOpen(false)}
+      onApply={(count,offset)=>void command([{op:'array',id:selected.id,count,offset}])
+        .then(ok=>{if(ok)setArrayOpen(false);})}/>}
+    {groupOpen&&project&&<GroupDialog project={project} loading={busy}
+      onClose={()=>setGroupOpen(false)}
+      onCreate={(name,objectIds)=>void command([{op:'group_create',id:crypto.randomUUID(),name,objectIds}])
+        .then(ok=>{if(ok)setGroupOpen(false);})}
+      onMove={(id,offset)=>void command([{op:'group_move',id,offset}])
+        .then(ok=>{if(ok)setGroupOpen(false);})}
+      onRemove={id=>void command([{op:'group_remove',id}])
+        .then(ok=>{if(ok)setGroupOpen(false);})}/>}
+    {shellOpen&&project&&<BrepShellDialog project={project}
+      busy={busy} onClose={()=>setShellOpen(false)} onCommands={command}
+      onSelectObject={id=>{chooseObject(id);setShellOpen(false);}}/>}
+    {mcpOpen&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setMcpOpen(false);}}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label="MCP 连接">
+        <div className="modal-header"><div><h2>连接 MCP</h2><p>让外部 AI 客户端操作当前工作空间</p></div>
+          <IconButton label="关闭" onClick={()=>setMcpOpen(false)}><X size={18}/></IconButton></div>
+        <div className="modal-body">
+          <span className="field-label">Streamable HTTP 地址</span>
+          <div className="copy-field"><code>{mcpUrl}</code>
+            <IconButton label="复制 MCP 地址" onClick={()=>void navigator.clipboard.writeText(mcpUrl)}><Copy size={16}/></IconButton>
+          </div>
+          <span className="field-label">客户端配置</span>
+          <pre>{JSON.stringify({mcpServers:{'modra':{type:'http',url:mcpUrl,
+            headers:{Authorization:'Bearer <平台 API Key>'}}}},null,2)}</pre>
+          <div className="mcp-capabilities"><Check size={16}/>支持项目读取、建模预览、提交、检查和 GLB / OBJ / STL 导出</div>
+          <div className="mcp-admin-links">
+            <a className="mcp-admin-link" href="/admin/monitor">运行监控</a>
+            <a className="mcp-admin-link" href="/admin/keys">管理 API Keys</a>
+          </div>
+        </div>
+      </div>
+    </div>}
+  </div>;
+}

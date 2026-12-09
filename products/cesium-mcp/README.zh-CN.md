@@ -1,0 +1,64 @@
+# Cesium MCP · DeerFlow
+
+当前仓库只保留一条核心链路：
+
+```
+DeerFlow -> MCP -> cesium-mcp-runtime -> WebSocket -> Cesium Viewer
+```
+
+## 开发
+
+```bash
+npm ci
+npm run dev
+```
+
+`npm run dev` 会同时启动：
+
+- Cesium MCP Runtime：`9100`
+- Vite Viewer 开发服务：`5174`
+- 默认会话的 Viewer 页面
+
+修改 Viewer 源码后由 Vite 自动刷新；修改 Runtime 源码后由 `tsx watch` 自动重启。
+
+## 核心目录
+
+- `packages/cesium-mcp-contracts`：MCP 工具契约和 JSON Schema
+- `packages/cesium-mcp-bridge`：浏览器端 Cesium 命令执行层
+- `packages/cesium-mcp-runtime`：DeerFlow 调用的 MCP Runtime、地图会话、资产处理和内置 Viewer
+## 验证
+
+```bash
+npm run build
+npm run typecheck
+npm test
+```
+
+只验证 Runtime 与 DeerFlow：
+
+```bash
+npm run test:runtime
+```
+
+## 浏览器验收
+
+先启动已构建的 Runtime：
+
+```bash
+CESIUM_STATE_DIR=.cesium-state CESIUM_TOOLSETS=deerflow \
+  node packages/cesium-mcp-runtime/dist/cli.js --transport http --port 9200
+```
+
+浏览器打开：
+
+```text
+http://127.0.0.1:9100/?session=delivery-acceptance
+```
+
+再执行：
+
+```bash
+npm run acceptance:browser
+```
+
+脚本会依次验证 Viewer 握手、GeoJSON 加载、相机定位、矩形框选回传、selection 查询、thread 上下文和地图 PNG 导出。收到框选请求后在地图上拖出一个矩形；全部通过时终端输出 `[acceptance] PASS`。

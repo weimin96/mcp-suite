@@ -1,0 +1,134 @@
+/* Local real-Chromium smoke test. Run after npm run build:
+ * node --import tsx scripts/control-browser-smoke.mts
+ * No production services, host accounts, browser profiles, CDN, or basemap required.
+ */
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { spawn } from 'node:child_process'
+import { createServer, type Server } from 'node:http'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+// Sanitize runtime initialization before dynamic import (ignore developer Redis, state, tokens).
+const executable = process.env.CESIUM_CHROME_PATH || (process.platform === 'darwin'
+  ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome')
+for (const key of Object.keys(process.env)) {
+  if (/^(CESIUM_|REDIS_|MCP_|DEFAULT_SESSION_ID$)/.test(key)) delete process.env[key]
+}
+const { createRuntimeHttpServer } = await import('../packages/cesium-mcp-runtime/src/index.js')
+const { createNetworkPolicy } = await import('../packages/cesium-mcp-runtime/src/network-policy.js')
+const servers: Server[] = []
+async function listen(server: Server) {
+  servers.push(server)
+  await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok))
+  return 'http://127.0.0.1:' + (server.address() as {port:number}).port
+}
+const service = 'fixture-service-key', adapter = 'fixture-adapter-key', key = 'mcpctl_smoke'
+const profile = await mkdtemp(join(tmpdir(), 'cesium-shared-viewer-'))
+let chrome: ReturnType<typeof spawn> | undefined
+try {
+  const control = await listen(createServer(async (req,res) => {
+    if (req.method !== 'POST' || req.url !== '/api/control/v1/authorize') {res.writeHead(404).end();return}
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    let body
+    try {body = JSON.parse(Buffer.concat(chunks).toString())} catch {res.writeHead(400).end();return}
+    if (req.method !== 'POST' || req.url !== '/api/control/v1/authorize' ||
+        req.headers.authorization !== 'Bearer ' + adapter || body.apiKey !== key || body.product !== 'cesium') {
+      res.writeHead(403).end(); return
+    }
+    res.end(JSON.stringify({spaceId:'aaaaaaaa-1234-4123-b123-0123456789ab'}))
+  }))
+  const runtime = await listen(createRuntimeHttpServer(createNetworkPolicy({
+    CESIUM_AUTH_TOKEN:service, MCP_CONTROL_URL:control, MCP_CONTROL_ADAPTER_TOKEN:adapter,
+  })))
+  const version = '2026-07-28'
+  async function rpc(token:string, name:string, args:Record<string,unknown> = {}) {
+    const resource = name === 'ui://cesium/viewer', method = resource ? 'resources/read' : 'tools/call'
+    const r = await fetch(runtime + '/mcp', {method:'POST',headers:{
+      authorization:'Bearer ' + token, 'content-type':'application/json', accept:'application/json, text/event-stream',
+      'X-Cesium-Session-Id':'same-thread', 'MCP-Protocol-Version':version,'Mcp-Method':method,'Mcp-Name':name,
+    }, body:JSON.stringify({id:1,jsonrpc:'2.0',method,params:{
+      ...(resource ? {uri:name} : {name,arguments:args}),_meta:{
+        'io.modelcontextprotocol/protocolVersion':version,
+        'io.modelcontextprotocol/clientInfo':{name:'browser-smoke',version:'1'},
+        'io.modelcontextprotocol/clientCapabilities':{},
+      },
+    }})})
+    const text = await r.text()
+    const data = text.split(/\r?\n/).find(x => x.startsWith('data:'))
+    const reply = JSON.parse(data ? data.slice(5) : text)
+    assert.equal(r.status,200); assert.ok(!reply.error && !reply.result?.isError, 'MCP failed: ' + name)
+    return reply.result
+  }
+  const staticRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../node_modules/cesium/Build/Cesium')
+  const pages = new Map<string,string>()
+  // Substitute only presentation asset locations. The real runtime owns all WS, tools and state.
+  const preview = await listen(createServer(async (req,res) => {
+    try {
+      const url = new URL(req.url!, 'http://localhost')
+      if(url.pathname === '/host') {
+        res.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><style>iframe{width:47vw;height:85vh}</style>
+<script>addEventListener('message',e=>{if(e.origin===location.origin&&e.data?.method==='ui/initialize')e.source.postMessage({jsonrpc:'2.0',id:e.data.id,result:{}},e.origin)})</script>
+<iframe src="/app/legacy"></iframe><iframe src="/app/central"></iframe>`)
+      } else if (pages.has(url.pathname)) {
+        res.writeHead(200,{'content-type':'text/html'}).end(pages.get(url.pathname))
+      } else if (url.pathname === '/') {
+        const html = await (await fetch(runtime + '/' + url.search)).text()
+        res.writeHead(200,{'content-type':'text/html'}).end(html
+          .replaceAll('https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/', '/cesium-dist/')
+          .replace('</head>', '<script>window.__CESIUM_MCP_RUNTIME_ORIGIN__='+JSON.stringify(runtime)+'</script></head>'))
+      } else if (url.pathname === '/bridge.js') {
+        const r = await fetch(runtime + '/bridge.js')
+        res.writeHead(r.status,{'content-type':'application/javascript'}).end(await r.text())
+      } else if (url.pathname.startsWith('/cesium-dist/')) {
+        const file = resolve(staticRoot, '.'+decodeURIComponent(url.pathname.slice('/cesium-dist'.length)))
+        if (!file.startsWith(staticRoot + sep)) {res.writeHead(403).end();return}
+        const mime = file.endsWith('.js') ? 'application/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.json') ? 'application/json' : 'application/octet-stream'
+        res.writeHead(200,{'content-type':mime}).end(await readFile(file))
+      } else res.writeHead(404).end()
+    } catch {if (!res.headersSent) res.writeHead(404);res.end()}
+  }))
+  process.env.CESIUM_MCP_PUBLIC_ORIGIN = preview
+  for (const [name, token] of [['legacy',service],['central',key]]) {
+    const html = (await rpc(token!, 'ui://cesium/viewer')).contents[0].text as string
+    assert.ok(!html.includes(token!), 'resource contains operator/API key')
+    pages.set('/app/' + name, html)
+  }
+  chrome = spawn(executable, [
+    '--headless=new','--no-first-run','--no-default-browser-check','--disable-extensions','--disable-background-networking',
+    '--enable-unsafe-swiftshader','--use-angle=swiftshader','--window-size=1400,900',
+    '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=localhost;127.0.0.1',
+    '--user-data-dir=' + profile,preview + '/host',
+  ],{stdio:'ignore'})
+  chrome.on('error', () => {})
+  let ready = false, counts
+  for (let i=0;i<200;i++) {
+    if (!chrome.pid || chrome.exitCode !== null) throw new Error('Chromium failed to start')
+    counts = await (await fetch(runtime+'/api/control/v1/status',{headers:{authorization:'Bearer '+adapter}})).json()
+    if(counts.viewerConnected === 2 && counts.viewerReady === 2) {ready=true;break}
+    await sleep(200)
+  }
+  assert.ok(ready,'Both real Viewers must be ready: '+JSON.stringify(counts))
+  async function camera(token:string) {
+    const result = await rpc(token,'getView')
+    const parsed = JSON.parse(result.content[0].text)
+    const view = parsed.data || parsed
+    assert.ok(Number.isFinite(view.longitude) && Number.isFinite(view.latitude) && view.height > 0)
+    return view
+  }
+  const before = await camera(service)
+  await rpc(key,'flyTo',{longitude:114, latitude:23, height:12000, pitch:-90, duration:0})
+  const after = await camera(key), legacy = await camera(service)
+  console.log('camera check', JSON.stringify({before:[before.longitude,before.latitude],after:[after.longitude,after.latitude],legacy:[legacy.longitude,legacy.latitude]}))
+  assert.ok(Math.abs(after.longitude - 114) < 0.001 && Math.abs(after.latitude - 23) < 0.001)
+  assert.ok(Math.abs(legacy.longitude - before.longitude) < 0.001 && Math.abs(legacy.latitude - before.latitude) < 0.001)
+  console.log('PASS: legacy + managed MCP App mounted in isolated Chromium; 2 ready; real getView/flyTo; legacy camera unchanged.')
+} finally {
+  if (chrome?.pid && chrome.exitCode === null) {const exit = once(chrome,'exit');chrome.kill('SIGTERM');await exit}
+  for (const server of servers.reverse()) await new Promise<void>(ok=>server.close(()=>ok()))
+  await rm(profile,{recursive:true,force:true})
+}

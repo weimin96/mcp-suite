@@ -1,0 +1,21 @@
+{
+  "name": "cesium-mcp-contracts",
+  "version": "0.6.1",
+  "private": true,
+  "description": "Transport-neutral Cesium MCP tool contracts and JSON Schemas",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "tsup": "^8.0.0",
+    "typescript": "^5.3.0"
+  }
+}

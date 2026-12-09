@@ -1,0 +1,185 @@
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { WebSocket } from 'ws'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import type { RuntimeHandle } from './server.js'
+
+const serviceKey = 'adapter-fixture-token'
+const legacyKey = 'legacy-fixture-token'
+const keyA = 'mcpctl_fixture_a'
+const keyB = 'mcpctl_fixture_b'
+const origin = 'http://127.0.0.1:5180'
+const grants = new Map([
+  [keyA, '11111111-1111-4111-8111-111111111111'],
+  ['mcpctl_rotated_fixture_a', '11111111-1111-4111-8111-111111111111'],
+  [keyB, '22222222-2222-4222-8222-222222222222'],
+])
+
+describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
+  let runtime: RuntimeHandle
+  let id = 0
+  const sockets = new Set<WebSocket>()
+  const control = createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/api/control/v1/authorize'
+        || req.headers.authorization !== 'Bearer ' + serviceKey) {
+      res.writeHead(401).end()
+      return
+    }
+    const parts = []
+    for await (const chunk of req) parts.push(chunk)
+    const { product, apiKey } = JSON.parse(Buffer.concat(parts).toString())
+    if (product !== 'openlayers') return void res.writeHead(403).end()
+    if (apiKey === 'mcpctl_outage') return void res.writeHead(503).end()
+    if (apiKey === 'mcpctl_invalid_reply') return void res.end(JSON.stringify({ spaceId: 'not-a-uuid' }))
+    if (apiKey === 'mcpctl_revoked') return void res.writeHead(401).end()
+    if (!grants.has(apiKey)) return void res.writeHead(403).end()
+    res.end(JSON.stringify({ spaceId: grants.get(apiKey) }))
+  })
+  beforeAll(async () => {
+    control.listen(0, '127.0.0.1')
+    await once(control, 'listening')
+    const addr = control.address()
+    if (!addr || typeof addr === 'string') throw new Error('No loopback control')
+    for (const [k,v] of Object.entries({
+      OPENLAYERS_HOST: '127.0.0.1', OPENLAYERS_AUTH_TOKEN: legacyKey,
+      OPENLAYERS_VIEWER_ORIGIN: origin, OPENLAYERS_VIEWER_ORIGINS: origin,
+      OPENLAYERS_SERVE_VIEWER: 'false', OPENLAYERS_DEFAULT_SESSION: 'default',
+      MCP_CONTROL_URL: 'http://127.0.0.1:' + addr.port, MCP_CONTROL_ADAPTER_TOKEN: serviceKey,
+    })) vi.stubEnv(k, v)
+    runtime = await (await import('./server.js')).startRuntime({port:0})
+  })
+  afterAll(async () => {
+    for (const socket of sockets) socket.terminate()
+    await runtime?.close()
+    await new Promise<void>(resolve => control.close(() => resolve()))
+    vi.unstubAllEnvs()
+  })
+  const rpc = (query: string, key: string, method: string, params: object) =>
+    fetch(runtime.origin + '/mcp' + query, {
+      method: 'POST', headers: {
+        accept: 'application/json, text/event-stream', 'content-type':'application/json',
+        'mcp-protocol-version': '2025-11-25', authorization: 'Bearer ' + key,
+      }, body: JSON.stringify({ jsonrpc:'2.0', id: ++id, method, params }),
+      signal: AbortSignal.timeout(5000),
+    })
+  async function result(query: string, key: string, method: string, params: object) {
+    const res = await rpc(query, key, method, params)
+    const txt = await res.text()
+    expect(res.status, txt).toBe(200)
+    const record = JSON.parse((txt.match(/^data:\s*([^\n]+)/m)?.[1] ?? txt).trim())
+    expect(record.error).toBeUndefined()
+    return record.result
+  }
+  const status = (key?: string) => fetch(runtime.origin + '/api/control/v1/status', {
+    headers: key ? { authorization: 'Bearer ' + key } : {},
+  })
+  async function readViewer(key: string, query = '?sessionId=same') {
+    const data = await result(query, key, 'resources/read', {uri: 'ui://openlayers/map-viewer'})
+    const src = data.contents[0].text.match(/src="([^"]+)"/)[1]
+    const link = new URL(src)
+    return { session: link.searchParams.get('sessionId')!, ticket: new URLSearchParams(link.hash.slice(1)).get('ticket')! }
+  }
+  function ws(session: string, ticket?: string) {
+    const url = runtime.origin.replace('http:', 'ws:') + '/viewer?sessionId=' + encodeURIComponent(session)
+    return new WebSocket(url, ticket ? ['openlayers-mcp','ticket.' + ticket] : ['openlayers-mcp'],
+      { headers: { Origin: origin } })
+  }
+  async function openViewer(binding: {session: string;ticket: string}, label: string) {
+    const socket = ws(binding.session, binding.ticket)
+    sockets.add(socket)
+    await once(socket,'open')
+    socket.on('message', raw => {
+      const command = JSON.parse(raw.toString())
+      socket.send(JSON.stringify({type:'result', id:command.id, result:{success:true, data:{label, action:command.action}}}))
+    })
+    socket.send(JSON.stringify({type:'ready',sessionId:binding.session,engine:'openlayers',protocolVersion:1}))
+    for (let i=0;i<100 && !runtime.broker.isConnected(binding.session);i++) await delay(5)
+    expect(runtime.broker.isConnected(binding.session)).toBe(true)
+    return socket
+  }
+  async function rejectWs(session: string, ticket?: string) {
+    const socket = ws(session,ticket)
+    socket.on('error', () => {})
+    return await new Promise<number>((resolve, reject) => {
+      socket.once('unexpected-response', (request,response) => {
+        response.resume()
+        resolve(response.statusCode!)
+        request.destroy()
+      })
+      socket.once('open', () => { socket.close(); reject(new Error('Unexpected Viewer access')) })
+      socket.once('error', reject)
+    })
+  }
+  it('requires a separate service credential and never falls back on invalid authorization', async () => {
+    expect((await status()).status).toBe(401)
+    for (const key of [keyA, legacyKey]) expect((await status(key)).status).toBe(401)
+    expect(await (await status(serviceKey)).json()).toEqual({product:'openlayers',viewerConnected:0,viewerReady:0})
+    for (const [key, expected] of [[serviceKey,401],['mcpctl_revoked',401],['mcpctl_forbidden',403],
+      ['mcpctl_outage',503],['mcpctl_invalid_reply',503]] as const) {
+      expect((await rpc('?sessionId=same',key,'tools/list',{})).status).toBe(expected)
+    }
+    expect((await rpc('',keyA,'tools/list',{})).status).toBe(400)
+    expect((await rpc('?sessionId=a&sessionId=b', keyA, 'tools/list', {})).status).toBe(400)
+    const binding = await readViewer(legacyKey, '')
+    expect(binding.session).toBe('default')
+    expect(binding.ticket).toBeTruthy()
+    expect((await readViewer(legacyKey)).session).toBe('same')
+  })
+  it('isolates same-name clients, new/rotated keys, Viewer tickets, commands and replacement', async () => {
+    const [a,b] = await Promise.all([readViewer(keyA),readViewer(keyB)])
+    expect(a.session).not.toBe(b.session)
+    expect((await readViewer('mcpctl_rotated_fixture_a')).session).toBe(a.session)
+    expect((await readViewer(keyA,'?sessionId=second')).session).not.toBe(a.session)
+    expect((await rpc('?sessionId=' + a.session,legacyKey,'tools/list',{})).status).toBe(400)
+    expect(await rejectWs(a.session,b.ticket)).toBe(401)
+    expect(await rejectWs(a.session)).toBe(401)
+    const [sa,sb] = await Promise.all([openViewer(a,'A'),openViewer(b,'B')])
+    const readMap = async (key:string) => (await result('?sessionId=same',key,'tools/call',{ name:'get_map_state',arguments:{} })).structuredContent
+    expect(await Promise.all([readMap(keyA),readMap(keyB)])).toEqual([{label:'A',action:'get_map_state'},{label:'B',action:'get_map_state'}])
+    expect(await (await status(serviceKey)).json()).toEqual({product:'openlayers',viewerConnected:2,viewerReady:2})
+    const publicHealth = await (await fetch(runtime.origin + '/health')).text()
+    expect(publicHealth).not.toContain(a.session)
+    expect(publicHealth).not.toContain(b.session)
+    // A WS upgraded with an older ticket can still be waiting to send ready
+    // when a fresh tab takes over. Connected and ready are different counts.
+    const delayed = ws(a.session,a.ticket)
+    sockets.add(delayed)
+    await once(delayed,'open')
+    expect(await (await status(serviceKey)).json()).toEqual({product:'openlayers',viewerConnected:3,viewerReady:2})
+    const newBinding = await readViewer(keyA)
+    const displaced = once(sa,'close')
+    const replacement = await openViewer(newBinding,'new A')
+    expect((await displaced)[0]).toBe(4001)
+    const delayedClose = once(delayed,'close')
+    delayed.send(JSON.stringify({type:'ready',sessionId:a.session,engine:'openlayers',protocolVersion:1}))
+    expect((await delayedClose)[0]).toBe(1008)
+    expect(await rejectWs(a.session,a.ticket)).toBe(401)
+    expect(await readMap(keyA)).toEqual({label:'new A',action:'get_map_state'})
+    expect(await readMap(keyB)).toEqual({label:'B',action:'get_map_state'})
+    const closed = once(replacement,'close')
+    replacement.close()
+    await closed
+    const reconnected = await openViewer(newBinding, 'A reconnect')
+    expect(await readMap(keyA)).toEqual({label:'A reconnect',action:'get_map_state'})
+    reconnected.close(); sb.close()
+  })
+  it('preserves request scope in the modern MCP factory as well as legacy stateless HTTP', async () => {
+    const expected = await readViewer(keyB)
+    const revision = '2026-07-28'
+    const method = 'tools/call', name = 'get_runtime_status'
+    const res = await fetch(runtime.origin + '/mcp?sessionId=same', {
+      method: 'POST', headers: {
+        authorization: 'Bearer ' + keyB, accept: 'application/json, text/event-stream',
+        'content-type': 'application/json', 'mcp-method':method, 'mcp-name':name, 'mcp-protocol-version':revision,
+      }, body: JSON.stringify({jsonrpc:'2.0', id:++id, method, params:{
+        name, arguments:{}, _meta:{'io.modelcontextprotocol/protocolVersion':revision,'io.modelcontextprotocol/clientCapabilities':{}},
+      }}),
+    })
+    const body = await res.text()
+    expect(res.status, body).toBe(200)
+    const records = body.match(/^data:.*$/gm)?.map(line => JSON.parse(line.slice(5))) ?? [JSON.parse(body)]
+    expect(records.find(row => row.result)?.result.structuredContent.sessionId).toBe(expected.session)
+  })
+})
+

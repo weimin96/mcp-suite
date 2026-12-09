@@ -1,0 +1,155 @@
+import { McpServer } from '@modelcontextprotocol/server'
+import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server'
+import { z } from 'zod'
+import { mapToolSchemas, type MapToolName } from '@openlayers-mcp/contracts'
+import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
+import type { MapCommandBroker } from './command-broker.js'
+
+const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
+  get_map_state: 'Read the current map center, zoom, rotation, and visible geographic bounds.',
+  set_view: 'Navigate the map to a WGS84 longitude/latitude and optional zoom level.',
+  add_marker: 'Add a point marker at WGS84 coordinates.',
+  add_polyline: 'Draw a line from WGS84 longitude/latitude coordinate pairs.',
+  add_polygon: 'Draw a polygon from closed WGS84 coordinate rings.',
+  add_geojson_layer: 'Load a GeoJSON FeatureCollection as a managed vector layer.',
+  list_layers: 'List managed map layers, visibility, and feature counts.',
+  set_layer_visibility: 'Show or hide a managed map layer.',
+  remove_layer: 'Remove a managed map layer by its stable layer ID.',
+  select_by_area: 'Find loaded vector features intersecting a WGS84 bounding box.',
+  measure: 'Calculate geodesic length or area from a GeoJSON LineString or Polygon.',
+}
+
+const READ_ONLY_TOOLS = new Set<MapToolName>(['get_map_state', 'list_layers', 'select_by_area', 'measure'])
+
+function resultText(value: unknown): string {
+  return JSON.stringify(value, null, 2)
+}
+
+export function createMapMcpServer(
+  broker: MapCommandBroker,
+  sessionId: string,
+): McpServer {
+  if (!isValidSessionId(sessionId)) throw new TypeError('Invalid map session ID')
+  const defaultViewerOrigin = process.env.NODE_ENV === 'production'
+    ? `http://127.0.0.1:${process.env.OPENLAYERS_RUNTIME_PORT ?? 9110}`
+    : 'http://127.0.0.1:5180'
+  const viewerUrlConfig = new URL(process.env.OPENLAYERS_VIEWER_ORIGIN ?? defaultViewerOrigin)
+  if (!['http:', 'https:'].includes(viewerUrlConfig.protocol)) {
+    throw new Error('OPENLAYERS_VIEWER_ORIGIN must use http or https')
+  }
+  const viewerOrigin = viewerUrlConfig.origin
+  const viewerUrl = new URL('/', viewerOrigin)
+  viewerUrl.searchParams.set('sessionId', sessionId)
+  const appResourceUri = 'ui://openlayers/map-viewer'
+  const server = new McpServer({
+    name: 'openlayers-mcp',
+    version: '0.1.0',
+    title: 'OpenLayers GIS MCP',
+    description: 'AI-agent tools for controlling an interactive OpenLayers 2D GIS map.',
+  }, {
+    instructions: [
+      'OpenLayers MCP controls a connected 2D GIS Viewer.',
+      'Coordinates and GeoJSON use WGS84 longitude/latitude (EPSG:4326).',
+      'Use get_map_state and list_layers to inspect the current map before editing.',
+      'Use add_marker, add_polyline, add_polygon, and add_geojson_layer to create map content.',
+      'Layer IDs returned by creation tools are stable identifiers for subsequent visibility and removal operations.',
+      'Map tools require the Viewer for the selected session to be open and connected.',
+    ].join(' '),
+  })
+
+  registerAppResource(server, 'OpenLayers Map Viewer', appResourceUri, {
+    description: 'Interactive OpenLayers 2D GIS map.',
+    _meta: {
+      ui: {
+        csp: { frameDomains: [viewerOrigin] },
+        prefersBorder: false,
+      },
+    },
+  }, async () => ({
+    contents: (() => {
+      const appViewerUrl = new URL(viewerUrl)
+      if (broker.requiresTicket(sessionId)) {
+        appViewerUrl.hash = new URLSearchParams({ ticket: broker.issueViewerTicket(sessionId) }).toString()
+      }
+      return [{
+        uri: appResourceUri,
+        mimeType: RESOURCE_MIME_TYPE,
+        text: `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenLayers Map</title>
+<style>html,body,iframe{width:100%;height:100%;margin:0;border:0;overflow:hidden;background:#f7f8fa}iframe{display:block}</style></head>
+<body><iframe title="OpenLayers GIS Map" referrerpolicy="no-referrer" src="${appViewerUrl.toString()}"></iframe></body>
+</html>`,
+        _meta: {
+          ui: {
+            csp: { frameDomains: [viewerOrigin] },
+            prefersBorder: false,
+          },
+        },
+      }]
+    })(),
+  }))
+
+  registerAppTool(server, 'show_map', {
+    title: 'Show map',
+    description: 'Open the interactive OpenLayers GIS map for the current session.',
+    inputSchema: z.object({}),
+    _meta: {
+      ui: {
+        resourceUri: appResourceUri,
+        visibility: ['model', 'app'],
+      },
+    },
+  }, async () => ({
+    content: [{ type: 'text', text: `OpenLayers map is ready for session "${sessionId}".` }],
+    structuredContent: { sessionId, viewerUrl: viewerUrl.toString() },
+  }))
+
+  for (const name of Object.keys(mapToolSchemas) as MapToolName[]) {
+    const schema = mapToolSchemas[name]
+    server.registerTool(name, {
+      description: TOOL_DESCRIPTIONS[name],
+      inputSchema: schema as z.ZodType,
+      annotations: {
+        readOnlyHint: READ_ONLY_TOOLS.has(name),
+        destructiveHint: name === 'remove_layer',
+        idempotentHint: READ_ONLY_TOOLS.has(name) || name === 'set_view' || name === 'set_layer_visibility',
+        openWorldHint: false,
+      },
+    }, async (rawParams) => {
+      try {
+        const input = rawParams as Record<string, unknown>
+        const params = name === 'add_geojson_layer'
+          ? { ...input, data: parseFeatureCollection(input.data) }
+          : input
+        const data = await broker.send(sessionId, name, params as Record<string, unknown>)
+        return {
+          content: [{ type: 'text' as const, text: resultText(data) }],
+          structuredContent: data && typeof data === 'object' && !Array.isArray(data)
+            ? data as Record<string, unknown>
+            : { result: data },
+        }
+      } catch (error) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: error instanceof Error ? error.message : String(error),
+          }],
+          isError: true,
+        }
+      }
+    })
+  }
+
+  server.registerTool('get_runtime_status', {
+    description: 'Check whether the target OpenLayers Viewer is connected to the Runtime.',
+    inputSchema: z.object({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async () => ({
+    content: [{ type: 'text', text: resultText({ sessionId, connected: broker.isConnected(sessionId) }) }],
+    structuredContent: { sessionId, connected: broker.isConnected(sessionId) },
+  }))
+
+  return server
+}
+

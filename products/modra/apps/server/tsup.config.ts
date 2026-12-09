@@ -1,0 +1,6 @@
+import {defineConfig} from 'tsup';
+
+export default defineConfig({
+  entry:['src/index.ts','src/service-worker.ts'],format:['esm'],platform:'node',target:'node22',outDir:'dist',
+  noExternal:['@modra/shared'],clean:true
+});

@@ -1,0 +1,19 @@
+{
+  "name": "@modra/server",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --env-file=../../.env --import tsx --watch src/index.ts",
+    "build": "tsup",
+    "start": "node --env-file=../../.env dist/index.js",
+    "test": "node --import tsx --test src/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modra/shared": "0.1.0",
+    "express": "^5.1.0",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {"@types/express": "^5.0.3", "@types/node": "^24.10.0", "tsup": "^8.5.1", "tsx": "^4.20.6"}
+}

@@ -1,0 +1,33 @@
+{
+  "name": "mcp-suite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "products/*",
+    "products/modra/apps/*",
+    "products/modra/packages/*",
+    "products/cesium-mcp/packages/*",
+    "products/openlayers-mcp/apps/*",
+    "products/openlayers-mcp/packages/*"
+  ],
+  "scripts": {
+    "build:map-connection": "npm run build -w @mcp-suite/map-connection",
+    "test:map-connection": "npm run test -w @mcp-suite/map-connection",
+    "build:modra": "npm run build -w @mcp-suite/product-modra",
+    "build:cesium": "npm run build:map-connection && npm run build -w @mcp-suite/product-cesium",
+    "build:openlayers": "npm run build:map-connection && npm run build -w @mcp-suite/product-openlayers",
+    "build:all": "npm run build:modra && npm run build:cesium && npm run build:openlayers",
+    "test:modra": "npm run test -w @mcp-suite/product-modra",
+    "test:cesium": "npm run test -w @mcp-suite/product-cesium",
+    "test:openlayers": "npm run test -w @mcp-suite/product-openlayers",
+    "test:all": "npm run test:map-connection && npm run test:modra && npm run test:cesium && npm run test:openlayers",
+    "typecheck:modra": "npm run typecheck -w @mcp-suite/product-modra",
+    "typecheck:cesium": "npm run typecheck -w @mcp-suite/product-cesium",
+    "typecheck:openlayers": "npm run typecheck -w @mcp-suite/product-openlayers",
+    "typecheck:all": "npm run typecheck:modra && npm run typecheck:cesium && npm run typecheck:openlayers"
+  }
+}

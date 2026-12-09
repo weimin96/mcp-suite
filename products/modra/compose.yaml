@@ -1,0 +1,21 @@
+services:
+  modra:
+    build: .
+    image: modra:local
+    ports:
+      - "127.0.0.1:3211:3211"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3211
+      MODRA_WORKERS: ${MODRA_WORKERS:-2}
+      MODRA_ADMIN_TOKEN: ${MODRA_ADMIN_TOKEN:-}
+      MODRA_API_TOKEN: ${MODRA_API_TOKEN:-}
+      MODRA_SESSION_SECRET: ${MODRA_SESSION_SECRET:-}
+      MODRA_SECURE_COOKIE: ${MODRA_SECURE_COOKIE:-false}
+      MCP_CONTROL_CESIUM_URL: ${MCP_CONTROL_CESIUM_URL:-}
+      MCP_CONTROL_CESIUM_TOKEN: ${MCP_CONTROL_CESIUM_TOKEN:-}
+      MCP_CONTROL_OPENLAYERS_URL: ${MCP_CONTROL_OPENLAYERS_URL:-}
+      MCP_CONTROL_OPENLAYERS_TOKEN: ${MCP_CONTROL_OPENLAYERS_TOKEN:-}
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

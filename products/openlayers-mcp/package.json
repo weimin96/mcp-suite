@@ -1,0 +1,32 @@
+{
+  "name": "openlayers-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n runtime,viewer -c blue,green \"npm:dev:runtime\" \"npm:dev:viewer\"",
+    "dev:runtime": "npm run dev -w @openlayers-mcp/runtime",
+    "dev:viewer": "npm run dev -w @openlayers-mcp/viewer",
+    "mcp:stdio": "tsx apps/runtime/src/stdio.ts",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "clean": "node -e \"for (const p of ['apps/runtime/dist','apps/viewer/dist','packages/map-contracts/dist','packages/map-core/dist','packages/openlayers-adapter/dist']) require('node:fs').rmSync(p,{recursive:true,force:true})\""
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "concurrently": "^9.2.1",
+    "tsup": "^8.5.1",
+    "tsx": "^4.23.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2",
+    "vitest": "^4.1.11"
+  }
+}

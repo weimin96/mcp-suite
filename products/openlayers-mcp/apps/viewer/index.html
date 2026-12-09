@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f7f8fa" />
+    <title>OpenLayers MCP</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <h1 class="sr-only">OpenLayers GIS MCP</h1>
+        <div class="brand"><span class="brand-mark">O</span><span>OpenLayers MCP</span></div>
+        <div class="toolbar" role="toolbar" aria-label="地图工具">
+          <button class="tool-button active" data-mode="none" type="button">浏览</button>
+          <button class="tool-button" data-mode="select" type="button">点选</button>
+          <button class="tool-button" data-mode="box-select" type="button">框选</button>
+          <span class="toolbar-divider"></span>
+          <button class="tool-button" data-mode="draw-point" type="button">画点</button>
+          <button class="tool-button" data-mode="draw-line" type="button">画线</button>
+          <button class="tool-button" data-mode="draw-polygon" type="button">画面</button>
+          <span class="toolbar-divider"></span>
+          <button class="tool-button" data-mode="measure-distance" type="button">测距</button>
+          <button class="tool-button" data-mode="measure-area" type="button">测面</button>
+        </div>
+        <div class="connection"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">连接中</span></div>
+      </header>
+      <main class="workspace">
+        <aside class="sidebar">
+          <div class="sidebar-heading"><span>图层</span><button id="refresh-layers" class="icon-button" type="button" title="刷新图层">↻</button></div>
+          <div id="layer-list" class="layer-list"><div class="empty-state">暂无图层</div></div>
+          <div class="sidebar-bottom">
+            <div class="sidebar-heading"><span>地图状态</span></div>
+            <div class="stat-row"><span>中心点</span><strong id="map-center">—</strong></div>
+            <div class="stat-row"><span>缩放级别</span><strong id="map-zoom">—</strong></div>
+            <div class="stat-row"><span>会话</span><strong id="session-id">default</strong></div>
+          </div>
+        </aside>
+        <section class="map-panel">
+          <div id="map" role="application" aria-label="交互式地图"></div>
+          <div class="map-controls">
+            <button id="zoom-in" type="button" aria-label="放大">＋</button>
+            <button id="zoom-out" type="button" aria-label="缩小">−</button>
+            <button id="reset-view" type="button" aria-label="定位深圳">⌖</button>
+          </div>
+          <div class="map-attribution">© OpenStreetMap contributors</div>
+          <div id="map-toast" class="map-toast" role="status" aria-live="polite"></div>
+        </section>
+      </main>
+      <footer class="statusbar"><span id="coordinate-status">经度 — · 纬度 —</span><span id="mode-status">浏览模式</span><span id="runtime-status">Runtime :9110</span></footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+

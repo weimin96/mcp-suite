@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: cesium-mcp-data-pv
+spec:
+  capacity:
+    storage: 5Gi
+  volumeMode: Filesystem
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: company-docs-local
+  local:
+    path: /data/storage/cesium-mcp
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [fuyao-3]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cesium-mcp-data
+  namespace: cesium-mcp
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: company-docs-local
+  volumeName: cesium-mcp-data-pv
+  resources:
+    requests:
+      storage: 5Gi
