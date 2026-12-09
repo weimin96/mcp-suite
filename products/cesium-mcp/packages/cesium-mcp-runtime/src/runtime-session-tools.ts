@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { WebSocket } from 'ws'
 
+import { MAX_EXPORT_ENTITY_IDS } from './entity-geojson.js'
 import type { MapAssetStore } from './asset-store.js'
 import type { ExportMapArtifactInput } from './map-artifact.js'
 import type { MapSessionManager } from './map-session.js'
@@ -18,13 +19,21 @@ import {
 } from './runtime-map-session-support.js'
 import { localeKey, registerTool } from './runtime-tool-registry.js'
 
-export const exportMapArtifactInputSchema = z.object({
-  type: z.enum(['view', 'scene', 'selection', 'selected-features']),
+const artifactInputFields = {
+  type: z.enum(['view', 'scene', 'selection', 'selected-features', 'entities']),
   format: z.enum(['png', 'json', 'geojson']).optional(),
-  layerIds: z.array(z.string()).max(200).optional(),
+  entityIds: z.array(z.string().min(1).max(256)).min(1).max(MAX_EXPORT_ENTITY_IDS).optional()
+    .describe('Explicit current-session IDs in output order. Required for type=entities only.'),
+  layerIds: z.array(z.string().min(1).max(256)).max(200).optional(),
   predicate: z.enum(['intersects', 'contains', 'centroid-in']).optional(),
   limit: z.number().int().min(1).max(1000).optional(),
-})
+}
+export const exportMapArtifactInputSchema = z.object(artifactInputFields).refine(
+  value => value.type === 'entities'
+    ? !!value.entityIds && (value.format === undefined || value.format === 'geojson') && !value.layerIds && !value.predicate && value.limit === undefined
+    : value.entityIds === undefined,
+  { message: 'For type=entities use GeoJSON with entityIds instead of area-selection filters; other export types do not take entityIds' },
+)
 
 export interface RuntimeSessionToolDependencies {
   defaultSessionId: string
@@ -327,15 +336,9 @@ export function registerRuntimeSessionToolDefinitions(
   registerTool(
     'exportMapArtifact',
     localeKey === 'zh-CN'
-      ? '导出地图 artifact：当前视图 PNG、场景 JSON、selection GeoJSON 或选中要素 GeoJSON；返回 assetId/downloadUrl 而不是大尺寸 base64'
-      : 'Export a map artifact: view PNG, scene JSON, selection GeoJSON, or selected-feature GeoJSON; return assetId/downloadUrl instead of large base64 payloads',
-    {
-      type: z.enum(['view', 'scene', 'selection', 'selected-features']),
-      format: z.enum(['png', 'json', 'geojson']).optional(),
-      layerIds: z.array(z.string().min(1).max(256)).max(200).optional(),
-      predicate: z.enum(['intersects', 'contains', 'centroid-in']).optional(),
-      limit: z.number().int().min(1).max(1000).optional(),
-    },
+      ? '导出地图 artifact：当前视图 PNG、场景 JSON、选区或选中要素 GeoJSON，或按 entityIds 导出本会话已保存的点线面（无需打开地图）；返回 assetId/downloadUrl 而不是大尺寸 base64'
+      : 'Export a map artifact: view PNG, scene JSON, selection GeoJSON, selected-feature GeoJSON, or persisted point/line/polygon geometry by entityIds (no open Viewer needed); return assetId/downloadUrl instead of large base64 payloads',
+    artifactInputFields,
     { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false, title: 'Export Map Artifact' },
     async params => {
       const input = params as ExportMapArtifactInput & { sessionId?: string }
@@ -343,6 +346,7 @@ export function registerRuntimeSessionToolDefinitions(
       try {
         const parsed = exportMapArtifactInputSchema.parse({
           type: input.type,
+          ...(input.entityIds ? { entityIds: input.entityIds } : {}),
           ...(input.format ? { format: input.format } : {}),
           ...(input.layerIds ? { layerIds: input.layerIds } : {}),
           ...(input.predicate ? { predicate: input.predicate } : {}),

@@ -1,12 +1,14 @@
+import { entityGeoJson } from './entity-geojson.js'
 import type { GeoJsonFeatureCollection, MapAsset, MapAssetStore } from './asset-store.js'
 import type { MapSelection, MapSessionState } from './map-session.js'
 
-export type MapArtifactType = 'view' | 'scene' | 'selection' | 'selected-features'
+export type MapArtifactType = 'view' | 'scene' | 'selection' | 'selected-features' | 'entities'
 export type MapArtifactFormat = 'png' | 'json' | 'geojson'
 
 export interface ExportMapArtifactInput {
   type: MapArtifactType
   format?: MapArtifactFormat
+  entityIds?: string[]
   layerIds?: string[]
   predicate?: 'intersects' | 'contains' | 'centroid-in'
   limit?: number
@@ -64,7 +66,7 @@ function fileName(type: MapArtifactType, format: MapArtifactFormat): string {
       ? 'map-scene'
       : type === 'selection'
         ? 'map-selection'
-        : 'selected-features'
+        : type === 'entities' ? 'map-entities' : 'selected-features'
   return `${base}-${timestampNamePart()}.${format === 'geojson' ? 'geojson' : format}`
 }
 
@@ -199,6 +201,16 @@ export async function createMapArtifact(
         metadata: { artifactType: 'scene' },
       }),
     }
+  }
+
+  if (input.type === 'entities') {
+    if (state.sessionId !== sessionId) throw new Error('Cannot export entities from another session')
+    const geoJson = entityGeoJson(state.entities ?? [], input.entityIds)
+    const geometryTypes = [...new Set(geoJson.features.map(f => String(f.geometry!.type)))].sort()
+    return { asset: store.createGeoJsonArtifact({
+      sessionId, fileName: name, geoJson,
+      metadata: { artifactType: 'entities', crs: 'EPSG:4326', featureCount: geoJson.features.length, geometryTypes },
+    }) }
   }
 
   if (!state.selection) throw new Error('No active map selection in this session')

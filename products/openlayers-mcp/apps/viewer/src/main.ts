@@ -67,6 +67,10 @@ function handleMapEvent(event: MapViewerEvent): void {
     const point = event.data as { longitude: number; latitude: number }
     coordinateStatus.textContent = `经度 ${point.longitude.toFixed(6)} · 纬度 ${point.latitude.toFixed(6)}`
   }
+  if (event.type === 'feature:edit') {
+    const {layerId, featureId} = event.data as FeatureRef
+    void openGeometryEditor({layerId,featureId})
+  }
   if (event.type === 'feature:selected') {
     const result = event.data as { count?: number; featureId?: string; properties?: Record<string, unknown> }
     if (typeof result.count === 'number') showToast(`框选到 ${result.count} 个要素`)
@@ -216,10 +220,57 @@ function scheduleReconnect(): void {
   }, reconnectDelay)
 }
 
+interface FeatureRef { layerId: string; featureId: string | number }
+const editor = $<HTMLDialogElement>('geometry-editor')
+const geometryInput = $<HTMLTextAreaElement>('geometry-input')
+const reload = $<HTMLButtonElement>('geometry-reload')
+const dimensions = $<HTMLInputElement>('geometry-dimensions')
+let editing: (FeatureRef & {revision:string}) | undefined
+
+async function openGeometryEditor(ref: FeatureRef): Promise<void> {
+  try {
+    const current = await adapter.execute('get_feature_geometry', {...ref}) as {revision:string;geometry:unknown}
+    editing = {...ref,revision:current.revision}
+    $('geometry-target').textContent = ref.layerId + ' / ' + JSON.stringify(ref.featureId)
+    geometryInput.value = JSON.stringify(current.geometry,null,2)
+    dimensions.checked = false
+    $('geometry-error').textContent = ''
+    reload.hidden = true
+    if (!editor.open) editor.showModal()
+    geometryInput.focus()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '无法读取几何'
+    if (editor.open) $('geometry-error').textContent = message
+    else showToast(message)
+  }
+}
+editor.addEventListener('close', () => { editing = undefined })
+$('geometry-cancel').addEventListener('click', () => editor.close())
+reload.addEventListener('click', () => { if (editing) void openGeometryEditor(editing) })
+$('geometry-form').addEventListener('submit', async event => {
+  event.preventDefault()
+  if (!editing) return
+  const {layerId,featureId,revision} = editing
+  try {
+    await adapter.execute('replace_feature_geometry',{layerId,featureId,expectedRevision:revision,
+      geometry:JSON.parse(geometryInput.value),allowDimensionLoss:dimensions.checked})
+    editor.close()
+    showToast('已保存要素几何')
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '保存失败'
+    const stale = message.startsWith('Geometry changed')
+    reload.hidden = !stale
+    $('geometry-error').textContent = stale ? '几何已被修改。请读取最新版本后再编辑。'
+      : error instanceof SyntaxError ? 'GeoJSON 格式有误，请检查括号和逗号。'
+      : message.startsWith('Dropping Z/M') ? '坐标缺少原有 Z / M 值；请补全，或明确允许移除维度。' : message
+  }
+})
+
 const modeLabels: Record<MapInteractionMode, string> = {
   none: '浏览模式',
   select: '点选模式',
   'box-select': '框选模式',
+  'edit-geometry': '编辑几何：点选要修改的要素',
   'draw-point': '画点模式',
   'draw-line': '画线模式',
   'draw-polygon': '画面模式',

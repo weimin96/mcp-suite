@@ -1,5 +1,5 @@
 import Collection from 'ol/Collection.js'
-import { MCP_EXPORT_BYTES, propertiesOf, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
+import { MCP_EXPORT_BYTES, propertiesOf, readFeatureGeometry, replaceFeatureGeometry, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
 import OlMap from 'ol/Map.js'
 import View from 'ol/View.js'
 import Feature from 'ol/Feature.js'
@@ -29,13 +29,14 @@ export interface OpenLayersAdapterOptions {
 }
 
 export interface MapViewerEvent {
-  type: 'map:ready' | 'map:state' | 'map:pointer' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
+  type: 'map:ready' | 'map:state' | 'map:pointer' | 'feature:edit' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
   data?: unknown
 }
 
 export type MapInteractionMode =
   | 'none'
   | 'select'
+  | 'edit-geometry'
   | 'box-select'
   | 'draw-point'
   | 'draw-line'
@@ -121,20 +122,27 @@ export class OpenLayersMapAdapter {
     this.clearInteractions()
     if (mode === 'none') return
 
-    if (mode === 'select') {
-      const interaction = new Select()
+    if (mode === 'select' || mode === 'edit-geometry') {
+      const interaction = new Select({ layers: layer => layer.get('managed') === true })
       interaction.on('select', event => {
         const feature = event.selected[0]
         if (!feature) return
+        const layer = interaction.getLayer(feature)
+        const layerId = layer?.get('id') as string | undefined
+        const managed = layerId === undefined ? undefined : this.managedLayers.get(layerId)
+        if (!managed || layerId === undefined) return
+        if (mode === 'edit-geometry') {
+          const featureId = feature.getId()
+          interaction.getFeatures().clear() // allow reopening the same point after cancel
+          if (featureId !== undefined) this.onEvent?.({type:'feature:edit',data:{layerId,featureId}})
+          return
+        }
         const properties = propertiesOf(feature as Feature<Geometry>)
-        const managed = [...this.managedLayers.entries()].find(([, entry]) =>
-          entry.layer.getSource()?.getFeatures().includes(feature as Feature<Geometry>),
-        )
         this.onEvent?.({
           type: 'feature:selected',
           data: {
-            layerId: managed?.[0] ?? null,
-            layerName: managed?.[1].summary.name ?? null,
+            layerId,
+            layerName: managed.summary.name,
             featureId: feature.getId() ?? null,
             geometryType: feature.getGeometry()?.getType() ?? null,
             properties,
@@ -227,6 +235,19 @@ export class OpenLayersMapAdapter {
         return this.addGeometryLayer('polygon', params, new Polygon(this.projectRings(params.coordinates)))
       case 'add_geojson_layer':
         return this.addGeoJsonLayer(params)
+      case 'get_feature_geometry':
+      case 'replace_feature_geometry': {
+        const {layerId, featureId} = params
+        if (typeof layerId !== 'string' || (typeof featureId !== 'string' && typeof featureId !== 'number'))
+          throw new TypeError('A layer ID and typed feature ID are required')
+        const managed = this.managedLayers.get(layerId)
+        if (!managed) throw new Error('Layer not found: ' + layerId)
+        const feature = managed.layer.getSource()?.getFeatureById(featureId)
+        if (!feature || Array.isArray(feature) || feature.getId() !== featureId) throw new Error('Feature not found: ' + featureId)
+        const fixedType = {marker:'Point', line:'LineString', polygon:'Polygon', drawing:undefined, geojson:undefined}[managed.summary.type]
+        return {layerId,featureId,...(action === 'get_feature_geometry' ? readFeatureGeometry(feature)
+          : replaceFeatureGeometry(feature,params.expectedRevision,params.geometry,fixedType,params.allowDimensionLoss === true))}
+      }
       case 'export_layer_geojson':
         return this.exportLayer(String(params.id), MCP_EXPORT_BYTES)
       case 'list_layers':

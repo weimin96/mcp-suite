@@ -1,7 +1,7 @@
 import Feature from 'ol/Feature.js'
 import GeoJSON from 'ol/format/GeoJSON.js'
 import type Geometry from 'ol/geom/Geometry.js'
-import type { GeoJsonFeatureCollection } from '@openlayers-mcp/core'
+import { parseFeatureCollection, type GeoJsonFeatureCollection } from '@openlayers-mcp/core'
 
 const projection = { dataProjection: 'EPSG:4326', featureProjection: 'EPSG:3857' }
 const format = new GeoJSON()
@@ -17,6 +17,80 @@ export function propertiesOf(feature: Feature<Geometry>): Record<string, unknown
   const attrs = { ...feature.getProperties() }
   delete attrs[feature.getGeometryName()]
   return Object.keys(attrs).length ? attrs : null
+}
+
+function geometryOf(feature: Feature<Geometry>): Row['geometry'] {
+  const geom = feature.getGeometry()
+  const original = imports.get(feature)
+  return original && geom === original.projected && geom?.getRevision() === original.revision
+    ? structuredClone(original.wgs84) : geom ? format.writeGeometryObject(geom, projection) : null
+}
+
+// Identify an actual geometry revision, not style/selection changes. A newly
+// created feature with the same business ID must never accept an old editor's save.
+const versions = new WeakMap<Feature<Geometry>, {geom: Geometry | undefined; revision: number | undefined; token: string}>()
+function geometryVersion(feature: Feature<Geometry>): string {
+  const geom = feature.getGeometry(), revision = geom?.getRevision()
+  const known = versions.get(feature)
+  if (known && known.geom === geom && known.revision === revision) return known.token
+  // Browser Viewer supports HTTP on intranets, where randomUUID may be unavailable.
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = ((bytes[6] ?? 0) & 15) | 64; bytes[8] = ((bytes[8] ?? 0) & 63) | 128
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('')
+  const token = [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
+  versions.set(feature,{geom,revision,token})
+  return token
+}
+
+const EDIT_LIMIT = 1024 * 1024
+export function readFeatureGeometry(feature: Feature<Geometry>) {
+  const geometry = geometryOf(feature)
+  if (new TextEncoder().encode(JSON.stringify(geometry)).byteLength > EDIT_LIMIT)
+    throw new RangeError('Geometry exceeds the 1 MiB edit limit; download the layer from the Viewer')
+  return {revision:geometryVersion(feature), geometry}
+}
+
+// Flatten position dimensions only, never properties or other GeoJSON members.
+function dimensions(geometry: Row['geometry']): number[] {
+  const result: number[] = []
+  function coordinates(value: unknown): void {
+    if (!Array.isArray(value) || !value.length) return
+    if (typeof value[0] === 'number') result.push(value.length)
+    else value.forEach(coordinates)
+  }
+  function visit(g: Row['geometry']): void {
+    if (g?.type === 'GeometryCollection') (g.geometries as Row['geometry'][]).forEach(visit)
+    else if (g) coordinates(g.coordinates)
+  }
+  visit(geometry)
+  return result
+}
+function dropsDimensions(previous: Row['geometry'], next: Row['geometry']): boolean {
+  if (!previous || !next) return false // explicit null removes the entire geometry
+  const from = dimensions(previous), to = dimensions(next)
+  const max = from.reduce((n,d)=>Math.max(n,d),2)
+  if (max <= 2 || (to.length > 0 && to.every(d => d >= max))) return false
+  return from.length !== to.length || from.some((d,i) => (to[i] ?? 0) < d)
+}
+
+export function replaceFeatureGeometry(feature: Feature<Geometry>, expectedRevision: unknown, input: unknown, fixedType?: string, allowDimensionLoss = false) {
+  if (geometryVersion(feature) !== expectedRevision) throw new Error('Geometry changed; read it again before saving')
+  const row = parseFeatureCollection({type:'FeatureCollection',features:[{type:'Feature',geometry:input}]},
+    {maxFeatures:1,maxSerializedBytes:EDIT_LIMIT+128}).features[0]!
+  if (new TextEncoder().encode(JSON.stringify(row.geometry)).byteLength > EDIT_LIMIT)
+    throw new RangeError('Geometry exceeds the 1 MiB edit limit')
+  if (fixedType && row.geometry?.type !== fixedType) throw new TypeError('This layer requires ' + fixedType + ' geometry')
+  if (!allowDimensionLoss && dropsDimensions(geometryOf(feature),row.geometry))
+    throw new Error('Dropping Z/M requires allowDimensionLoss=true; retain all original ordinates or explicitly allow removal')
+  // Prepare and validate everything before touching the live source/spatial index.
+  const wgs84 = structuredClone(row.geometry)
+  const projected = wgs84 === null ? undefined : (format.readGeometry(wgs84, projection) ?? undefined)
+  if (wgs84 !== null && !projected) throw new TypeError('Unsupported GeoJSON geometry')
+  const properties = propertiesOf(feature)
+  feature.setGeometry(projected)
+  imports.set(feature,{properties,wgs84,projected,revision:projected?.getRevision()})
+  versions.delete(feature)
+  return {revision:geometryVersion(feature)}
 }
 
 export function readLayerFeatures(data: GeoJsonFeatureCollection, layerId: string): Feature<Geometry>[] {
@@ -55,16 +129,12 @@ export function writeLayerFeatures(features: Feature<Geometry>[], maxBytes?: num
   let size = JSON.stringify(out).length
   if (maxBytes !== undefined && size > maxBytes) throw new RangeError('Layer exceeds MCP export limit; download the full GeoJSON from the Viewer')
   for (const feature of features) {
-    const geometry = feature.getGeometry()
     const id = feature.getId()
-    const imported = imports.get(feature)
     const row = {
       type:'Feature' as const,
       ...(id === undefined ? {} : {id}),
       properties:structuredClone(propertiesOf(feature)),
-      geometry:imported && geometry === imported.projected && geometry?.getRevision() === imported.revision
-        ? structuredClone(imported.wgs84)
-        : geometry ? format.writeGeometryObject(geometry, projection) : null,
+      geometry:geometryOf(feature),
     }
     if (maxBytes !== undefined) {
       size += bytes.encode(JSON.stringify(row)).length + (rows.length ? 1 : 0)

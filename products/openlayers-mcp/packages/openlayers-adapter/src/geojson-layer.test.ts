@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import Point from 'ol/geom/Point.js'
 import { parseFeatureCollection } from '@openlayers-mcp/core'
-import { readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
+import { readLayerFeatures, writeLayerFeatures, readFeatureGeometry, replaceFeatureGeometry } from './geojson-layer.js'
 
 const point = (id: unknown, properties: unknown = {}) => ({
   type: 'Feature', id, properties, geometry: {type:'Point', coordinates:[113.5, 22.5, 100]},
@@ -51,4 +51,48 @@ it('keeps unedited WGS84 XYZM exact but observes later geometry changes instead 
   expect(writeLayerFeatures(features).features[0]!.geometry!.coordinates).toEqual([0,0,3,4])
   features[0]!.setGeometry(new Point([0,0]))
   expect(writeLayerFeatures(features).features[0]!.geometry!.coordinates).toEqual([0,0])
+})
+
+it('keeps IDs, complete attributes, exact supplied coordinates and other features intact after replacing geometry', () => {
+  const input = collection([point(0,{geometry:'attr',layerId:'still mine'}),point(1)])
+  const features = readLayerFeatures(input,'roads'), feature=features[0]!
+  const previous = readFeatureGeometry(feature)
+  const geometry = {type:'Point',coordinates:[115.22222222222221,23.9876123456789,122]}
+  const next = replaceFeatureGeometry(feature,previous.revision,geometry)
+  expect(next.revision).not.toBe(previous.revision)
+  expect(readFeatureGeometry(feature)).toEqual({...next,geometry})
+  expect(writeLayerFeatures(features).features).toEqual([{...input.features[0],geometry},input.features[1]])
+  geometry.coordinates[0] = 8
+  expect((readFeatureGeometry(feature).geometry?.coordinates as number[])[0]).not.toBe(8)
+})
+it('rejects stale revisions (including a recreated feature), type mismatch and invalid coordinates atomically', () => {
+  const data=collection([point('one')]), feature=readLayerFeatures(data,'l')[0]!, original=readFeatureGeometry(feature)
+  const another = readLayerFeatures(data,'l')[0]!
+  expect(()=>replaceFeatureGeometry(another,original.revision,null)).toThrow(/changed/)
+  expect(()=>replaceFeatureGeometry(feature,original.revision,{type:'Point',coordinates:[181,1]})).toThrow(/WGS84/)
+  expect(()=>replaceFeatureGeometry(feature,original.revision,null,'Point')).toThrow(/requires Point/)
+  expect(()=>replaceFeatureGeometry(feature,original.revision,{type:'LineString',coordinates:[[2,2],[3,3]]},'Point')).toThrow(/requires Point/)
+  expect(readFeatureGeometry(feature)).toEqual(original)
+  const fresh = replaceFeatureGeometry(feature,original.revision,null)
+  expect(()=>replaceFeatureGeometry(feature,original.revision,original.geometry)).toThrow(/changed/)
+  expect(readFeatureGeometry(feature)).toEqual({...fresh,geometry:null})
+  replaceFeatureGeometry(feature,fresh.revision,original.geometry)
+  expect(writeLayerFeatures([feature])).toEqual(data)
+})
+it('requires explicit permission to drop higher ordinates, including GeometryCollection children', () => {
+  const data=collection([{...point(2),geometry:{type:'GeometryCollection',geometries:[
+    {type:'Point',coordinates:[1,2,3,9]}, {type:'Point',coordinates:[1,1]}]}}])
+  const feature=readLayerFeatures(data,'survey')[0]!, saved=readFeatureGeometry(feature)
+  const geometry={type:'GeometryCollection',geometries:[{type:'Point',coordinates:[1,2]}, {type:'Point',coordinates:[2,3]}]}
+  expect(()=>replaceFeatureGeometry(feature,saved.revision,geometry)).toThrow(/Z.M/)
+  expect(readFeatureGeometry(feature)).toEqual(saved)
+  replaceFeatureGeometry(feature,saved.revision,geometry,undefined,true)
+  expect(readFeatureGeometry(feature).geometry).toEqual(geometry)
+})
+it('treats selection/style as unrelated but detects edits made through the map engine', () => {
+  const feature=readLayerFeatures(collection([point(1)]),'a')[0]!, initial=readFeatureGeometry(feature)
+  feature.changed()
+  expect(readFeatureGeometry(feature)).toEqual(initial)
+  ;(feature.getGeometry() as Point).setCoordinates([1,2,3])
+  expect(()=>replaceFeatureGeometry(feature,initial.revision,initial.geometry)).toThrow(/changed/)
 })

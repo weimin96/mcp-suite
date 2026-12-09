@@ -673,3 +673,13 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{ou
   .monitor-activity{flex-wrap:wrap}.monitor-activity>time{margin-left:auto}
   .monitor-footnote{align-items:flex-start;line-height:1.5}.monitor-modal-backdrop{padding:8px}.monitor-preview-modal{height:90dvh}
 }
+
+.revision-review{width:min(430px,92vw);max-height:76vh;overflow:auto;color:#dbe5f0;background:#19222e;border:1px solid #485565;border-radius:12px;padding:18px;box-shadow:0 18px 70px #0008;text-align:left}
+.revision-review::backdrop{background:#10151cc9}
+.revision-review header,.revision-review nav,.revision-review footer{display:flex;align-items:center;gap:12px}
+.revision-review header,.revision-review footer{justify-content:space-between}
+.revision-review h2{font-size:21px;margin:3px 0 10px}.revision-review p,.revision-review dl{font-size:13px}
+.revision-review a,.revision-review small{color:#9dc8e8}.revision-review a{font-weight:600}
+.revision-review ul{padding:0;list-style:none}.revision-review li{border-top:1px solid #344254;padding:9px 0;overflow-wrap:anywhere}
+.revision-review dl{margin:5px 0}.revision-review dl div{display:flex;align-items:baseline;gap:8px}
+.revision-review dt{min-width:4em;color:#aebccd}.revision-review dd{margin:0}.revision-review .review-counts{font-weight:600}

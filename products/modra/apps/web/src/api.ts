@@ -1,5 +1,5 @@
 import type {ControlProduct,RuntimeSummary} from '@mcp-suite/control-contracts';
-import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary} from '@modra/shared';
+import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary,type RevisionObjectComparison} from '@modra/shared';
 
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
   const res=await fetch(path,{
@@ -94,6 +94,12 @@ export const api={
     request<void>(`/api/projects/${id}/previews/${previewId}`,{method:'DELETE'}),
   commit:(id:string,baseRevision:number,commands:ModelCommand[])=>
     post<Project>(`/api/projects/${id}/commit`,{baseRevision,commands}),
+  compareVersions:(id:string,args:{source:'v1'|'v2';fromRevision:number;toRevision:number;
+    fromDigest?:string;toDigest?:string;offset:number;limit:number},signal:AbortSignal)=>{
+    const query=new URLSearchParams();
+    for(const [key,v] of Object.entries(args))if(v!==undefined)query.set(key,String(v));
+    return request<RevisionObjectComparison>(`/api/projects/${id}/version-comparison?${query}`,{signal});
+  },
   history:(id:string)=>request<VersionSummary[]>(`/api/projects/${id}/versions`),
   restore:(id:string,baseRevision:number,targetRevision:number)=>
     post<Project>(`/api/projects/${id}/restore`,{baseRevision,targetRevision}),

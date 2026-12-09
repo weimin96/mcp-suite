@@ -10,6 +10,7 @@ import {
 import {commandSchema,objectSchema,towerFloorOverridesSchema,towerLayersSchema,towerSchema} from './domain.js';
 import type {RemoteModraService} from './remote-service.js';
 import {instanceCommandsSchema} from './native-instances.js';
+import {comparisonInput,validateComparison} from './version-comparison.js';
 import {currentSpaceId} from './request-context.js';
 import type {RuntimeMonitor} from './monitor.js';
 
@@ -386,6 +387,13 @@ export function mcpServer(service:RemoteModraService,monitor?:RuntimeMonitor){
     if(floor!==undefined)query.set('floor',String(floor));
     query.set('revision',String(p.revision));
     return {projectId,revision:p.revision,format,downloadPath:`/api/projects/${projectId}/export?${query}`};
+  });
+  tool('model_version_compare','只读比较两个已保存版本的场景对象（新增、删除、字段变化），非完整项目或网格差异。v2 先用 model_native_branch_history 获取两个 sha256。可通过 offset/limit 分页。',{
+    projectId,...comparisonInput
+  },async({projectId,...input})=>{
+    const result=await service.compareVersions(projectId,validateComparison(input));
+    if(!result)throw new Error('历史快照已经变化，请刷新历史记录');
+    return result;
   });
   tool('model_version_export','只读导出指定历史版本的完整模型，不恢复项目。v1 为旧版历史，v2 为原生实例分支历史；同一版本号可以指向不同模型。',{
     projectId,source:z.enum(['v1','v2']),revision:z.number().int().positive().describe('要导出的已保存版本号，不是当前版本号'),format:z.enum(['glb','obj','stl'])

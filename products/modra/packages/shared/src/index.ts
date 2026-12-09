@@ -651,3 +651,15 @@ export function versionExportPath(projectId:string,revision:number,format:'glb'|
   if(store.digest)query.set('digest',store.digest);
   return `/api/projects/${encodeURIComponent(projectId)}/versions/${revision}/export?${query}`;
 }
+
+/** Scene-object differences, not regenerated meshes or a full project/file diff. */
+export type RevisionFieldValue=string|number|boolean|null|(number|string)[]|{collection:'array'|'object';count:number};
+export type RevisionObjectChange={
+  id:string;name:string;kind:PrimitiveKind;status:'added'|'removed'|'modified';
+  fields:{field:string;before:RevisionFieldValue;after:RevisionFieldValue}[];
+};
+export type RevisionObjectComparison={
+  projectId:string;source:'v1'|'v2';fromRevision:number;toRevision:number;
+  fromDigest:string;toDigest:string;counts:{added:number;removed:number;modified:number;unchanged:number};
+  offset:number;nextOffset:number|null;items:RevisionObjectChange[];
+};

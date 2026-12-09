@@ -14,6 +14,7 @@
         <div class="toolbar" role="toolbar" aria-label="地图工具">
           <button class="tool-button active" data-mode="none" type="button">浏览</button>
           <button class="tool-button" data-mode="select" type="button">点选</button>
+          <button class="tool-button" data-mode="edit-geometry" type="button" title="点选要素，编辑 WGS84 坐标">编辑几何</button>
           <button class="tool-button" data-mode="box-select" type="button">框选</button>
           <span class="toolbar-divider"></span>
           <button class="tool-button" data-mode="draw-point" type="button">画点</button>
@@ -49,6 +50,22 @@
       </main>
       <footer class="statusbar"><span id="coordinate-status">经度 — · 纬度 —</span><span id="mode-status">浏览模式</span><span id="runtime-status">Runtime :9110</span></footer>
     </div>
+    <dialog id="geometry-editor" aria-labelledby="geometry-title">
+      <form id="geometry-form">
+        <h2 id="geometry-title">编辑要素几何</h2>
+        <p id="geometry-target"></p>
+        <label for="geometry-input">GeoJSON 几何 · WGS84 经纬度</label>
+        <textarea id="geometry-input" rows="9" required spellcheck="false" aria-describedby="geometry-help"></textarea>
+        <p id="geometry-help">仅替换几何，保留要素 ID 和属性。经度在前、纬度在后。</p>
+        <label class="dimension-toggle"><input type="checkbox" id="geometry-dimensions">允许移除原有 Z / M 维度</label>
+        <p id="geometry-error" role="alert"></p>
+        <footer>
+          <button type="button" id="geometry-reload" hidden>读取最新版本</button>
+          <button type="button" id="geometry-cancel">取消</button>
+          <button type="submit" id="geometry-save">保存几何</button>
+        </footer>
+      </form>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
