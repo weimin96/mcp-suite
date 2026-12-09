@@ -1,0 +1,7 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {"type":"Feature","id":"west","properties":{"code":"west"},"geometry":{"type":"Polygon","coordinates":[[[-31.016,11.993],[-31,11.993],[-31,12.007],[-31.016,12.007],[-31.016,11.993]]]}},
+    {"type":"Feature","id":"east","properties":{"code":"east"},"geometry":{"type":"Polygon","coordinates":[[[-31,11.993],[-30.984,11.993],[-30.984,12.007],[-31,12.007],[-31,11.993]]]}}
+  ]
+}
