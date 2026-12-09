@@ -278,6 +278,16 @@ splats, arbitrary primitives and batch-created entities; remote model asset
 mirroring; cross-process multiwriter conflict tests; and upstream Run-event
 integration.
 
+## Stage 10 Runtime instance ownership
+
+The CLI, Viewer HTTP/WebSocket listener, and dedicated MCP listener assemble around one `createRuntimeApp` instance. Each instance snapshots its network configuration and owns the request scope, tool handlers, grant and ticket issuer, browser gateway, persisted map sessions and assets, heartbeat, and counters. Both local listener ports use its one trusted MCP ingress. The SDK still negotiates MCP HTTP and stdio as before, and operator relay still forwards commands to a running Runtime.
+
+The connection gateway owns which socket may settle an operation. The map session manager owns persisted scene intent. The scene HTTP adapter receives the owning application's state for drawing, checkpoint, asset, and export requests. The Viewer continues to own transient rendering. Compatibility entrypoints construct an instance when called, and a standalone HTTP listener drains and flushes that instance on close.
+
+An application becomes available after storage hydration. Shutdown stops ingress and transport before flushing and releasing storage. Two embedded instances with independent storage can run on separate ports. One process rejects two applications targeting the same canonical file directory, even if one configuration uses a path alias. Cross-process file mode still requires one writer per directory. Redis uses the existing namespace lease and atomic write fence. The storage formats and keys remain compatible with existing data.
+
+The instance regression opens two real HTTP and WebSocket listeners with equal logical session IDs. It checks that both sockets are online, one listener cannot read the other's asset, and shutting down one listener leaves the other available. The compiled restart script covers checkpoint lineage, an earlier immutable asset, fork recovery, and idempotent Run completion. The Chromium smoke covers independent legacy and managed viewers, local XYZ/TMS tile requests, durable entity changes and export, and restoration in a fresh browser.
+
 ## Evidence and migration gates
 
 | Stage | Evidence at baseline | Change and gate |

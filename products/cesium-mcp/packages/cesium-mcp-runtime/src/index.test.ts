@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import { z } from 'zod'
 import { createServer } from 'node:http'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { WebSocket } from 'ws'
-import { createRuntimeHttpServer, isViewerRequest } from './index.js'
+import { createRuntimeApp, createRuntimeHttpServer, isViewerRequest } from './index.js'
 import { createNetworkPolicy } from './network-policy.js'
 
 describe('HTTP route matching logic', () => {
@@ -38,25 +41,79 @@ describe('HTTP route matching logic', () => {
 })
 
 describe('Runtime HTTP server lifecycle', () => {
-  it('fails fast instead of silently sharing process-global Runtime state across servers', async () => {
+  it('keeps two Runtime listeners independent even when their Viewer session IDs match', async () => {
     const first = createRuntimeHttpServer(createNetworkPolicy({}))
-    await new Promise<void>(resolve => first.listen(0, '127.0.0.1', resolve))
-
-    expect(() => createRuntimeHttpServer(createNetworkPolicy({})))
-      .toThrow('createRuntimeHttpServer is process-singleton')
-
-    await new Promise<void>((resolve, reject) => {
-      first.close(error => error ? reject(error) : resolve())
-    })
-
     const second = createRuntimeHttpServer(createNetworkPolicy({}))
-    await new Promise<void>(resolve => second.listen(0, '127.0.0.1', resolve))
-    await new Promise<void>((resolve, reject) => {
-      second.close(error => error ? reject(error) : resolve())
-    })
+    const sockets: WebSocket[] = []
+    const listen = async (server: typeof first) => {
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('Could not resolve test port')
+      return 'http://127.0.0.1:' + address.port
+    }
+    const connect = async (origin: string) => {
+      const socket = new WebSocket(origin.replace('http:', 'ws:') + '/?session=shared-name', ['cesium-mcp'])
+      sockets.push(socket)
+      socket.on('message', raw => {
+        const message = JSON.parse(raw.toString())
+        if (message.id && message.method) socket.send(JSON.stringify({ id: message.id, result: { success: true } }))
+      })
+      await new Promise<void>((resolve, reject) => {
+        socket.once('open', resolve)
+        socket.once('error', reject)
+      })
+      return socket
+    }
+    try {
+      const [a, b] = await Promise.all([listen(first), listen(second)])
+      const source = await connect(a)
+      const status = async (origin: string) => (await fetch(origin + '/api/status')).json()
+      expect((await status(a)).sessions).toEqual(['shared-name'])
+      expect((await status(b)).sessions).toEqual([])
+      const other = await connect(b)
+      expect((await status(b)).sessions).toEqual(['shared-name'])
+      expect(source.readyState).toBe(WebSocket.OPEN)
+
+      const url = '/api/sessions/shared-name/drawings?session=shared-name'
+      const created = await fetch(a + url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestId: 'isolated-drawing', name: 'first', geometry: { type: 'Point', coordinates: [113, 22] } }),
+      })
+      expect(created.status).toBe(201)
+      const { assetId } = await created.json()
+      const asset = '/api/assets/' + assetId + '/data.geojson?session=shared-name'
+      expect((await fetch(a + asset)).status).toBe(200)
+      expect((await fetch(b + asset)).status).toBe(404)
+
+      const stopped = new Promise<number>(resolve => source.once('close', resolve))
+      await new Promise<void>((resolve, reject) => first.close(error => error ? reject(error) : resolve()))
+      expect(await stopped).toBe(1001)
+      expect(other.readyState).toBe(WebSocket.OPEN)
+      expect((await status(b)).sessions).toEqual(['shared-name'])
+    } finally {
+      for (const socket of sockets) socket.terminate()
+      await Promise.all([first, second].map(server =>
+        new Promise<void>(resolve => server.close(() => resolve()))))
+    }
   })
 
-  it('releases the singleton reservation after a bind failure so port fallback can continue', async () => {
+  it('allows only one embedded Runtime to own a file directory and releases it after flush', async () => {
+    const state = await mkdtemp(join(tmpdir(), 'cesium-instance-owner-'))
+    const options = { env: { CESIUM_STATE_DIR: state } }
+    const first = createRuntimeApp(options)
+    try {
+      expect(() => createRuntimeApp(options)).toThrow('Another Runtime owns this CESIUM_STATE_DIR')
+      await first.stop()
+      const replacement = createRuntimeApp(options)
+      await replacement.stop()
+    } finally {
+      await first.stop()
+      await rm(state, { recursive: true, force: true })
+    }
+  })
+
+  it('lets another Runtime bind after a listener fails to open', async () => {
     const blocker = createServer()
     await new Promise<void>(resolve => blocker.listen(0, '127.0.0.1', resolve))
     const address = blocker.address()

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 import { get } from 'node:http'
-import { createRuntimeHttpServer } from './index.js'
+import { createRuntimeApp, createRuntimeHttpServer } from './index.js'
 import { createNetworkPolicy } from './network-policy.js'
 
 describe('HTTP and WebSocket access control', () => {
@@ -93,9 +93,11 @@ describe('HTTP and WebSocket access control', () => {
   })
 
   it('redirects direct Viewer requests to the Vite dev origin and allows Vite to fetch the upstream HTML', async () => {
-    const previous = process.env.CESIUM_VIEWER_DEV_ORIGIN
-    process.env.CESIUM_VIEWER_DEV_ORIGIN = 'http://127.0.0.1:5174'
+    const app = createRuntimeApp({ env: { CESIUM_VIEWER_DEV_ORIGIN: 'http://127.0.0.1:5174' } })
+    const viewer = app.createHttpServer()
     try {
+      await new Promise<void>(resolve => viewer.listen(0, '127.0.0.1', resolve))
+      const baseUrl = 'http://127.0.0.1:' + (viewer.address() as { port: number }).port
       const redirect = await fetch(baseUrl + '/?session=dev-thread', { redirect: 'manual' })
       expect(redirect.status).toBe(307)
       expect(redirect.headers.get('location')).toBe('http://127.0.0.1:5174/?session=dev-thread')
@@ -107,8 +109,7 @@ describe('HTTP and WebSocket access control', () => {
       expect(upstream.status).toBe(200)
       expect(await upstream.text()).toContain('Cesium MCP')
     } finally {
-      if (previous === undefined) delete process.env.CESIUM_VIEWER_DEV_ORIGIN
-      else process.env.CESIUM_VIEWER_DEV_ORIGIN = previous
+      await app.stop()
     }
   })
 

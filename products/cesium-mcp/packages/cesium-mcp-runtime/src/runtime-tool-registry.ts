@@ -1,4 +1,3 @@
-import { controlContext } from './map-control.js'
 import { isControlSessionId } from '@mcp-suite/map-connection/server'
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server'
 import { McpServer } from '@modelcontextprotocol/server'
@@ -30,17 +29,16 @@ import { MAP_SESSION_ID_PATTERN } from './map-session-id.js'
 export const TOOLSETS: Readonly<Record<string, readonly string[]>> = cesiumRuntimeToolsets
 export const TOOLSET_DESCRIPTIONS: Readonly<Record<string, string>> = cesiumRuntimeToolsetDescriptions
 
-const DEFAULT_TOOLSETS = ['deerflow']
-const configuredToolsetsEnv = process.env.CESIUM_TOOLSETS?.trim()
-export const allToolsetsMode = configuredToolsetsEnv === 'all'
-
-export const configuredToolsets = new Set<string>(
-  allToolsetsMode
+export function readToolsets(value: string | undefined) {
+  const configured = value?.trim()
+  const all = configured === 'all'
+  const sets = all
     ? Object.keys(TOOLSETS)
-    : configuredToolsetsEnv
-      ? configuredToolsetsEnv.split(',').map(value => value.trim()).filter(value => value in TOOLSETS)
-      : DEFAULT_TOOLSETS,
-)
+    : configured
+      ? configured.split(',').map(name => name.trim()).filter(name => name in TOOLSETS)
+      : ['deerflow']
+  return { all, sets: new Set(sets) }
+}
 
 export const toolToToolset = new Map<string, string>()
 for (const [setName, tools] of Object.entries(TOOLSETS)) {
@@ -117,6 +115,7 @@ export interface StoredToolDefinition {
   description: string
   inputSchema: StandardSchemaWithJSON
   boundInputSchema: StandardSchemaWithJSON
+  inputJsonSchema: JsonSchema
   outputSchema?: StandardSchemaWithJSON
   outputJsonSchema?: JsonSchema
   annotations: ToolAnnotations
@@ -128,10 +127,6 @@ export interface RuntimeToolState {
   enabledSets: Set<string>
   enabledTools: Set<string>
 }
-
-export const toolDefs = new Map<string, StoredToolDefinition>()
-export const toolJsonSchemas = new Map<string, JsonSchema>()
-export const localeKey = normalizeCesiumToolLocale(process.env.CESIUM_LOCALE)
 
 export function applyToolDef(
   server: McpServer,
@@ -180,131 +175,141 @@ function localizeToolSchema(
   }
 }
 
-function withBrowserSessionSchema(
-  schema: JsonSchema,
-  parameterDescriptions: Readonly<Record<string, string>> = {},
-): JsonSchema {
-  const localizedSchema = localizeToolSchema(schema, parameterDescriptions)
-  return {
-    ...localizedSchema,
-    properties: {
-      ...(localizedSchema.properties as Record<string, JsonSchema> | undefined),
-      sessionId: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 256,
-        pattern: MAP_SESSION_ID_PATTERN.source,
-        description: localeKey === 'zh-CN'
-          ? '目标浏览器 session ID（多浏览器路由，可选）'
-          : 'Target browser session ID for multi-browser routing (optional)',
-      },
-    },
-  }
-}
-
 type LegacyToolHandler<Shape extends z.ZodRawShape> = (
   params: z.infer<z.ZodObject<Shape>>,
 ) => Promise<CallToolResult>
 
-export function registerTool<Shape extends z.ZodRawShape>(
-  name: string,
-  description: string,
-  inputShape: Shape,
-  annotations: ToolAnnotations,
-  handler: LegacyToolHandler<Shape>,
-): void {
-  let inputSchema: StandardSchemaWithJSON
-  let boundInputSchema: StandardSchemaWithJSON
-  let outputSchema: StandardSchemaWithJSON | undefined
-  let outputJsonSchema: JsonSchema | undefined
-  let jsonSchema: JsonSchema
+/** Tool handlers capture one Runtime's state, while manifest metadata is shared. */
+export function createRuntimeToolRegistry(locale: string | undefined, trustedSession: () => string | undefined) {
+  const toolDefs = new Map<string, StoredToolDefinition>()
+  const localeKey = normalizeCesiumToolLocale(locale)
 
-  const metadata = getCesiumRuntimeToolMetadata(name, localeKey)
-  if (metadata) {
-    description = metadata.description
-    annotations = metadata.annotations
-    const boundJsonSchema = localizeToolSchema(
-      metadata.inputSchema,
-      metadata.parameterDescriptions,
-    )
-    jsonSchema = withBrowserSessionSchema(
-      metadata.inputSchema,
-      metadata.parameterDescriptions,
-    )
-    inputSchema = createMcpInputSchema(jsonSchema)
-    boundInputSchema = createMcpInputSchemaWithAdvertisedSchema(
-      inputSchema,
-      boundJsonSchema,
-    )
-    outputJsonSchema = name === 'screenshot' ? undefined : metadata.outputSchema
-    outputSchema = name === 'screenshot' ? undefined : createMcpOutputSchema(metadata.outputSchema)
-  } else {
-    const boundSchema = z.object(inputShape)
-    const schema = z.object({
-      ...inputShape,
-      sessionId: z.string().regex(MAP_SESSION_ID_PATTERN).optional().describe(
-        localeKey === 'zh-CN'
-          ? '目标浏览器 session ID（多浏览器路由，可选）'
-          : 'Target browser session ID for multi-browser routing (optional)',
-      ),
-    })
-    jsonSchema = z.toJSONSchema(schema) as JsonSchema
-    inputSchema = schema
-    boundInputSchema = createMcpInputSchemaWithAdvertisedSchema(
-      schema,
-      z.toJSONSchema(boundSchema) as JsonSchema,
-    )
-  }
-
-  toolJsonSchemas.set(name, jsonSchema)
-  const invoke = handler as unknown as (
-    params: Record<string, unknown>,
-  ) => Promise<CallToolResult>
-  const normalizedInvoke = metadata
-    ? async (params: Record<string, unknown>) => attachStructuredContent(await invoke(params))
-    : async (params: Record<string, unknown>) => markToolResultError(await invoke(params))
-
-  toolDefs.set(name, {
-    name,
-    description,
-    inputSchema,
-    boundInputSchema,
-    outputSchema,
-    outputJsonSchema,
-    annotations,
-    // Explicit tool arguments come from untrusted callers on both stdio and HTTP.
-    // Internal recovery dispatch uses invoke directly with a previously resolved session.
-    handler: (async (params: Record<string, unknown>) => {
-      if (isControlSessionId(params?.sessionId) && controlContext.getStore()?.sessionId !== params.sessionId) {
-        throw new Error('Reserved browser session')
-      }
-      return normalizedInvoke(params)
-    }) as unknown as AnyToolHandler,
-    invoke: normalizedInvoke,
-  })
-}
-
-export function registerSharedBrowserForwarders(
-  sendToBrowser: (action: string, params: Record<string, unknown>) => Promise<unknown>,
-): void {
-  for (const name of cesiumRuntimeForwardedToolNames) {
-    registerTool(
-      name,
-      '',
-      {},
-      {},
-      async params => {
-        const result = await sendToBrowser(name, params)
-        return {
-          content: [{
-            type: 'text' as const,
-            text: JSON.stringify(result ?? { success: true }),
-          }],
-        }
+  function withBrowserSessionSchema(
+    schema: JsonSchema,
+    parameterDescriptions: Readonly<Record<string, string>> = {},
+  ): JsonSchema {
+    const localizedSchema = localizeToolSchema(schema, parameterDescriptions)
+    return {
+      ...localizedSchema,
+      properties: {
+        ...(localizedSchema.properties as Record<string, JsonSchema> | undefined),
+        sessionId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 256,
+          pattern: MAP_SESSION_ID_PATTERN.source,
+          description: localeKey === 'zh-CN'
+            ? '目标浏览器 session ID（多浏览器路由，可选）'
+            : 'Target browser session ID for multi-browser routing (optional)',
+        },
       },
-    )
+    }
   }
+
+  function registerTool<Shape extends z.ZodRawShape>(
+    name: string,
+    description: string,
+    inputShape: Shape,
+    annotations: ToolAnnotations,
+    handler: LegacyToolHandler<Shape>,
+  ): void {
+    let inputSchema: StandardSchemaWithJSON
+    let boundInputSchema: StandardSchemaWithJSON
+    let outputSchema: StandardSchemaWithJSON | undefined
+    let outputJsonSchema: JsonSchema | undefined
+    let jsonSchema: JsonSchema
+
+    const metadata = getCesiumRuntimeToolMetadata(name, localeKey)
+    if (metadata) {
+      description = metadata.description
+      annotations = metadata.annotations
+      const boundJsonSchema = localizeToolSchema(
+        metadata.inputSchema,
+        metadata.parameterDescriptions,
+      )
+      jsonSchema = withBrowserSessionSchema(
+        metadata.inputSchema,
+        metadata.parameterDescriptions,
+      )
+      inputSchema = createMcpInputSchema(jsonSchema)
+      boundInputSchema = createMcpInputSchemaWithAdvertisedSchema(
+        inputSchema,
+        boundJsonSchema,
+      )
+      outputJsonSchema = name === 'screenshot' ? undefined : metadata.outputSchema
+      outputSchema = name === 'screenshot' ? undefined : createMcpOutputSchema(metadata.outputSchema)
+    } else {
+      const boundSchema = z.object(inputShape)
+      const schema = z.object({
+        ...inputShape,
+        sessionId: z.string().regex(MAP_SESSION_ID_PATTERN).optional().describe(
+          localeKey === 'zh-CN'
+            ? '目标浏览器 session ID（多浏览器路由，可选）'
+            : 'Target browser session ID for multi-browser routing (optional)',
+        ),
+      })
+      jsonSchema = z.toJSONSchema(schema) as JsonSchema
+      inputSchema = schema
+      boundInputSchema = createMcpInputSchemaWithAdvertisedSchema(
+        schema,
+        z.toJSONSchema(boundSchema) as JsonSchema,
+      )
+    }
+
+    const invoke = handler as unknown as (
+      params: Record<string, unknown>,
+    ) => Promise<CallToolResult>
+    const normalizedInvoke = metadata
+      ? async (params: Record<string, unknown>) => attachStructuredContent(await invoke(params))
+      : async (params: Record<string, unknown>) => markToolResultError(await invoke(params))
+
+    toolDefs.set(name, {
+      name,
+      description,
+      inputSchema,
+      boundInputSchema,
+      inputJsonSchema: jsonSchema,
+      outputSchema,
+      outputJsonSchema,
+      annotations,
+      // Explicit tool arguments come from untrusted callers on both stdio and HTTP.
+      // Internal recovery dispatch uses invoke directly with a previously resolved session.
+      handler: (async (params: Record<string, unknown>) => {
+        if (isControlSessionId(params?.sessionId) && trustedSession() !== params.sessionId) {
+          throw new Error('Reserved browser session')
+        }
+        return normalizedInvoke(params)
+      }) as unknown as AnyToolHandler,
+      invoke: normalizedInvoke,
+    })
+  }
+
+  function registerSharedBrowserForwarders(
+    sendToBrowser: (action: string, params: Record<string, unknown>) => Promise<unknown>,
+  ): void {
+    for (const name of cesiumRuntimeForwardedToolNames) {
+      registerTool(
+        name,
+        '',
+        {},
+        {},
+        async params => {
+          const result = await sendToBrowser(name, params)
+          return {
+            content: [{
+              type: 'text' as const,
+              text: JSON.stringify(result ?? { success: true }),
+            }],
+          }
+        },
+      )
+    }
+  }
+
+  return { toolDefs, localeKey, registerTool, registerSharedBrowserForwarders }
 }
+
+export type RuntimeToolRegistry = ReturnType<typeof createRuntimeToolRegistry>
 
 export function createToolState(toolsets: Iterable<string>): RuntimeToolState {
   const enabledSets = new Set(toolsets)
@@ -315,11 +320,10 @@ export function createToolState(toolsets: Iterable<string>): RuntimeToolState {
   return { enabledSets, enabledTools }
 }
 
-export const configuredState = createToolState(configuredToolsets)
-
 export function enableToolset(
   server: McpServer,
   state: RuntimeToolState,
+  toolDefs: ReadonlyMap<string, StoredToolDefinition>,
   setName: string,
   boundSession = false,
 ): string[] {

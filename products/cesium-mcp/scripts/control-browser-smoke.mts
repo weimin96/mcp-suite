@@ -18,8 +18,7 @@ const executable = process.env.CESIUM_CHROME_PATH || (process.platform === 'darw
 for (const key of Object.keys(process.env)) {
   if (/^(CESIUM_|REDIS_|MCP_|DEFAULT_SESSION_ID$)/.test(key)) delete process.env[key]
 }
-const { createRuntimeHttpServer } = await import('../packages/cesium-mcp-runtime/src/index.js')
-const { createNetworkPolicy } = await import('../packages/cesium-mcp-runtime/src/network-policy.js')
+const { createRuntimeApp } = await import('../packages/cesium-mcp-runtime/src/index.js')
 const servers: Server[] = []
 async function listen(server: Server) {
   servers.push(server)
@@ -57,9 +56,7 @@ try {
     }
     res.end(JSON.stringify({spaceId:'aaaaaaaa-1234-4123-b123-0123456789ab'}))
   }))
-  const runtime = await listen(createRuntimeHttpServer(createNetworkPolicy({
-    CESIUM_AUTH_TOKEN:service, MCP_CONTROL_URL:control, MCP_CONTROL_ADAPTER_TOKEN:adapter,
-  })))
+  let runtime = ''
   const version = '2026-07-28'
   async function rpc(token:string, name:string, args:Record<string,unknown> = {}) {
     const resource = name === 'ui://cesium/viewer', method = resource ? 'resources/read' : 'tools/call'
@@ -112,7 +109,11 @@ try {
     } catch {if (!res.headersSent) res.writeHead(404);res.end()}
   }))
   catalogOrigin = preview
-  process.env.CESIUM_MCP_PUBLIC_ORIGIN = preview
+  const app = createRuntimeApp({ env: {
+    CESIUM_AUTH_TOKEN:service, MCP_CONTROL_URL:control, MCP_CONTROL_ADAPTER_TOKEN:adapter,
+    CESIUM_MCP_PUBLIC_ORIGIN:preview,
+  } })
+  runtime = await listen(app.createHttpServer({}, true))
   async function openViewers() {
     for (const [name, token] of [['legacy',service],['central',key]]) {
       const html = (await rpc(token!, 'ui://cesium/viewer')).contents[0].text as string

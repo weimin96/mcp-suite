@@ -40,8 +40,8 @@ export function createRuntimeMcpServer(version: string): McpServer {
   })
 }
 
-export function resolveCesiumMcpAppRuntimeOrigin(runtimeHttpPort: number): string {
-  const configured = process.env.CESIUM_MCP_PUBLIC_ORIGIN?.trim()
+export function resolveCesiumMcpAppRuntimeOrigin(runtimeHttpPort: number, env: NodeJS.ProcessEnv): string {
+  const configured = env.CESIUM_MCP_PUBLIC_ORIGIN?.trim()
   const candidate = configured || `http://localhost:${runtimeHttpPort}`
   const parsed = new URL(candidate)
   if (!['http:', 'https:'].includes(parsed.protocol)) {
@@ -50,9 +50,9 @@ export function resolveCesiumMcpAppRuntimeOrigin(runtimeHttpPort: number): strin
   return parsed.origin
 }
 
-export function resolveCesiumMcpAppViewerOrigin(runtimeHttpPort: number): string {
-  const configured = process.env.CESIUM_VIEWER_DEV_ORIGIN?.trim()
-  if (!configured) return resolveCesiumMcpAppRuntimeOrigin(runtimeHttpPort)
+export function resolveCesiumMcpAppViewerOrigin(runtimeHttpPort: number, env: NodeJS.ProcessEnv): string {
+  const configured = env.CESIUM_VIEWER_DEV_ORIGIN?.trim()
+  if (!configured) return resolveCesiumMcpAppRuntimeOrigin(runtimeHttpPort, env)
   const parsed = new URL(configured)
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new Error('CESIUM_VIEWER_DEV_ORIGIN must use http or https')
