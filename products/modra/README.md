@@ -150,7 +150,8 @@ curl -X POST http://127.0.0.1:3211/api/admin/keys \
 | `model_group_create` / `model_group_move` / `model_group_remove` | 分组、整体平移与解除分组 |
 | `model_preview` | 批量建模预览（不落盘） |
 | `model_commit` | 将预览或命令原子提交到新版本 |
-| `model_export` | 导出并返回模型下载路径 |
+| `model_export` | 导出当前模型；链接有版本守卫，编辑后下载返回 409 |
+| `model_version_export` | 导出指定已保存版本的完整模型，不恢复、不创建版本。传入 `projectId, source: v1/v2, revision, format: glb/obj/stl`，返回需要原项目访问权限的下载路径 |
 | `project_history` | 查看已保存版本 |
 | `project_undo` / `project_redo` | 带版本校验的持久撤销、重做 |
 
@@ -347,6 +348,8 @@ Web 编辑器的布尔操作遵循相同的预览与提交协议。取消预览�
 `towerLayers` 按七个键管理：`columns`、`braces`、`rings`、`core`、`floors`、`facade`、`antenna`。每项为 `{visible, color, opacity}`。`model_update_object` 可更新此结构；`model_inspect` 返回每个构件的可见状态、颜色、透明度和三角面数量。老项目没有 `towerLayers` 字段时自动使用内置默认值，保留原参数文档的兼容性。
 
 单独导出示例：`GET /api/projects/{id}/export?format=glb&objectId={towerObjectId}&component=facade`。MCP `model_export` 也支持同时指定 `objectId` 和 `component`。GLB 会保留构件名称、颜色和透明度；STL/OBJ 不具备同等的材质透明度表示能力。
+
+**历史版本导出**：在 v1 项目或原生实例的版本历史行点击下载图标即可导出该版 GLB，不必先恢复、也不会增加版本。需要 OBJ/STL 时调用 `model_version_export` 并使用返回的 `downloadPath`。即使切换 v1/v2 主格式，链接也只读取指定存储中的快照。原生分支删除后链接不再有效；重建的同号版本如果内容不同，旧链接返回 409。下载仍需原项目权限，链接本身不是授权凭证。
 
 导出单层楼板：`GET /api/projects/{id}/export?format=glb&objectId={towerObjectId}&component=floors&floor=12`。不传 `floor` 时仍导出整组楼层板。GLB 的节点 `extras.floor` 会保留楼层号；STL/OBJ 只保留网格。
 

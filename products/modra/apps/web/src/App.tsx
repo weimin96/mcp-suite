@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import {
   cantonTowerDefaults,createObject,createTowerFromTemplate,placeNewObject,
-  towerLayerDefaults,towerLayerKinds,towerLayerNames,towerTemplates,
+  towerLayerDefaults,towerLayerKinds,towerLayerNames,towerTemplates,versionExportPath,
   type FeatureGraph,type GeometryStatus,type MeshResult,type ModelCommand,type ModelObject,type PrimitiveKind,type Project,
   type TowerFloorOverride,type TowerLayerKind,type TowerLayerStyle,type TowerParams,type TowerTemplateId,
   type VersionSummary
@@ -1023,6 +1023,8 @@ export function App(){
             <div className="version-details"><strong>{v.source==='mcp'?'MCP 更新':v.source==='restore'?'版本恢复':v.source==='undo'?'撤销':v.source==='redo'?'重做':v.source==='create'?'项目创建':'手动编辑'}</strong>
               <span>{new Date(v.updatedAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} · {v.objectCount} 个对象</span>
             </div>
+            {project&&<a className="icon-button" download title={`导出 v${v.revision} GLB`} aria-label={`导出 v${v.revision} GLB`}
+              href={versionExportPath(project.id,v.revision,'glb',{source:'v1'})}><Download size={15}/></a>}
             {v.revision!==project?.revision&&<IconButton label={`恢复到 v${v.revision}`} onClick={()=>void restore(v.revision)} disabled={busy}><RotateCcw size={15}/></IconButton>}
           </div>)}
         </div>}

@@ -142,16 +142,16 @@ export class NativeInstanceRepository extends ProjectRepository{
     target.document.metadata.createdAt=current.document.metadata.createdAt;
     return this.commit(id,expectedRevision,target,direction,history);
   }
-  history(id:string,offset=0,limit=50):{total:number;items:InstanceVersion[]}{
+  history(id:string,offset=0,limit=50):{total:number;items:IndexedVersion[]}{
     const head=this.read(id);
     const total=head.document.metadata.revision;
     if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||
       limit<1||limit>100)throw new Error('历史分页参数无效');
-    const items:InstanceVersion[]=[];
+    const items:IndexedVersion[]=[];
     for(let revision=total-offset;revision>0&&items.length<limit;revision--){
       const file=this.metadata(id,revision);
       if(!existsSync(file))throw new Error('分支历史元数据缺失：'+revision);
-      const {sha256:_,...metadata}=JSON.parse(
+      const metadata=JSON.parse(
         readFileSync(file,'utf8')) as IndexedVersion;
       if(metadata.revision!==revision)throw new Error('分支历史元数据损坏');
       items.push(metadata);

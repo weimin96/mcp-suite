@@ -452,6 +452,33 @@ export class ModraService {
     if(!rendered.quality.valid)throw new Error('导出失败：模型拓扑质量不符合要求');
     return exportMesh(rendered.mesh,format,selected);
   }
+  // Read a committed snapshot in the requested store, never through the active
+  // primary pointer. A dropped/recreated native fork may reuse revision numbers.
+  private exportSnapshot(id:string,source:'v1'|'v2',revision:number){
+    const native=source==='v2'?this.instanceRepo.readVersion(id,revision):undefined;
+    const project=native?this.nativeAsProject(native):this.repo.getVersion(id,revision);
+    if(project.id!==id||project.revision!==revision)throw new Error('历史快照与指定项目或版本不符');
+    const digest=createHash('sha256').update(JSON.stringify(native??project)).digest('hex');
+    return {native,project,digest};
+  }
+  private historicalMesh({native,project}:ReturnType<ModraService['exportSnapshot']>){
+    this.checkEstimatedComplexity(project);
+    // Do not call render(project): it also publishes latest-rebuild diagnostics.
+    const result=native?(this.nativeTemplates.render(native)??this.instanceCache.render(project)):
+      this.meshCache.render(project);
+    if(!result.quality.valid)throw new Error('历史版本导出失败：模型拓扑质量不符合要求');
+    return result.mesh;
+  }
+  describeVersionExport(id:string,source:'v1'|'v2',revision:number){
+    const snapshot=this.exportSnapshot(id,source,revision);
+    this.historicalMesh(snapshot);
+    return {projectId:id,source,revision,digest:snapshot.digest};
+  }
+  exportVersion(id:string,source:'v1'|'v2',revision:number,format:'glb'|'obj'|'stl',expectedDigest?:string){
+    const snapshot=this.exportSnapshot(id,source,revision);
+    if(expectedDigest!==undefined&&expectedDigest!==snapshot.digest)return null;
+    return exportMesh(this.historicalMesh(snapshot),format);
+  }
   inspect(id:string){
     const project=this.get(id);
     const mesh=this.mesh(id);

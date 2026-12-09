@@ -5,7 +5,7 @@ import type {Request,Response} from 'express';
 import {z} from 'zod';
 import {
   booleanOperations,createObject,createTowerFromTemplate,placeNewObject,
-  primitiveKinds,towerLayerKinds,towerTemplateIds,towerTemplates
+  primitiveKinds,towerLayerKinds,towerTemplateIds,towerTemplates,versionExportPath
 } from '@modra/shared';
 import {commandSchema,objectSchema,towerFloorOverridesSchema,towerLayersSchema,towerSchema} from './domain.js';
 import type {RemoteModraService} from './remote-service.js';
@@ -386,6 +386,12 @@ export function mcpServer(service:RemoteModraService,monitor?:RuntimeMonitor){
     if(floor!==undefined)query.set('floor',String(floor));
     query.set('revision',String(p.revision));
     return {projectId,revision:p.revision,format,downloadPath:`/api/projects/${projectId}/export?${query}`};
+  });
+  tool('model_version_export','只读导出指定历史版本的完整模型，不恢复项目。v1 为旧版历史，v2 为原生实例分支历史；同一版本号可以指向不同模型。',{
+    projectId,source:z.enum(['v1','v2']),revision:z.number().int().positive().describe('要导出的已保存版本号，不是当前版本号'),format:z.enum(['glb','obj','stl'])
+  },async({projectId,source,revision,format})=>{
+    const snapshot=await service.describeVersionExport(projectId,source,revision);
+    return {...snapshot,format,downloadPath:versionExportPath(projectId,revision,format,{source,digest:snapshot.digest})};
   });
   tool('project_history','读取已保存的模型版本历史',{projectId},
     ({projectId})=>service.versions(projectId));

@@ -643,3 +643,11 @@ export function placeNewObject(object:ModelObject,index:number):ModelObject{
 }
 
 export {encodeMeshBinary,decodeMeshBinary} from './mesh-codec.js';
+
+/** A native fork can be replaced: its links always carry the snapshot digest. */
+export function versionExportPath(projectId:string,revision:number,format:'glb'|'obj'|'stl',
+  store:{source:'v1';digest?:string}|{source:'v2';digest:string}){
+  const query=new URLSearchParams({source:store.source,format});
+  if(store.digest)query.set('digest',store.digest);
+  return `/api/projects/${encodeURIComponent(projectId)}/versions/${revision}/export?${query}`;
+}
