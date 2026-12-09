@@ -9,6 +9,7 @@ import {
 import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
 import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import type { MapCommandBroker } from './command-broker.js'
+import {registerEditReviewTools} from '../../../packages/local-review/src/tools.js'
 
 const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   ...featureWorkflowDescriptions,
@@ -158,6 +159,7 @@ export function createMapMcpServer(
     })
   }
 
+  if(broker.durable)registerEditReviewTools(server,sessionId,broker)
   if (broker.durable) for (const direction of ['undo','redo'] as const) {
     server.registerTool(direction + '_map_edit', {
       description: `${direction === 'undo' ? 'Undo' : 'Redo'} one committed content edit in this session, even if the Viewer is offline. Use get_runtime_status for expectedRevision. To safely retry, reuse the same operationId and expectedRevision.`,
