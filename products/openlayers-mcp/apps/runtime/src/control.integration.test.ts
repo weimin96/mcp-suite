@@ -150,6 +150,13 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     const [sa,sb] = await Promise.all([openViewer(a,'A'),openViewer(b,'B')])
     const readMap = async (key:string) => (await result('?sessionId=same',key,'tools/call',{ name:'get_map_state',arguments:{} })).structuredContent
     expect(await Promise.all([readMap(keyA),readMap(keyB)])).toEqual([{label:'A',action:'get_map_state'},{label:'B',action:'get_map_state'}])
+    // Identical layer and external session IDs in two customer spaces must go to distinct Viewers.
+    const exportMap = async (key: string) => (await result('?sessionId=same',key,'tools/call',{
+      name:'export_layer_geojson',arguments:{id:'same-layer'},
+    })).structuredContent
+    expect(await Promise.all([exportMap(keyA),exportMap(keyB)])).toEqual([
+      {label:'A',action:'export_layer_geojson'}, {label:'B',action:'export_layer_geojson'},
+    ])
     expect(await (await status(serviceKey)).json()).toEqual({product:'openlayers',viewerConnected:2,viewerReady:2})
     const publicHealth = await (await fetch(runtime.origin + '/health')).text()
     expect(publicHealth).not.toContain(a.session)

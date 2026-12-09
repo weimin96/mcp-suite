@@ -1,3 +1,5 @@
+import Collection from 'ol/Collection.js'
+import { MCP_EXPORT_BYTES, propertiesOf, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
 import OlMap from 'ol/Map.js'
 import View from 'ol/View.js'
 import Feature from 'ol/Feature.js'
@@ -124,8 +126,7 @@ export class OpenLayersMapAdapter {
       interaction.on('select', event => {
         const feature = event.selected[0]
         if (!feature) return
-        const properties = { ...feature.getProperties() }
-        delete properties.geometry
+        const properties = propertiesOf(feature as Feature<Geometry>)
         const managed = [...this.managedLayers.entries()].find(([, entry]) =>
           entry.layer.getSource()?.getFeatures().includes(feature as Feature<Geometry>),
         )
@@ -193,7 +194,7 @@ export class OpenLayersMapAdapter {
             layerId: drawing.summary.id,
             featureId,
             geometry: geoJsonGeometry,
-            properties: feature.getProperties(),
+            properties: propertiesOf(feature),
           },
         })
       })
@@ -226,6 +227,8 @@ export class OpenLayersMapAdapter {
         return this.addGeometryLayer('polygon', params, new Polygon(this.projectRings(params.coordinates)))
       case 'add_geojson_layer':
         return this.addGeoJsonLayer(params)
+      case 'export_layer_geojson':
+        return this.exportLayer(String(params.id), MCP_EXPORT_BYTES)
       case 'list_layers':
         return this.listLayers()
       case 'set_layer_visibility':
@@ -310,18 +313,8 @@ export class OpenLayersMapAdapter {
     const layerId = createStableId('geojson', typeof params.id === 'string' ? params.id : undefined)
     const name = typeof params.name === 'string' && params.name.trim() ? params.name.trim() : layerId
     const color = typeof params.color === 'string' ? params.color : '#2563eb'
-    const format = new GeoJSON()
-    const features = format.readFeatures(data, {
-      dataProjection: 'EPSG:4326',
-      featureProjection: 'EPSG:3857',
-    }) as Feature<Geometry>[]
-
-    features.forEach((feature, index) => {
-      if (feature.getId() === undefined) feature.setId(`${layerId}:feature:${index + 1}`)
-      feature.set('layerId', layerId, true)
-    })
-
-    const source = new VectorSource<Feature<Geometry>>({ features })
+    const features = readLayerFeatures(data, layerId)
+    const source = new VectorSource({ features: new Collection(features) })
     const layer = new VectorLayer({ source, style: makeStyle(color) })
     this.registerLayer({
       id: layerId,
@@ -386,6 +379,14 @@ export class OpenLayersMapAdapter {
     this.measurementLayer?.getSource()?.clear()
   }
 
+  exportLayer(id: string, maxBytes?: number) {
+    const managed = this.managedLayers.get(id)
+    if (!managed) throw new Error('Layer not found: ' + id)
+    const source = managed.layer.getSource()
+    if (!source) throw new Error('Layer source unavailable: ' + id)
+    return writeLayerFeatures(source.getFeatures(), maxBytes)
+  }
+
   private listLayers(): MapLayerSummary[] {
     return [...this.managedLayers.values()].map(({ summary, layer }) => ({
       ...summary,
@@ -421,8 +422,7 @@ export class OpenLayersMapAdapter {
     for (const [layerId, managed] of this.managedLayers) {
       managed.layer.getSource()?.forEachFeatureIntersectingExtent(extent, feature => {
         const geometry = feature.getGeometry()
-        const properties = { ...feature.getProperties() }
-        delete properties.geometry
+        const properties = propertiesOf(feature as Feature<Geometry>)
         matches.push({
           layerId,
           layerName: managed.summary.name,

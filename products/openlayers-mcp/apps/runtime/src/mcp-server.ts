@@ -13,6 +13,7 @@ const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   add_polyline: 'Draw a line from WGS84 longitude/latitude coordinate pairs.',
   add_polygon: 'Draw a polygon from closed WGS84 coordinate rings.',
   add_geojson_layer: 'Load a GeoJSON FeatureCollection as a managed vector layer.',
+  export_layer_geojson: 'Export one entire managed vector layer by stable ID as a WGS84 GeoJSON FeatureCollection, including hidden and off-screen features. Limited to 1 MiB; use the Viewer download for larger layers.',
   list_layers: 'List managed map layers, visibility, and feature counts.',
   set_layer_visibility: 'Show or hide a managed map layer.',
   remove_layer: 'Remove a managed map layer by its stable layer ID.',
@@ -20,7 +21,7 @@ const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   measure: 'Calculate geodesic length or area from a GeoJSON LineString or Polygon.',
 }
 
-const READ_ONLY_TOOLS = new Set<MapToolName>(['get_map_state', 'list_layers', 'select_by_area', 'measure'])
+const READ_ONLY_TOOLS = new Set<MapToolName>(['get_map_state', 'list_layers', 'export_layer_geojson', 'select_by_area', 'measure'])
 
 function resultText(value: unknown): string {
   return JSON.stringify(value, null, 2)
