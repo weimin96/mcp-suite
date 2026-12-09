@@ -1,11 +1,13 @@
 import Collection from 'ol/Collection.js'
-import { MCP_EXPORT_BYTES, propertiesOf, readFeatureGeometry, replaceFeatureGeometry, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
+import { geometryVersion, MCP_EXPORT_BYTES, propertiesOf, readFeatureGeometry, replaceFeatureGeometry, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
 import {BusinessLayers} from './business-layer.js'
 import {DefaultMapLayers} from './default-layers.js'
 import {isSpatialAnalysisTool} from '@openlayers-mcp/contracts'
-import {runSpatialAnalysis} from '@openlayers-mcp/core'
-import {executeFeatureWorkflow, selectedGeoJson} from './feature-workflow.js'
+import {assertEditableTopology,diagnoseTopology,runSpatialAnalysis} from '@openlayers-mcp/core'
+import {executeFeatureWorkflow, featureAt, selectedGeoJson} from './feature-workflow.js'
 import {installVertexEditor} from './feature-workflow-vertices.js'
+import {FeatureSnap, writeGestureGeometry} from './feature-snap.js'
+import {executeBatchAttributes} from './p6-editing.js'
 import OlMap from 'ol/Map.js'
 import View from 'ol/View.js'
 import Feature from 'ol/Feature.js'
@@ -32,7 +34,7 @@ export interface OpenLayersAdapterOptions {
 }
 
 export interface MapViewerEvent {
-  type: 'map:ready' | 'map:state' | 'map:pointer' | 'feature:edit' | 'feature:vertices' | 'feature:hint' | 'feature:box' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
+  type: 'map:ready' | 'map:state' | 'map:pointer' | 'feature:edit' | 'feature:vertices' | 'feature:hint' | 'feature:snap' | 'feature:box' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
   data?: unknown
 }
 
@@ -96,6 +98,8 @@ export class OpenLayersMapAdapter {
   private readonly managedLayers = new Map<string, ManagedLayer>()
   private readonly onEvent: ((event: MapViewerEvent) => void) | undefined
   private releaseVertexEditor?: () => void
+  private snapEnabled=true
+  private snap?:FeatureSnap
   private activeInteractions: Interaction[] = []
   private measurementLayer?: VectorLayer<VectorSource<Feature<Geometry>>>
 
@@ -136,13 +140,39 @@ export class OpenLayersMapAdapter {
 
   configureBusinessSources(value:unknown):void { this.business.configure(value) }
 
+  setVertexSnapping(enabled:boolean):void {
+    this.snapEnabled=enabled
+    this.snap?.setActive(enabled)
+    if(!enabled)this.onEvent?.({type:'feature:snap',data:false})
+  }
+
+  private createSnap():FeatureSnap {
+    const snap=new FeatureSnap(()=>[...this.managedLayers.values()].flatMap(({layer})=>{
+      const source=layer.getSource()
+      return layer.getVisible()&&layer.getOpacity()>0&&source?[source]:[]
+    }))
+    snap.setActive(this.snapEnabled)
+    snap.on('snap',()=>this.onEvent?.({type:'feature:snap',data:true}))
+    snap.on('unsnap',()=>this.onEvent?.({type:'feature:snap',data:false}))
+    this.snap=snap
+    return snap
+  }
+
+  selectionRevisions(layerId:string, ids:(string|number)[]) {
+    const source=this.managedLayers.get(layerId)?.layer.getSource()
+    if(!source)throw new Error('找不到矢量图层：'+layerId)
+    return ids.map(featureId=>({featureId,expectedRevision:geometryVersion(featureAt(source,featureId))}))
+  }
+
   setInteractionMode(mode: MapInteractionMode): void {
     this.clearInteractions()
     if (mode === 'none') return
 
     if (mode === 'vertices') {
-      this.releaseVertexEditor = installVertexEditor(this.map,makeStyle('#d97706'),data=>this.onEvent?.({type:'feature:vertices',data}),
+      const snap=this.createSnap()
+      this.releaseVertexEditor = installVertexEditor(this.map,makeStyle('#d97706'),snap,data=>this.onEvent?.({type:'feature:vertices',data}),
         data=>this.onEvent?.({type:'feature:hint',data}))
+      this.addInteraction(snap) // last added receives pointer events before Modify
       return
     }
     if (mode === 'select' || mode === 'edit-geometry') {
@@ -197,25 +227,26 @@ export class OpenLayersMapAdapter {
         ? 'Polygon'
         : 'LineString'
     const interaction = new Draw({ ...(source ? {source} : {}), type: drawType })
+    const snap=isMeasurement?undefined:this.createSnap()
     interaction.on('drawend', event => {
       const feature = event.feature as Feature<Geometry>
       const geometry = feature.getGeometry()
       if (!geometry) return
-      const format = new GeoJSON()
-      const geoJsonGeometry = format.writeGeometryObject(geometry, {
-        dataProjection: 'EPSG:4326',
-        featureProjection: 'EPSG:3857',
-      })
-
       if (isMeasurement) {
+        const geoJsonGeometry = new GeoJSON().writeGeometryObject(geometry, {
+          dataProjection:'EPSG:4326',featureProjection:'EPSG:3857',
+        })
         const result = this.measure({ geometry: geoJsonGeometry })
         this.onEvent?.({ type: 'measurement:completed', data: result })
         return
       }
 
-      this.onEvent?.({ type: 'drawing:created', data: { geometry: geoJsonGeometry } })
+      const exact=writeGestureGeometry(geometry,undefined,snap?.captured)
+      snap?.captured.clear()
+      this.onEvent?.({ type: 'drawing:created', data: { geometry: exact } })
     })
     this.addInteraction(interaction)
+    if(snap)this.addInteraction(snap)
   }
 
   zoomBy(delta: number): number {
@@ -229,6 +260,14 @@ export class OpenLayersMapAdapter {
   async execute(action: MapToolName, params: CommandParams, animate = true): Promise<unknown> {
     if(isSpatialAnalysisTool(action)) return runSpatialAnalysis(action,params,id=>this.exportLayer(id))
     switch (action) {
+      case 'query_saved_features': case 'aggregate_saved_features': case 'save_analysis_layer':
+        throw new Error('This operation requires the persistent Runtime')
+      case 'validate_feature_topology': return diagnoseTopology(params.geometry)
+      case 'preview_batch_attributes': case 'apply_batch_attributes': {
+        const source=this.managedLayers.get(String(params.layerId))?.layer.getSource()
+        if(!source)throw new Error('Vector layer not found: '+params.layerId)
+        return executeBatchAttributes(action,params,source)
+      }
       case 'list_business_sources': case 'add_business_layer': case 'move_layer': case 'set_layer_opacity': case 'set_layer_field_style':
         return this.business.execute(action,params)
       case 'get_feature': case 'query_features': case 'insert_feature': case 'delete_feature':
@@ -336,6 +375,7 @@ export class OpenLayersMapAdapter {
     const data = parseFeatureCollection({type:'FeatureCollection',features:[
       {type:'Feature',id:featureId,properties:{name},geometry},
     ]})
+    assertEditableTopology(geometry)
     const layer = this.makeVectorLayer(data, layerId, name, type, style)
     this.registerLayer({ id: layerId, name, type, visible: true, featureCount: 1 }, layer, style)
     return { layerId, featureId, featureCount: 1 }
@@ -408,6 +448,7 @@ export class OpenLayersMapAdapter {
 
   private clearInteractions(): void {
     this.releaseVertexEditor?.(); delete this.releaseVertexEditor
+    if(this.snap){delete this.snap;this.onEvent?.({type:'feature:snap',data:false})}
     for (const interaction of this.activeInteractions) this.map.removeInteraction(interaction)
     this.activeInteractions = []
     this.measurementLayer?.getSource()?.clear()
@@ -509,6 +550,7 @@ export class OpenLayersMapAdapter {
   }
 
   addDrawing(geometry: unknown): string {
+    assertEditableTopology(geometry)
     const layerId = 'ui-drawings', featureId = createStableId('feature')
     const [feature] = readLayerFeatures(parseFeatureCollection({type:'FeatureCollection',features:[
       {type:'Feature',id:featureId,geometry,properties:null},

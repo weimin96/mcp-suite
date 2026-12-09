@@ -23,6 +23,7 @@
           <button class="tool-button" data-mode="draw-point" type="button">画点</button>
           <button class="tool-button" data-mode="draw-line" type="button">画线</button>
           <button class="tool-button" data-mode="draw-polygon" type="button">画面</button>
+          <button class="tool-button" id="feature-snap-toggle" type="button" aria-pressed="true" title="绘制或编辑时吸附到可见要素的顶点（10 像素）">顶点吸附</button>
           <span class="toolbar-divider"></span>
           <button class="tool-button" data-mode="measure-distance" type="button">测距</button>
           <button class="tool-button" data-mode="measure-area" type="button">测面</button>
@@ -66,7 +67,20 @@
       </form>
       <div class="feature-content"><table><thead id="feature-head"></thead><tbody id="feature-rows"></tbody></table></div>
       <div class="feature-controls"><button type="button" id="feature-prev">上一页</button><span id="feature-page" aria-live="polite"></span><button type="button" id="feature-next">下一页</button></div>
-      <div class="feature-controls"><button type="button" id="feature-select-page">选择本页</button><button type="button" id="feature-clear-selection">取消选择</button><button type="button" id="feature-selected-export">导出所选</button><button type="button" id="feature-add">新增要素</button></div>
+      <div class="feature-controls"><button type="button" id="feature-select-page">选择本页</button><button type="button" id="feature-clear-selection">取消选择</button><button type="button" id="feature-selected-export">导出所选</button><button type="button" id="feature-batch-open" disabled>批量改属性</button><button type="button" id="feature-add">新增要素</button></div>
+      <section id="feature-batch" aria-labelledby="feature-batch-title" hidden>
+        <h3 id="feature-batch-title">批量修改属性</h3>
+        <p id="feature-batch-scope"></p>
+        <form id="feature-batch-form">
+          <label for="feature-batch-set">设置字段（JSON 对象）</label>
+          <textarea id="feature-batch-set" rows="3" spellcheck="false" placeholder='{"状态":"已复核"}'></textarea>
+          <label for="feature-batch-unset">删除字段（字段名数组，可留空）</label>
+          <textarea id="feature-batch-unset" rows="2" spellcheck="false" placeholder='["临时编号"]'></textarea>
+          <div class="feature-controls"><button id="feature-batch-preview" type="submit">预览修改</button><button id="feature-batch-close" type="button">返回属性表</button></div>
+        </form>
+        <div id="feature-batch-output" aria-live="polite"></div>
+        <button id="feature-batch-apply" type="button" hidden disabled>确认应用</button>
+      </section>
       <form id="feature-record" hidden><label id="feature-edit-label" for="feature-edit-json">属性 JSON</label><textarea id="feature-edit-json" rows="5" spellcheck="false"></textarea><div class="feature-controls"><button type="submit" id="feature-record-save">保存</button><button type="button" id="feature-record-close">取消编辑</button></div></form>
       <p id="feature-error" role="alert"></p>
     </dialog>
@@ -80,6 +94,7 @@
         <label class="dimension-toggle"><input type="checkbox" id="geometry-dimensions">允许移除原有 Z / M 维度</label>
         <p id="geometry-error" role="alert"></p>
         <footer>
+          <button type="button" id="geometry-validate">检查拓扑</button>
           <button type="button" id="geometry-reload" hidden>读取最新版本</button>
           <button type="button" id="geometry-cancel">取消</button>
           <button type="submit" id="geometry-save">保存几何</button>

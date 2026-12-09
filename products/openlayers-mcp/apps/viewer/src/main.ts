@@ -1,5 +1,6 @@
 import './style.css'
 import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
+import {editingMessage,topologyIssue} from './topology-message'
 import {loadBusinessLayerCatalog,mountBusinessLayerPanel} from './business-layer-panel'
 import {mountDefaultTree} from './default-layer-tree'
 import { localId, SessionChannel } from './session-channel'
@@ -78,6 +79,7 @@ const session = new SessionChannel({
 })
 function execute(action: MapToolName, params: Record<string,unknown>, id = localId()) {
   return session.run(async () => {
+    if(action==='apply_batch_attributes'&&!session.durable)throw new Error('批量修改需要开启 SQLite 会话，以便整体撤销。')
     // Durable mutations commit the final camera, not an intermediate animation frame.
     const data = await adapter.execute(action, params, !session.durable)
     if (mapToolWrites[action]) await session.persist(id)
@@ -85,13 +87,14 @@ function execute(action: MapToolName, params: Record<string,unknown>, id = local
   })
 }
 const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,
+  durable:()=>session.durable, revisions:(layer,ids)=>adapter.selectionRevisions(layer,ids),
   startBox:()=>document.querySelector<HTMLButtonElement>('[data-mode="box-select"]')?.click()})
 mountBusinessLayerPanel($('business-layer-panel'),{execute:async (action,params)=>{
   const result=await execute(action,params)
   if(mapToolWrites[action]) await renderLayers()
   return result
 }})
-function reportFailure(error: unknown) { showToast(error instanceof Error ? error.message : '地图操作失败') }
+function reportFailure(error: unknown) { showToast(editingMessage(error)) }
 const defaultTree=mountDefaultTree($('default-layer-tree'),adapter.defaultLayers,
   JSON.stringify([runtimeOrigin,sessionId]),revision=>{
     if(socket?.readyState===OPEN_SOCKET_STATE) socket.send(JSON.stringify({type:'default_layers_read',revision}))
@@ -126,6 +129,7 @@ function handleMapEvent(event: MapViewerEvent): void {
     void execute('replace_feature_geometry',event.data as Record<string,unknown>).then(()=>showToast('已保存顶点修改')).catch(reportFailure)
   }
   if(event.type==='feature:hint') showToast(String(event.data))
+  if(event.type==='feature:snap') $('feature-snap-toggle').classList.toggle('snapped',event.data===true)
   if(event.type==='feature:box') workflow.box((event.data as {bbox:number[]}).bbox)
   if (event.type === 'feature:edit') {
     const {layerId, featureId} = event.data as FeatureRef
@@ -337,12 +341,24 @@ async function openGeometryEditor(ref: FeatureRef): Promise<void> {
   }
 }
 editor.addEventListener('close', () => { editing = undefined })
+const geometryNotice=$('geometry-error')
+geometryInput.addEventListener('input',()=>{geometryNotice.textContent='';delete geometryNotice.dataset.valid})
+$('geometry-validate').addEventListener('click',async()=>{
+  const draft=geometryInput.value
+  try {
+    const result=await execute('validate_feature_topology',{geometry:JSON.parse(draft)}) as {valid:boolean;issues:Parameters<typeof topologyIssue>[0][]}
+    if(draft!==geometryInput.value||!editor.open)return
+    geometryNotice.dataset.valid=String(result.valid)
+    geometryNotice.textContent=result.valid?'拓扑检查通过':result.issues.slice(0,4).map(topologyIssue).join('；')
+  } catch(error){delete geometryNotice.dataset.valid;geometryNotice.textContent=error instanceof SyntaxError?'GeoJSON 格式有误。':String(error)}
+})
 $('geometry-cancel').addEventListener('click', () => editor.close())
 reload.addEventListener('click', () => { if (editing) void openGeometryEditor(editing) })
 $('geometry-form').addEventListener('submit', async event => {
   event.preventDefault()
   if (!editing) return
   const {layerId,featureId,revision} = editing
+  delete geometryNotice.dataset.valid
   try {
     await execute('replace_feature_geometry',{layerId,featureId,expectedRevision:revision,
       geometry:JSON.parse(geometryInput.value),allowDimensionLoss:dimensions.checked})
@@ -354,7 +370,7 @@ $('geometry-form').addEventListener('submit', async event => {
     reload.hidden = !stale
     $('geometry-error').textContent = stale ? '几何已被修改。请读取最新版本后再编辑。'
       : error instanceof SyntaxError ? 'GeoJSON 格式有误，请检查括号和逗号。'
-      : message.startsWith('Dropping Z/M') ? '坐标缺少原有 Z / M 值；请补全，或明确允许移除维度。' : message
+      : message.startsWith('Dropping Z/M') ? '坐标缺少原有 Z / M 值；请补全，或明确允许移除维度。' : editingMessage(error)
   }
 })
 
@@ -369,6 +385,12 @@ const modeLabels: Record<MapInteractionMode, string> = {
   'draw-polygon': '画面模式',
   'measure-distance': '测距模式',
   'measure-area': '测面模式',
+}
+
+const snapToggle=$<HTMLButtonElement>('feature-snap-toggle')
+snapToggle.onclick=()=>{
+  const enabled=snapToggle.getAttribute('aria-pressed')!=='true'
+  snapToggle.setAttribute('aria-pressed',String(enabled));adapter.setVertexSnapping(enabled)
 }
 
 document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach(button => {

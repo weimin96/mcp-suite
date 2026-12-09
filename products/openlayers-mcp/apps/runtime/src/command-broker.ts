@@ -2,8 +2,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { IncomingMessage, Server } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { RawData } from 'ws'
-import { isSpatialAnalysisTool, mapToolWrites, MCP_LAYER_EXPORT_BYTES, type MapCommandResult, type MapToolName, type MapViewerStatus } from '@openlayers-mcp/contracts'
-import { isValidSessionId, runSpatialAnalysis } from '@openlayers-mcp/core'
+import { isSpatialAnalysisTool, needsSavedSession, mapToolWrites, MCP_LAYER_EXPORT_BYTES, type MapCommandResult, type MapToolName, type MapViewerStatus } from '@openlayers-mcp/contracts'
+import { isValidSessionId, runSpatialAnalysis, prepareSpatialResult, diagnoseTopology } from '@openlayers-mcp/core'
 import { ControlError, isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
 
 import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
@@ -94,7 +94,7 @@ function publicStoreError(error:unknown): Error {
   // Keep product validation/CAS errors actionable, never send SQL, filesystem
   // paths or SQLite driver messages over MCP / WebSocket.
   if (error instanceof Error && 'code' in error &&
-    ['INVALID_SNAPSHOT','INVALID_COMMIT','REVISION_CONFLICT','COMMIT_ID_REUSE','NO_HISTORY'].includes(String(error.code))) return error
+    ['INVALID_SNAPSHOT','INVALID_COMMIT','INVALID_QUERY','REVISION_CONFLICT','COMMIT_ID_REUSE','NO_HISTORY'].includes(String(error.code))) return error
   return new Error('Session storage unavailable')
 }
 
@@ -182,6 +182,22 @@ export class MapCommandBroker {
     params: Record<string, unknown>,
   ): Promise<unknown> {
     const viewer = this.viewers.get(sessionId)
+    // P5 uses this authenticated MCP session's committed data, regardless of any
+    // open Viewer. Never forward these operations as an optimistic browser write.
+    if (needsSavedSession(action) && !this.store) throw new Error('This tool requires SQLite session persistence')
+    if (action === 'query_saved_features') return this.useStore(s => s.querySavedFeatures(sessionId,params))
+    if (action === 'aggregate_saved_features') return this.useStore(s => s.aggregateSavedFeatures(sessionId,params))
+    if (action === 'save_analysis_layer') {
+      const state = this.useStore(s => s.load(sessionId))
+      const result = prepareSpatialResult(state.snapshot,state.revision,params)
+      if (!result.snapshot) return result.outcome
+      const snapshot = result.snapshot
+      const committed = this.useStore(s => s.commit(sessionId,state.revision,'analysis-'+randomUUID(),snapshot))
+      // Success means committed on disk, not that a particular Viewer has rendered.
+      if (viewer?.socket.readyState === WebSocket.OPEN) this.sync(sessionId,viewer)
+      return {...result.outcome,revision:committed.revision}
+    }
+    if (action === 'validate_feature_topology') return diagnoseTopology(params.geometry)
     // Never return an optimistic Viewer layer list or export an uncommitted edit.
     if (this.store && (action === 'list_layers' || action === 'export_layer_geojson' || isSpatialAnalysisTool(action))) {
       const layers = this.useStore(s => s.load(sessionId)).snapshot?.layers ?? []

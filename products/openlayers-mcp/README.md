@@ -87,9 +87,38 @@ The **业务图源与图层样式** panel, or `list_business_sources` → `add_b
 | `clip_feature` | `layerId`, typed `featureId` of a polygonal feature, and a clipping `polygon`. Returns the 2D overlapping area, or `geometry:null` when empty or only touching. |
 | `overlay_features` | `layerId`, `featureId`, `otherLayerId`, `otherFeatureId` and `operation`: `intersection`, `union` or `difference` (first minus second). Both stored features must be polygonal and in this session. |
 
-All five are **read-only**. Hidden layers are included. Buffer/clip/overlay return `{geometry}`; to display a non-null result, wrap it as a GeoJSON Feature in a FeatureCollection and call `add_geojson_layer` under a new ID. With SQLite, spatial tools read the last committed state even with the Viewer closed; in transient mode they require a connected Viewer.
+All five are **read-only**. Hidden layers are included. Buffer/clip/overlay return `{geometry}`. In a durable session, use `save_analysis_layer` below to compute and store a named result with provenance in one operation. In transient mode, wrap the non-null result in a GeoJSON FeatureCollection and use `add_geojson_layer` with a new ID. With SQLite, spatial tools read the last committed state even with the Viewer closed; in transient mode they require a connected Viewer.
 
 Analysis uses XY and never alters source Z/M. Topology is regional/planar in lon/lat, not globe wrapping: no poles, antimeridian crossings or hemisphere-spanning rings. Invalid topology and excessive work return errors, not partial results. Per call: at most 4,096 positions per input geometry, 20,000 scanned features, 100,000 scanned positions, 2 million candidate vertex pairs, 200 returned IDs per page and 256 KiB of result.
+
+### Query a saved vector layer or save an analysis result (P5)
+
+Enable `OPENLAYERS_STATE_PATH` first. These tools work on the authorized session’s last **committed** map even with no Viewer; they never export the entire layer just to answer a small query.
+
+- `query_saved_features`: start with `{"layerId":"roads","bbox":[113,22,114,23],"filter":{"field":"lanes","op":"gte","value":2},"fields":["name"],"limit":50}`. Results include typed feature IDs, projected properties and a map `revision`. Set `includeGeometry:true` to get WGS84 geometry. Use `nextOffset` **and** `expectedRevision: <first page revision>` for later pages; restart at page zero if the map changes. Pages contain at most 200 rows and 1 MiB. A bbox means inclusive **envelope** overlap, not exact polygon intersection. The page order is numeric IDs then binary-sorted string IDs.
+- `aggregate_saved_features`: use the same optional bbox, filter and revision, plus `field`. Count/sum/min/max/mean cover all matches, not just one page. Missing, null and nonnumeric attributes are counted separately; strings such as `"7"` are not converted. With no numeric values, the four numeric summaries are null.
+- `save_analysis_layer`: compute and save a buffer, clip or overlay directly into a **new** visible vector layer. For example, with revision 12 from `get_runtime_status`, use:
+  ```json
+  {"outputLayerId":"sites-buffer-500m","name":"500 m buffer","expectedRevision":12,"analysis":{"tool":"buffer_feature","params":{"layerId":"sites","featureId":0,"distance":500,"unit":"meters"}}}
+  ```
+  Stale revisions and occupied output IDs are rejected. Empty polygonal results create no layer or undo entry. The result’s GeoJSON `properties._olAnalysis` preserves the operation, typed source IDs/parameters, source revision and creation time across download, undo/redo and restore. Source features are not changed.
+
+This is pagination over **one bounded saved map**, not a FileGDB reader, an external database connector, or automatic viewport streaming. The existing limits of 100,000 features and 32 MiB per session snapshot still apply.
+
+### Snap, validate and batch-edit features (P6)
+
+- In the Viewer, **吸附** toggles vertex snapping for drawing and vertex edits. It starts on: a pointer within 10 screen pixels can use an existing visible session vector vertex. Hidden features, rasters and default basemaps are not snap targets. Turn it off to place a nearby but distinct point. Snapping uses XY, not a survey-grade 3D constraint.
+- `validate_feature_topology` checks a candidate WGS84 `geometry` without an edit and returns `valid`, diagnostic codes/paths and locations when available. It catches problems such as an open polygon ring, a self-crossing line or polygon, and holes outside their shell. It does not repair or normalize coordinates. Replacing geometry requires the current **feature** revision; invalid edits leave existing geometry intact.
+- In **属性表**, select rows, enter a patch, preview changes and confirm. For MCP, call `get_feature` or `query_features` for each selected feature’s current revision, then `preview_batch_attributes` and `apply_batch_attributes` with the same `{layerId,targets:[{featureId,expectedRevision}],set:{checked:true},unset:["temporary"]}`. Each call addresses 1–100 distinct typed IDs in one layer; keys are literal top-level attributes, not dotted paths. Setting null is distinct from removing a key. Preview makes no change; a missing or stale target rejects the entire batch. A changed batch in a durable session creates **one** history entry, so a single undo restores every updated feature. A connected Viewer is needed for batch editing, and applying requires SQLite.
+
+Local P5/P6 acceptance (standalone; build from the suite root, with Chromium and `agent-browser` installed):
+
+```sh
+npm run build:openlayers
+node products/openlayers-mcp/scripts/smoke-p56.mjs
+```
+
+The smoke imports synthetic WGS84 data larger than the single MCP export limit, closes the Viewer for saved queries, restarts the compiled Runtime, and compares its analysis export to a new Viewer download. Separate editing fixtures exercise real pointer snapping, a rejected geometry edit, batch preview/apply and one-step undo. It does not connect to a business GIS service or use an existing profile/database.
 
 ### Resume a map after a reload or Runtime restart (optional, SQLite)
 
@@ -105,7 +134,7 @@ OPENLAYERS_STATE_PATH="$HOME/.local/share/openlayers-mcp/sessions.sqlite" \
 
 - **What returns:** ordered vector layers and catalog raster references, display names, visibility, opacity and styles; WGS84 geometries (including Z/M), feature IDs and attributes; view center, zoom and rotation. Basemap tiles, current selection, unfinished sketches and unsaved editor drafts are not part of a session. GeoJSON export still exports data only, not a session or its history.
 - **How to reconnect:** use the same session name and database. With managed access, obtain a fresh Viewer ticket through the usual MCP App flow: the same external session name in another authorized Space resolves to a different map. A new Viewer synchronizes before accepting edits. A successful mutation is acknowledged after the Runtime saves it; if an acknowledgement is lost, reconnect and inspect the committed map before retrying.
-- **When the Viewer is closed:** `list_layers` and `export_layer_geojson` read the committed state; `get_runtime_status` reports `durable`, `revision`, `canUndo` and `canRedo`. Polygon selection, statistics, buffer, clip and overlay also read committed data offline. Feature table operations, catalog access, adding features and reading the live view still need a connected Viewer.
+- **When the Viewer is closed:** `list_layers` and `export_layer_geojson` read the committed state; `get_runtime_status` reports `durable`, `revision`, `canUndo` and `canRedo`. Saved vector queries/aggregates, polygon selection, statistics, buffer, clip and overlay run on committed data offline. `save_analysis_layer` can create a result layer offline. Live feature-table operations, batch editing, catalog access, adding ordinary features and reading the live view still need a connected Viewer.
 - **Undo and redo:** use the Viewer controls or `undo_map_edit` / `redo_map_edit`, including while offline. Use the map-level integer `expectedRevision` from `get_runtime_status` and a fresh `operationId`. For a retry of the *same* operation, reuse both values. This is not the feature-level revision returned by `get_feature_geometry`. History covers content changes, including visibility; camera navigation alone is not a separate undo step. A new content edit clears redo. The per-session history is bounded (20 entries and 32 MiB combined); it is not an archival backup.
 - **Size and backups:** a snapshot supports up to 256 managed layers, 100,000 features total and 32 MiB. The 1 MiB per-response MCP GeoJSON export cap still applies. To take a consistent backup, stop the Runtime before copying its SQLite files, or use a SQLite-aware backup while running; do not copy just the main file while WAL writes are active. To revert to transient behavior, stop the Runtime, unset `OPENLAYERS_STATE_PATH` and restart; the saved file is not deleted.
 
