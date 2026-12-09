@@ -2,6 +2,8 @@
 
 控制面负责平台 Key、产品授权和运行状态。三个产品仍各自持有业务数据、会话和 Viewer；控制面停机不是任一 Runtime 的授权来源切换开关。
 
+只构建一款产品，或需要在线备份并演练恢复 OpenLayers 会话库/控制面注册表，见[单产品构建与 SQLite 恢复演练](independent-delivery.md)。
+
 ## 复跑本地真实链路
 
 需要 Node 22.18+、npm 和 Rust 工具链。控制面使用 Node 自带的 SQLite，不需要 Docker、数据库服务或额外数据库驱动。从仓库根目录运行：
