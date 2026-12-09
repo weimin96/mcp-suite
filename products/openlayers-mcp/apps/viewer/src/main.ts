@@ -42,6 +42,14 @@ let reconnectDelay = 500
 let unsuccessfulConnects = 0
 let reconnectTimer: number | undefined
 let activeMode: MapInteractionMode = 'none'
+let sourceCheck:AbortController|undefined
+let catalogIssue=''
+let clearSourcePreview=()=>{}
+async function refreshCatalog(){
+  sourceCheck?.abort()
+  try{adapter.configureBusinessSources(await loadBusinessLayerCatalog());catalogIssue=''}
+  catch(e){adapter.configureBusinessSources([]);catalogIssue=e instanceof Error?e.message:'业务图源目录读取失败';throw e}
+}
 let toastTimer: number | undefined
 
 const adapter = new OpenLayersMapAdapter({
@@ -73,7 +81,7 @@ const session = new SessionChannel({
     // Prevent gestures from mutating a partly restored scene or optimistic edits
     // from leaking into a concurrent MCP command's snapshot.
     adapter.setViewportSessionActive(session.ready)
-    if(!session.ready)inspector.close()
+    if(!session.ready){inspector.close();sourceCheck?.abort();clearSourcePreview()}
     const locked = !session.ready || session.busy
     document.querySelector('main')!.inert = locked
     document.querySelector<HTMLElement>('.toolbar')!.inert = locked
@@ -96,11 +104,18 @@ function execute(action: MapToolName, params: Record<string,unknown>, id = local
 const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,
   durable:()=>session.durable, revisions:(layer,ids)=>adapter.selectionRevisions(layer,ids),
   startBox:()=>document.querySelector<HTMLButtonElement>('[data-mode="box-select"]')?.click()})
-mountBusinessLayerPanel($('business-layer-panel'),{execute:async (action,params)=>{
+const sourcePanel=mountBusinessLayerPanel($('business-layer-panel'),{reload:refreshCatalog,catalogIssue:()=>catalogIssue,
+  preview:async(id,signal)=>{
+    if(!session.ready)throw new Error('请等待会话连接后再预览')
+    sourceCheck?.abort();const job=new AbortController();sourceCheck=job
+    try{return await adapter.previewBusinessSource(id,AbortSignal.any([signal,job.signal]))}
+    finally{if(sourceCheck===job)sourceCheck=undefined}
+  },execute:async (action,params)=>{
   const result=await execute(action,params)
   if(mapToolWrites[action]) await renderLayers()
   return result
 }})
+clearSourcePreview=sourcePanel.clearPreview
 function reportFailure(error: unknown) { showToast(editingMessage(error)) }
 const defaultTree=mountDefaultTree($('default-layer-tree'),adapter.defaultLayers,
   JSON.stringify([runtimeOrigin,sessionId]),revision=>{
@@ -442,9 +457,10 @@ $('refresh-layers').addEventListener('click', () => void renderLayers())
 undoButton.addEventListener('click', () => { void session.history('undo').catch(reportFailure) })
 redoButton.addEventListener('click', () => { void session.history('redo').catch(reportFailure) })
 void renderLayers()
-void loadBusinessLayerCatalog().then(v=>adapter.configureBusinessSources(v)).catch(reportFailure).finally(connect)
+void refreshCatalog().catch(reportFailure).finally(connect)
 
 window.addEventListener('beforeunload', () => {
+  sourceCheck?.abort()
   defaultTree.disconnect()
   if (reconnectTimer) window.clearTimeout(reconnectTimer)
   if(layerFrame)cancelAnimationFrame(layerFrame)

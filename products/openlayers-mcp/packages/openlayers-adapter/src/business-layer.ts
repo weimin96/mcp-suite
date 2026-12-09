@@ -16,6 +16,8 @@ import {businessCatalogSchema,businessLayerToolSchemas,type BusinessSourceDefini
   type MapLayerSummary,type MapSessionSnapshot} from '@openlayers-mcp/contracts'
 import {createStableId} from '@openlayers-mcp/core'
 import {propertiesOf} from './geojson-layer.js'
+import {previewBusinessSource} from './source-preview.js'
+import type {MapViewState} from '@openlayers-mcp/contracts'
 
 type DocLayer = MapSessionSnapshot['layers'][number]
 type LayerStyle = DocLayer['style']
@@ -76,8 +78,13 @@ export class BusinessLayers {
   private readonly raster=new Map<string,Raster>()
   constructor(private readonly map:OlMap,private readonly hooks:Hooks) {}
   configure(input:unknown):void {
-    const rows=businessCatalogSchema.parse(input)
-    rows.forEach(validateBusinessEndpoint)
+    const parsed=businessCatalogSchema.safeParse(input)
+    if(!parsed.success){
+      const path=parsed.error.issues[0]?.path??[],line=typeof path[0]==='number'?'第 '+(path[0]+1)+' 项 ':''
+      throw new Error('业务图源目录无效：'+line+(typeof path[1]==='string'?path[1]+' 字段不符合图源协议':'请检查图源类型、参数及重复 ID'))
+    }
+    const rows=parsed.data
+    rows.forEach((s,i)=>{try{validateBusinessEndpoint(s)}catch{throw new Error('业务图源目录第 '+(i+1)+' 项：服务地址无效')}})
     this.catalog=new Map(rows.map(s=>[s.id,s]))
     // Startup calls configure before attaching any session; make reconfiguration safe for embedders too.
     for(const r of this.raster.values()){
@@ -86,6 +93,11 @@ export class BusinessLayers {
     }
   }
   wfs(id:string){const s=this.catalog.get(id);return s?.kind==='wfs'?s:undefined}
+  preview(id:string,camera:MapViewState,signal:AbortSignal){
+    const source=this.catalog.get(id)
+    if(!source)throw new Error('未在本机图源目录中找到所选图源')
+    return previewBusinessSource(source,camera,this.map.getView().getCenter()??[0,0],makeBusinessTileLayer,signal)
+  }
   hasRaster(id:string):boolean {return this.raster.has(id)}
   private getLayer(id:string):BaseLayer {
     const layer=this.raster.get(id)?.layer??this.hooks.getVector(id)?.layer
