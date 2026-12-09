@@ -10,6 +10,7 @@ import {
   MemoryAssetStore,
   type MapAssetStore,
 } from './asset-store.js'
+import { withErrorCause } from './error-cause.js'
 import { DEFAULT_MAP_SESSION_LIMIT, DEFAULT_SCENE_CHECKPOINT_LIMIT, DEFAULT_SCENE_HISTORY_TTL_MS, DEFAULT_SESSION_TTL_MS, MapSessionManager } from './map-session.js'
 import { JsonFileMapSessionPersistence } from './map-session-persistence.js'
 import { RedisAssetStore } from './redis-asset-store.js'
@@ -29,6 +30,16 @@ export function positiveIntegerEnv(
     throw new Error(`${name} must be a positive safe integer`)
   }
   return value
+}
+
+export class ScenePersistenceError extends Error {
+  readonly cause?: unknown
+
+  constructor(cause: unknown) {
+    super('Scene persistence could not be confirmed. Read the current session before retrying.')
+    this.name = 'ScenePersistenceError'
+    withErrorCause(this, cause)
+  }
 }
 
 export interface RuntimeSessionServicesOptions {
@@ -51,6 +62,8 @@ export interface RuntimeSessionServices {
   getViewerSessionCredential(sessionId: string): string
   /** Connect/hydrate external storage once, before serving requests. */
   hydrate(): Promise<void>
+  /** Confirm scene mutations after recoverable assets are written. */
+  flushScene(): Promise<void>
   /** Drain persisted mutations and close the owned Redis connection. */
   flushAndClose(): Promise<void>
 }
@@ -137,6 +150,7 @@ export function createRuntimeSessionServices(
     ? new RedisMapSessionPersistence(redisStateClient, {
         ttlSeconds: redisSessionTtlSeconds,
         initialStates: pendingMigration ? fileMapSessionPersistence?.loadAll() : undefined,
+        beforeSave: () => assetStore.flush?.(),
       })
     : fileMapSessionPersistence
   const mapSessions = new MapSessionManager({
@@ -178,14 +192,20 @@ export function createRuntimeSessionServices(
     return hydratePromise
   }
 
+  const flushScene = async (): Promise<void> => {
+    try {
+      await assetStore.flush?.()
+      await mapSessions.flushPersistence()
+    } catch (error) {
+      throw new ScenePersistenceError(error)
+    }
+  }
+
   let closePromise: Promise<void> | undefined
   const flushAndClose = (): Promise<void> => {
     closePromise ??= (async () => {
       try {
-        await Promise.all([
-          mapSessions.flushPersistence(),
-          assetStore.flush?.() ?? Promise.resolve(),
-        ])
+        await flushScene()
       } finally {
         await redisStateClient?.close()
       }
@@ -197,6 +217,7 @@ export function createRuntimeSessionServices(
     assetStore,
     mapSessions,
     hydrate,
+    flushScene,
     flushAndClose,
     viewerSessionCredentials,
     getViewerSessionCredential,

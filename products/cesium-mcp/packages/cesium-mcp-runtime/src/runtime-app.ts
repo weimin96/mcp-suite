@@ -27,6 +27,7 @@ import { isBridgeFailure } from './tool-result.js'
 import { resolveBrowserTarget } from './browser-session-router.js'
 import { BrowserCommandGateway, BrowserCommandNotDispatchedError } from './browser-command-gateway.js'
 import { createCesiumCatalogReader, type CesiumCatalogReader } from './default-layer-catalog.js'
+import { errorCauseOf } from './error-cause.js'
 import { bindControlRequest, type ManagedRequestContext } from './map-control.js'
 import { createRuntimeHeartbeat, introspectControlKey } from '@mcp-suite/control-client'
 import { ManagedViewerAccess } from '@mcp-suite/map-connection/viewer-access'
@@ -222,6 +223,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     mapSessions,
     viewerSessionCredentials,
     getViewerSessionCredential,
+    flushScene,
   } = runtimeSessionServices
 
   const runtimeLifecycle = new RuntimeLifecycle(mapSessions, { flushAndClose: closeRuntimeResources }, {
@@ -345,7 +347,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
       },
       message: 'Layer staged in the map session and will be restored when the Viewer connects.',
     })
-    const stageForRestore = () => {
+    const stageForRestore = async () => {
       mapSessions.upsertLayer(sessionId, {
         id: layerIdToLoad,
         name: layerName,
@@ -358,6 +360,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
         ...(labelStyle ? { labelStyle } : {}),
         ...(cluster ? { cluster } : {}),
       })
+      await flushScene()
       return stagedResult()
     }
 
@@ -377,6 +380,9 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
       ...(cluster ? { cluster } : {}),
       ...(typeof params.autoFlyTo === 'boolean' ? { autoFlyTo: params.autoFlyTo } : {}),
       reportEvent: true,
+    }).then(async result => {
+      if (!isBridgeFailure(result)) await flushScene()
+      return result
     }).catch(error => {
       if (error instanceof BrowserCommandNotDispatchedError) {
         // The Viewer can disappear between the connectivity check above and
@@ -443,8 +449,10 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
         routedSessionId = targetSessionId
         routedRequestId = requestId
       },
-    }).then(({ result, sessionId: targetSessionId, requestId }) => {
-      recordSuccessfulLayerCommand(targetSessionId, requestId, action, cleanParams, result)
+    }).then(async ({ result, sessionId: targetSessionId, requestId }) => {
+      if (recordSuccessfulLayerCommand(targetSessionId, requestId, action, cleanParams, result)) {
+        await flushScene()
+      }
       return complete(result)
     }).catch(fail)
   }
@@ -478,6 +486,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     isBrowserSessionConnected,
     sendToBrowser,
     stableAssetLayerId,
+    flushScene,
     asRecord,
     readBridgeData,
   }
@@ -626,10 +635,10 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     action: string,
     params: Record<string, unknown>,
     result: unknown,
-  ): void {
+  ): boolean {
     const envelope = asRecord(result)
-    if (envelope?.success === false) return
-    if (recordRestorableVisualizationLayer(sessionId, requestId, action, params, result)) return
+    if (envelope?.success === false) return false
+    if (recordRestorableVisualizationLayer(sessionId, requestId, action, params, result)) return true
     const entityTypeToPrefix: Record<string, string> = {
       addMarker: 'marker', addPolyline: 'polyline',
       addPolygon: 'polygon', addModel: 'model',
@@ -646,16 +655,16 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
         action: action as 'addMarker' | 'addPolyline' | 'addPolygon' | 'addModel',
         createParams: Object.fromEntries(Object.entries(params).filter(([key]) => key !== 'sessionId' && key !== 'entityId')),
       })
-      return
+      return true
     }
     if (action === 'updateEntity' && typeof params.entityId === 'string') {
       mapSessions.recordSceneEntityUpdated(sessionId, params.entityId,
         Object.fromEntries(Object.entries(params).filter(([key]) => key !== 'entityId' && key !== 'sessionId')))
-      return
+      return true
     }
     if (action === 'removeEntity' && typeof params.entityId === 'string') {
       mapSessions.recordSceneEntityRemoved(sessionId, params.entityId)
-      return
+      return true
     }
 
     let type: 'layer.visibilityChanged' | 'layer.styleChanged' | 'layer.removed' | 'layers.cleared' | undefined
@@ -685,12 +694,13 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
       payload = {}
     }
 
-    if (!type || !payload) return
+    if (!type || !payload) return false
     mapSessions.applyBrowserEvent(sessionId, {
       eventId: `command_${requestId}`,
       type,
       payload,
     })
+    return true
   }
 
   function parseViewState(value: unknown): MapViewState | undefined {
@@ -1502,7 +1512,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
 
       let readingCatalog = false
       ws.on('message', (raw: RawData) => {
-        if (!browserGateway.owns(sessionId, ws)) return
+        if (stopping || !browserGateway.owns(sessionId, ws)) return
         const parsed = parseBrowserMessage(raw.toString())
         if (parsed.kind === 'response') {
           const settled = browserGateway.settle(ws, parsed.message)
@@ -1586,15 +1596,26 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
               return
             }
           }
-          runtimeMetrics.recordBrowserEvent('accepted')
-          const result: BrowserEventAck = { accepted: true, eventId: parsed.event.eventId, duplicate }
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({
-              jsonrpc: '2.0',
-              id: parsed.requestId,
-              result,
-            }))
+          // A duplicate may be retrying an operation whose first write failed.
+          // Confirm persistence before replying on the socket that sent it.
+          const eventId = parsed.event.eventId
+          const reply = (body: object) => {
+            if (ws.readyState === WebSocket.OPEN && browserGateway.owns(sessionId, ws)) {
+              ws.send(JSON.stringify({ jsonrpc: '2.0', id: parsed.requestId, ...body }))
+            }
           }
+          void track(flushScene().then(() => {
+            runtimeMetrics.recordBrowserEvent('accepted')
+            const result: BrowserEventAck = { accepted: true, eventId, duplicate }
+            reply({ result })
+          }, error => {
+            runtimeMetrics.recordBrowserEvent('rejected')
+            logRuntimeEvent('browser_event.persistence_failed', {
+              sessionId, eventId,
+              error: error instanceof Error ? String(errorCauseOf(error) ?? error.message) : String(error),
+            })
+            reply({ error: { code: -32000, message: 'Scene persistence could not be confirmed. Retry the same event.' } })
+          }))
           return
         }
 
@@ -1845,7 +1866,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
   const readCatalog = createCesiumCatalogReader(networkPolicy.control, networkPolicy.defaultLayerTreeFile)
   const httpServers = new Set<ReturnType<typeof createServer>>()
   let viewerListener: ReturnType<typeof createServer> | undefined
-  const requests = new Set<Promise<void>>()
+  const pendingOperations = new Set<Promise<unknown>>()
   let inFlightRequests = 0
   let stopHeartbeat = () => {}
   let stopping = false
@@ -1857,16 +1878,21 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     return startup
   }
 
+  function track<T>(operation: Promise<T>): Promise<T> {
+    const pending = operation.finally(() => { pendingOperations.delete(pending) })
+    pendingOperations.add(pending)
+    return pending
+  }
+
   function accept(res: ServerResponse, handler: () => Promise<void>): void {
-    const request = start().then(() => {
+    void track(start().then(() => {
       if (stopping) throw new Error('Runtime is shutting down')
       return handler()
     }).catch(error => {
       if (!res.headersSent) res.writeHead(503).end('Runtime unavailable')
       else if (!res.writableEnded) res.destroy()
       if (!stopping) logRuntimeEvent('runtime.request_failed', { error: error instanceof Error ? error.message : String(error) })
-    }).finally(() => { requests.delete(request) })
-    requests.add(request)
+    }))
   }
 
   function serveMcp(req: IncomingMessage, res: ServerResponse, maxBodyBytes?: number): void {
@@ -1894,7 +1920,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
       server.closeAllConnections()
     })))
     viewerAccess?.close()
-    await Promise.allSettled([...requests, ...(startup ? [startup] : [])])
+    await Promise.allSettled([...pendingOperations, ...(startup ? [startup] : [])])
     try {
       await runtimeSessionServices.flushAndClose()
       if (stateDirectory) ownedStateDirectories.delete(stateDirectory)

@@ -159,6 +159,7 @@ export async function createSessionMapArtifact(
   dependencies: {
     mapSessions: MapSessionManager
     assetStore: MapAssetStore
+    flushScene: () => Promise<void>
     sendToBrowser: (action: string, params: Record<string, unknown>) => Promise<unknown>
   },
 ) {
@@ -183,6 +184,7 @@ export async function createSessionMapArtifact(
       metadata: created.asset.metadata,
     },
   })
+  await dependencies.flushScene()
   return {
     ...artifactResult(sessionId, created.asset),
     eventId,

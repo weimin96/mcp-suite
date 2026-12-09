@@ -8,11 +8,13 @@ import type { GeoJsonFeatureCollection } from './asset-store.js'
 import { MapPreviewLimitError } from './asset-geojson-preview.js'
 import { DrawingInputError, parseViewerDrawing, parseViewerDrawingEdit } from './drawing-geometry.js'
 import { GeometryEntityNotFoundError } from './entity-geojson.js'
+import { errorCauseOf } from './error-cause.js'
 import { CESIUM_SESSION_HEADER, resolveMapRequestContext } from './map-request-context.js'
 import { MapSessionCapacityError, MapSessionVersionConflictError, SceneCheckpointLimitError, SceneCheckpointNotFoundError } from './map-session.js'
 import { buildMapSessionRestorePayload } from './map-session-recovery.js'
 import { AssetHttpError, readJsonRequestBody, readRequestBodyWithLimit } from './runtime-http-io.js'
 import { createSessionMapArtifact } from './runtime-map-session-support.js'
+import { ScenePersistenceError } from './runtime-session-services.js'
 import { exportMapArtifactInputSchema, type RuntimeSessionToolDependencies } from './runtime-session-tools.js'
 
 function validateUploadFileName(fileName: string): string {
@@ -132,10 +134,12 @@ interface SceneHttpDependencies {
 
 export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
   const { sessionTools, maxHttpJsonBodyBytes, logRuntimeEvent, isLocalViewerReady, restoreMapSessionInBrowser } = dependencies
-  const { mapSessions, assetStore } = sessionTools
+  const { mapSessions, assetStore, flushScene } = sessionTools
 
   function writeAssetHttpError(res: ServerResponse, error: unknown): void {
-    const status = error instanceof AssetHttpError
+    const status = error instanceof ScenePersistenceError
+      ? 503
+      : error instanceof AssetHttpError
       ? error.status
       : error instanceof SceneCheckpointLimitError
         ? 409
@@ -154,7 +158,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
         : error instanceof AssetInputError
           ? 400
           : 500
-    const message = status >= 500
+    const message = status >= 500 && !(error instanceof ScenePersistenceError)
       ? 'Internal asset storage error'
       : error instanceof Error
         ? error.message
@@ -162,7 +166,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
     if (status >= 500) {
       logRuntimeEvent('asset_http.error', {
         status,
-        error: error instanceof Error ? error.message : String(error),
+        error: error instanceof Error ? String(errorCauseOf(error) ?? error.message) : String(error),
       })
     }
     res.writeHead(status, { 'Content-Type': 'application/json' })
@@ -197,9 +201,8 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
         if (missing) throw new AssetHttpError(409, `Cannot checkpoint incomplete scene: ${missing.dataRefId}`)
         // Persist inputs (especially new GeoJSON bytes) before the snapshot;
         // retrying a completed Run returns its original immutable checkpoint.
-        await assetStore.flush?.()
         const checkpoint = mapSessions.createSceneCheckpoint(sessionId, parsedRun.data)
-        await mapSessions.flushPersistence()
+        await flushScene()
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify({
           checkpoint: mapSessions.listSceneCheckpoints(sessionId).find(item => item.id === checkpoint.id),
@@ -272,8 +275,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
           const checkpoint = mapSessions.forkSceneCheckpoint(
             sessionId, id, payload.data.expectedRevision, payload.data.expectedSceneFingerprint,
           )
-          await assetStore.flush?.()
-          await mapSessions.flushPersistence()
+          await flushScene()
           let restored = false
           if (isLocalViewerReady(sessionId)) {
             try { await restoreMapSessionInBrowser(sessionId, true); restored = true }
@@ -303,8 +305,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
         }).strict().safeParse(await readJsonRequestBody(req, 8 * 1024))
         if (!payload.success) throw new AssetHttpError(400, 'Invalid checkpoint metadata')
         const checkpoint = mapSessions.createSceneCheckpoint(sessionId, payload.data)
-        await assetStore.flush?.()
-        await mapSessions.flushPersistence()
+        await flushScene()
         reply(201, {
           ...mapSessions.listSceneCheckpoints(sessionId).find(item => item.id === checkpoint.id),
           revision: mapSessions.get(sessionId)?.revision,
@@ -379,6 +380,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
           if (layer.lastGeometryEdit?.requestId === update.requestId
             && layer.lastGeometryEdit.fromAssetId === update.expectedAssetId
             && JSON.stringify(sourceGeometry) === JSON.stringify(update.geometry)) {
+            await flushScene()
             res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
             res.end(JSON.stringify(successPayload(oldAssetId)))
             return true
@@ -416,8 +418,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
         // Durability ordering: first persist the new immutable asset, then
         // the new session reference. An early process crash must not leave the
         // persisted old session pointing to an already-deleted old asset.
-        await assetStore.flush?.()
-        await mapSessions.flushPersistence()
+        await flushScene()
         if (mapSessions.get(requestSessionId)?.layers.find(item => item.id === layerId)?.dataRefId !== nextAsset.assetId) {
           throw new MapSessionVersionConflictError('Drawing was superseded by another operation during save')
         }
@@ -463,6 +464,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
             || existing.name !== drawing.name || existing.color !== drawing.color) {
             throw new AssetHttpError(409, 'Drawing request ID already exists with different content')
           }
+          await flushScene()
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
           res.end(JSON.stringify({
             layerId, name: drawing.name, assetId: existing.dataRefId,
@@ -505,6 +507,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
           }
           throw error
         }
+        await flushScene()
         res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify({
           layerId,
@@ -567,6 +570,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
           assetStore.delete(requestSessionId, asset.assetId)
           throw error
         }
+        await flushScene()
         res.writeHead(201, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ...asset, eventId }))
         return true
@@ -637,6 +641,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
         }
         assetStore.delete(sessionId, assetId)
         mapSessions.removeAsset(sessionId, assetId)
+        await flushScene()
         res.writeHead(204)
         res.end()
         return true
