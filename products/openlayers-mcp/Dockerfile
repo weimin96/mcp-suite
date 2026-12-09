@@ -19,6 +19,8 @@ COPY --from=build /suite/products/openlayers-mcp/packages/map-core/package.json 
 COPY --from=build /suite/products/openlayers-mcp/apps/runtime/package.json ./products/openlayers-mcp/apps/runtime/
 COPY --from=build /suite/products/openlayers-mcp/apps/runtime/dist ./products/openlayers-mcp/apps/runtime/dist
 COPY --from=build /suite/products/openlayers-mcp/apps/viewer/dist ./products/openlayers-mcp/apps/viewer/dist
+COPY scripts/openlayers-snapshot.mjs ./scripts/openlayers-snapshot.mjs
+COPY packages/sqlite-file-backup/snapshot.ts ./packages/sqlite-file-backup/snapshot.ts
 RUN npm ci --omit=dev -w @openlayers-mcp/runtime --include-workspace-root=false --no-audit --no-fund && npm cache clean --force
 USER node
 EXPOSE 9110
