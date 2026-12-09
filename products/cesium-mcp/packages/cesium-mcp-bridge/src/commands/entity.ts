@@ -235,20 +235,59 @@ export function updateEntity(viewer: Cesium.Viewer, params: UpdateEntityParams):
   const entity = viewer.entities.getById(params.entityId)
   if (!entity) return false
 
-  if (params.position) {
-    const { longitude, latitude, height } = params.position
-    validateCoordinate(longitude, latitude, height)
-    entity.position = new Cesium.ConstantPositionProperty(
-      Cesium.Cartesian3.fromDegrees(longitude, latitude, height ?? 0),
-    )
+  // Prepare the entire geometry/style patch before mutating any Cesium property.
+  let anchor: Cesium.Cartesian3 | undefined
+  let positions: Cesium.Cartesian3[] | undefined
+  if (params.coordinates !== undefined) {
+    const line = entity.polyline, area = entity.polygon
+    if (Boolean(line) === Boolean(area)) throw new Error('Coordinates require a polyline or simple polygon')
+    const original = line?.positions ?? area?.hierarchy
+    if (original?.isConstant === false || area?.hierarchy?.getValue(Cesium.JulianDate.now())?.holes?.length)
+      throw new Error('Cannot replace dynamic geometry or polygon holes')
+    const coords = params.coordinates
+    const min = line ? 2 : 3
+    if (!Array.isArray(coords) || coords.length < min || coords.length > 10000)
+      throw new RangeError(`Expected ${min} to 10000 vertices`)
+    const distinct = new Set<string>()
+    positions = coords.map(c => {
+      if (!Array.isArray(c) || c.length < 2 || c.length > 3 || !c.every(Number.isFinite))
+        throw new RangeError('Expected [longitude, latitude, optional height] per vertex')
+      const [lon, lat, height = 0] = c
+      validateCoordinate(lon!, lat!, height)
+      if (height > 50000000) throw new RangeError('Vertex height exceeds 50000000 metres')
+      distinct.add(line ? [lon, lat, height].join(',') : [lon, lat].join(','))
+      return Cesium.Cartesian3.fromDegrees(lon!, lat!, height)
+    })
+    if (distinct.size < min) throw new RangeError(`Expected at least ${min} distinct vertices`)
+    if (entity.label) {
+      if (line) anchor = positions[Math.floor(positions.length / 2)]
+      else {
+        const center = centroidOfCoords(coords)!
+        anchor = Cesium.Cartesian3.fromDegrees(center[0], center[1])
+      }
+    }
   }
+  if (params.position) {
+    const { longitude, latitude, height = 0 } = params.position
+    if (![longitude, latitude, height].every(Number.isFinite) || height > 50000000)
+      throw new RangeError('Invalid entity position')
+    validateCoordinate(longitude, latitude, height)
+    anchor = Cesium.Cartesian3.fromDegrees(longitude, latitude, height)
+  }
+  const color = params.color === undefined ? undefined : parseColor(params.color)
+  if (params.color !== undefined && !color) throw new Error('Invalid entity color')
+  if (positions) {
+    if (entity.polyline) entity.polyline.positions = new Cesium.ConstantProperty(positions)
+    else entity.polygon!.hierarchy = new Cesium.ConstantProperty(new Cesium.PolygonHierarchy(positions))
+  }
+  if (positions || anchor) entity.position = anchor ? new Cesium.ConstantPositionProperty(anchor) : undefined
 
   if (params.label !== undefined && entity.label) {
     entity.label.text = new Cesium.ConstantProperty(params.label)
   }
 
-  if (params.color !== undefined) {
-    const c = parseColor(params.color)
+  if (color) {
+    const c = color
     if (entity.point) entity.point.color = new Cesium.ConstantProperty(c)
     if (entity.polyline) entity.polyline.material = new Cesium.ColorMaterialProperty(c)
     if (entity.polygon) entity.polygon.material = new Cesium.ColorMaterialProperty(c)

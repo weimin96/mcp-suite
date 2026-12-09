@@ -461,6 +461,7 @@ export interface AddModelParams {
 
 export interface UpdateEntityParams {
   entityId: string
+  coordinates?: number[][]
   position?: { longitude: number; latitude: number; height?: number }
   label?: string
   color?: ColorInput

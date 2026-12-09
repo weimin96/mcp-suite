@@ -21,7 +21,7 @@ export const toolDescriptions: Record<string, string> = {
   addModel: 'Place a 3D model (glTF/GLB) at specified coordinates, returns entityId',
   addPolygon: 'Add a polygon area on the map (area/boundary), returns entityId',
   addPolyline: 'Add a polyline on the map (path/line segment), returns entityId',
-  updateEntity: 'Update properties of an existing entity (position, color, label, scale, visibility)',
+  updateEntity: 'Update an entity in place: replace line/polygon vertices or edit position, color, label, scale and visibility',
   removeEntity: 'Remove a single entity by entityId',
   batchAddEntities: 'Batch add multiple entities (create multiple markers/polylines/polygons/models in one call), returns all entityIds',
   queryEntities: 'Query existing entities — filter by name, type, spatial extent, returns entityId/name/type/position list',
@@ -184,6 +184,7 @@ export const paramDescriptions: Record<string, Record<string, string>> = {
     label: 'Polyline label text',
   },
   updateEntity: {
+    coordinates: 'Entire replacement vertex list [[longitude, latitude, optional height], ...]; at least two distinct vertices for a line, three for a simple polygon.',
     entityId: 'Entity ID (returned by addMarker/addPolyline etc.)',
     position: 'New position coordinates',
     label: 'New label text',

@@ -42,7 +42,7 @@ function registerQuickstartPrompt(server: McpServer): void {
           text: `Cesium MCP Quick Start Guide:
 
 1. **View**: flyTo / zoomToExtent to navigate, getView to inspect the camera, setSceneMode for 2D/3D
-2. **Geometry drawing**: addMarker for a point, addPolyline for an open line/path (2+ coordinate pairs), addPolygon for a closed area (3+ coordinate pairs); updateEntity for display properties and removeEntity to delete an entity
+2. **Geometry drawing**: addMarker for a point, addPolyline for an open line/path (2+ coordinate pairs), addPolygon for a closed area (3+ coordinate pairs); updateEntity to edit display properties or replace the full vertex list of a line or simple polygon without changing its ID and removeEntity to delete an entity
 3. **Vector datasets**: addGeoJsonLayer for GeoJSON features and multi-feature point/line/polygon collections
 4. **Visualization**: addVisualization for heatmap, grid/hex heatmap, flow/OD lines, 3D bars, and pulse points
 5. **Layer management**: listLayers + getLayerSchema/getLayerCapabilities to inspect; manageLayer to style, show/hide, remove, or clear

@@ -226,9 +226,10 @@ export const cesiumExtendedToolContracts: readonly CesiumToolContract[] = [
     roll: { ...numberSchema, default: 0 },
     label: { type: 'string', maxLength: 200 },
   }, ['longitude', 'latitude', 'url'], { untrustedContentHint: true }),
-  tool('updateEntity', 'Update the position, appearance, label, or visibility of an entity.', {
+  tool('updateEntity', 'Update an entity in place, including the full vertex list of a line or simple polygon.', {
     entityId: idSchema,
     position: positionObjectSchema,
+    coordinates: { type: 'array', items: positionTupleSchema, minItems: 2, maxItems: 10000 },
     label: { type: 'string', maxLength: 200 },
     color: colorSchema,
     scale: { type: 'number', minimum: 0, maximum: 100000 },

@@ -29,6 +29,12 @@ Map routing is scoped by product, customer space, and the requested session name
 
 With the independent control plane, each Viewer upgrade checks its current grant. Open sockets recheck every 10 seconds; a revoked grant is closed when observed, and a control outage is bounded at 30 seconds plus the maintenance tick. Existing sockets may outlive the original five-minute ticket while the grant remains active. With an old control server that returns no key identity, the socket ends at ticket expiry. A new MCP resource read obtains a fresh ticket.
 
+### Export a vector layer
+
+Use `list_layers` to get the stable ID, then call `export_layer_geojson` with `{"id":"roads"}`. The result is a GeoJSON FeatureCollection in WGS84 longitude/latitude, not display metres. Only the selected Viewer’s managed layer is accessible. Hidden layers and off-screen features are included; basemaps, presentation styles and other sessions are not. The same layer can be downloaded using **导出** in its Viewer row without sending its data back through MCP.
+
+Original feature IDs (including numeric zero), geometry coordinates and attributes survive an import/export cycle; anonymous features get stable IDs. Input must already be WGS84. Duplicate IDs (including `1` and `"1"` in the same layer) are rejected rather than silently discarded. MCP returns an explicit error above 1 MiB of compact UTF-8 GeoJSON; Viewer downloads have no MCP response-size limit. To restore a layer, supply the exported collection to `add_geojson_layer`. This is portable data exchange, not server-side session persistence.
+
 ## MCP over stdio
 
 ```bash
@@ -77,7 +83,7 @@ Geographic data is stored and exchanged as WGS84 longitude/latitude and GeoJSON.
 
 - Map view inspection and navigation.
 - Marker, polyline, polygon, and GeoJSON layers.
-- Layer listing, visibility, and removal.
+- Layer listing, visibility, removal, and single-layer GeoJSON export.
 - Area selection and geodesic measurement.
 - MCP App resource for embedding the interactive Viewer.
 - Browser connection status and explicit command timeout/failure semantics.

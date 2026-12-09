@@ -58,12 +58,19 @@ two `[longitude, latitude]` coordinate pairs, for example:
 ```
 
 For multi-feature datasets, use `addGeoJsonLayer` with GeoJSON `LineString` or
-`MultiLineString` geometries. `updateEntity` supports styling and display
-properties, **not editing individual line vertices**. These direct Cesium
-entities exist in the connected Viewer; they are **not yet recoverable after a
-Viewer reload** through MapSession. Use asset-backed GeoJSON when durable line
-recovery is required. The Viewer's interactive tools currently support a
-polyline for **distance measurement**, but not a persistent freehand line editor.
+`MultiLineString` geometries. For a directly created polyline or simple polygon,
+pass its existing ID and a full replacement vertex list to `updateEntity`:
+
+```json
+{"entityId":"<ID from addPolyline>","coordinates":[[116.39,39.90],[116.40,39.92],[116.42,39.91]]}
+```
+
+The ID and unmodified style are preserved across edits and Viewer reloads.
+Coordinates are longitude, latitude, and optional height in metres. Supply
+2–10,000 vertices for a line or 3–10,000 for a simple polygon. Reshaping
+automatically moves an existing label anchor; an explicit `position` in the same
+call overrides it. Editing polygon holes or time-varying geometry is not supported.
+See the interactive drawing tools below for editing asset-backed annotations.
 
 ## Interactive map drawing
 
@@ -192,7 +199,7 @@ GeoJSON/SHP layers, supported visualizations, camera view, selection, notes,
 and the following Cesium Entities created through normal MCP tools:
 `addMarker`, `addPolyline`, `addPolygon`, and `addModel` (glTF/GLB). The
 Runtime records their **original Cesium entity IDs**, creation parameters,
-`updateEntity` changes (position, label, color, scale and visibility), and
+`updateEntity` changes (vertices, position, label, color, scale and visibility), and
 `removeEntity` deletions. Checkpoint restore and full page reload reconstruct
 the correct state without duplicating old entities. `addModel` is now in the
 default `deerflow` toolset alongside point/line/polygon creation. A private

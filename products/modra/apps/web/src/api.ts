@@ -121,7 +121,7 @@ export const api={
     commit:(id:string,baseRevision:number,commands:InstanceCommand[])=>
       post<InstanceBranch>('/api/projects/'+id+'/native-instances/commands',{baseRevision,commands}),
     history:(id:string,offset=0,limit=30)=>request<{total:number;items:{
-      revision:number;updatedAt:string;sceneCount:number;geometryCount:number;source:string
+      revision:number;updatedAt:string;sceneCount:number;geometryCount:number;source:string;sha256:string
     }[]}>('/api/projects/'+id+'/native-instances/history?offset='+offset+'&limit='+limit),
     restore:(id:string,baseRevision:number,targetRevision:number)=>post<InstanceBranch>(
       '/api/projects/'+id+'/native-instances/restore',{baseRevision,targetRevision}),

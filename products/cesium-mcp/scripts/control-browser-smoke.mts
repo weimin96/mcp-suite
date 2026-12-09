@@ -3,13 +3,13 @@
  * No production services, host accounts, browser profiles, CDN, or basemap required.
  */
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 // Sanitize runtime initialization before dynamic import (ignore developer Redis, state, tokens).
@@ -48,7 +48,7 @@ try {
   const version = '2026-07-28'
   async function rpc(token:string, name:string, args:Record<string,unknown> = {}) {
     const resource = name === 'ui://cesium/viewer', method = resource ? 'resources/read' : 'tools/call'
-    const r = await fetch(runtime + '/mcp', {method:'POST',headers:{
+    const r = await fetch(runtime + '/mcp?toolsets=deerflow,entity', {method:'POST',headers:{
       authorization:'Bearer ' + token, 'content-type':'application/json', accept:'application/json, text/event-stream',
       'X-Cesium-Session-Id':'same-thread', 'MCP-Protocol-Version':version,'Mcp-Method':method,'Mcp-Name':name,
     }, body:JSON.stringify({id:1,jsonrpc:'2.0',method,params:{
@@ -64,7 +64,7 @@ try {
     assert.equal(r.status,200); assert.ok(!reply.error && !reply.result?.isError, 'MCP failed: ' + name)
     return reply.result
   }
-  const staticRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../node_modules/cesium/Build/Cesium')
+  const staticRoot = resolve(dirname(createRequire(import.meta.url).resolve('cesium/package.json')), 'Build/Cesium')
   const pages = new Map<string,string>()
   // Substitute only presentation asset locations. The real runtime owns all WS, tools and state.
   const preview = await listen(createServer(async (req,res) => {
@@ -93,26 +93,36 @@ try {
     } catch {if (!res.headersSent) res.writeHead(404);res.end()}
   }))
   process.env.CESIUM_MCP_PUBLIC_ORIGIN = preview
-  for (const [name, token] of [['legacy',service],['central',key]]) {
-    const html = (await rpc(token!, 'ui://cesium/viewer')).contents[0].text as string
-    assert.ok(!html.includes(token!), 'resource contains operator/API key')
-    pages.set('/app/' + name, html)
+  async function openViewers() {
+    for (const [name, token] of [['legacy',service],['central',key]]) {
+      const html = (await rpc(token!, 'ui://cesium/viewer')).contents[0].text as string
+      assert.ok(!html.includes(token!), 'resource contains operator/API key')
+      pages.set('/app/' + name, html)
+    }
+    chrome = spawn(executable, [
+      '--headless=new','--no-first-run','--no-default-browser-check','--disable-extensions','--disable-background-networking',
+      '--enable-unsafe-swiftshader','--use-angle=swiftshader','--window-size=1400,900',
+      '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=localhost;127.0.0.1',
+      '--user-data-dir=' + profile,preview + '/host',
+    ],{stdio:'ignore'})
+    chrome.on('error', () => {})
+    let ready = false, counts
+    for (let i=0;i<200;i++) {
+      if (!chrome.pid || chrome.exitCode !== null) throw new Error('Chromium failed to start')
+      counts = await (await fetch(runtime+'/api/control/v1/status',{headers:{authorization:'Bearer '+adapter}})).json()
+      if(counts.viewerConnected === 2 && counts.viewerReady === 2) {ready=true;break}
+      await sleep(200)
+    }
+    assert.ok(ready,'Both real Viewers must be ready: '+JSON.stringify(counts))
   }
-  chrome = spawn(executable, [
-    '--headless=new','--no-first-run','--no-default-browser-check','--disable-extensions','--disable-background-networking',
-    '--enable-unsafe-swiftshader','--use-angle=swiftshader','--window-size=1400,900',
-    '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=localhost;127.0.0.1',
-    '--user-data-dir=' + profile,preview + '/host',
-  ],{stdio:'ignore'})
-  chrome.on('error', () => {})
-  let ready = false, counts
-  for (let i=0;i<200;i++) {
-    if (!chrome.pid || chrome.exitCode !== null) throw new Error('Chromium failed to start')
-    counts = await (await fetch(runtime+'/api/control/v1/status',{headers:{authorization:'Bearer '+adapter}})).json()
-    if(counts.viewerConnected === 2 && counts.viewerReady === 2) {ready=true;break}
-    await sleep(200)
+  async function closeViewers() {
+    if (!chrome?.pid || chrome.exitCode !== null) return
+    const exit = once(chrome, 'exit')
+    chrome.kill('SIGTERM')
+    await exit
+    chrome = undefined
   }
-  assert.ok(ready,'Both real Viewers must be ready: '+JSON.stringify(counts))
+  await openViewers()
   async function camera(token:string) {
     const result = await rpc(token,'getView')
     const parsed = JSON.parse(result.content[0].text)
@@ -126,6 +136,40 @@ try {
   console.log('camera check', JSON.stringify({before:[before.longitude,before.latitude],after:[after.longitude,after.latitude],legacy:[legacy.longitude,legacy.latitude]}))
   assert.ok(Math.abs(after.longitude - 114) < 0.001 && Math.abs(after.latitude - 23) < 0.001)
   assert.ok(Math.abs(legacy.longitude - before.longitude) < 0.001 && Math.abs(legacy.latitude - before.latitude) < 0.001)
+  async function tool(token:string, name:string, args:Record<string,unknown>) {
+    const response = await rpc(token, name, args)
+    const value = JSON.parse(response.content[0].text)
+    assert.notEqual(value.success, false, name + ': ' + value.error)
+    return value.data ?? value
+  }
+  const shapes: Array<{ entityId: string; style: Record<string, number> }> = []
+  const coordinates = [[10,1,20],[11,2,30],[12,1,40]]
+  async function assertShape(entityId: string, style: Record<string,number>) {
+    const props = await tool(key,'getEntityProperties',{ entityId })
+    assert.equal(props.entityId,entityId)
+    const graphic = props.graphicProperties
+    for (const [prop,value] of Object.entries(style)) assert.equal(graphic[prop],value)
+    assert.equal(graphic.positions.length,coordinates.length)
+    coordinates.forEach((vertex,index) => vertex.forEach((axis,dim) =>
+      assert.ok(Math.abs(graphic.positions[index][dim] - axis) < 1e-5, 'edited vertex mismatch')))
+  }
+  for (const [create, original, style] of [
+    ['addPolyline', [[2,3],[3,4]], { width: 7 }],
+    ['addPolygon', [[1,1],[2,2],[2,1]], { extrudedHeight: 300 }],
+  ] as const) {
+    const {entityId} = await tool(key,create,{ coordinates: original, ...style })
+    assert.equal(typeof entityId, 'string')
+    await tool(key,'updateEntity',{ entityId, coordinates })
+    shapes.push({ entityId, style })
+    await assertShape(entityId,style)
+    await assert.rejects(tool(service,'updateEntity',{entityId,coordinates}), /failed|not found/i)
+  }
+  // Reissue bootstrap tickets and create fresh Viewer instances. No local page
+  // can retain a Cesium EntityCollection after the Chromium process exits.
+  await closeViewers()
+  await openViewers()
+  for (const {entityId, style} of shapes) await assertShape(entityId,style)
+  console.log('PASS: MCP tools reshaped a line and polygon in real Chromium; vertices, styles, stable IDs, tenant isolation and full Viewer reopen checked.')
   console.log('PASS: legacy + managed MCP App mounted in isolated Chromium; 2 ready; real getView/flyTo; legacy camera unchanged.')
 } finally {
   if (chrome?.pid && chrome.exitCode === null) {const exit = once(chrome,'exit');chrome.kill('SIGTERM');await exit}

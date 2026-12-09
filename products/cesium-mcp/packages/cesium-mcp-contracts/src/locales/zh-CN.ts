@@ -21,7 +21,7 @@ export const toolDescriptions: Record<string, string> = {
   addModel: '在指定经纬度放置 3D 模型（glTF/GLB），返回 entityId',
   addPolygon: '在地图上添加多边形区域（面积、边界），返回 entityId',
   addPolyline: '在地图上添加折线（路径、线段），返回 entityId',
-  updateEntity: '更新已有实体的属性（位置、颜色、标签、缩放、可见性）',
+  updateEntity: '就地更新实体：替换折线或简单多边形的顶点，或修改位置、颜色、标签、缩放和可见性',
   removeEntity: '移除单个实体（通过 entityId）',
   batchAddEntities: '批量添加多个实体（一次调用创建多个 marker/polyline/polygon/model 等），返回所有 entityId',
   queryEntities: '查询已有实体 — 按名称、类型、空间范围过滤，返回 entityId/name/type/position 列表',
@@ -184,6 +184,7 @@ export const paramDescriptions: Record<string, Record<string, string>> = {
     label: '折线标注文本',
   },
   updateEntity: {
+    coordinates: '完整替换的顶点列表 [[经度, 纬度, 可选高度], ...]；折线至少两个不同顶点，简单多边形至少三个不同平面顶点。',
     entityId: '实体ID（addMarker/addPolyline 等返回的 entityId）',
     position: '新位置坐标',
     label: '新标注文本',

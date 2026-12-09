@@ -362,6 +362,18 @@ app.post('/api/projects/:id/undo',asAsync(async(req,res)=>res.json(await service
 app.post('/api/projects/:id/redo',asAsync(async(req,res)=>res.json(await service.travel(
   projectId(req),revisionSchema.parse(req.body?.baseRevision),'redo'
 ))));
+app.get('/api/projects/:id/versions/:revision/export',asAsync(async(req,res)=>{
+  const id=projectId(req),revision=revisionSchema.parse(Number(req.params.revision));
+  const format=formats.parse(req.query.format),source=z.enum(['v1','v2']).parse(req.query.source);
+  const sha=z.string().regex(/^[a-f0-9]{64}$/);
+  const digest=source==='v2'?sha.parse(req.query.digest):sha.optional().parse(req.query.digest);
+  res.set('Cache-Control','private, no-store');
+  const output=await service.exportVersion(id,source,revision,format,digest);
+  if(output===null){res.status(409).json({error:'历史快照已经变化，请重新选择版本'});return;}
+  res.set('Content-Type',{glb:'model/gltf-binary',obj:'text/plain; charset=utf-8',stl:'model/stl'}[format]);
+  res.set('Content-Disposition',`attachment; filename="model-${source}-r${revision}.${format}"`);
+  res.send(Buffer.from(output));
+}));
 app.get('/api/projects/:id/export',asAsync(async(req,res)=>{
   const format=formats.parse(req.query.format);
   const project=await service.get(projectId(req));

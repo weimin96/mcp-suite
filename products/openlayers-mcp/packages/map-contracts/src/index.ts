@@ -49,6 +49,7 @@ export const mapToolSchemas = {
     color: z.string().max(64).optional(),
   }),
   list_layers: z.object({}),
+  export_layer_geojson: z.object({ id: z.string().min(1).max(128) }),
   set_layer_visibility: z.object({
     id: z.string().min(1).max(128),
     visible: z.boolean(),

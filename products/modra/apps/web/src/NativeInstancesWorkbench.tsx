@@ -1,6 +1,6 @@
 import {lazy,Suspense,useCallback,useEffect,useRef,useState} from 'react';
 import {Box,ChevronDown,ChevronUp,Copy,Download,Link2,Plus,RefreshCcw,RotateCcw,RotateCw,Trash2,Unlink,X} from 'lucide-react';
-import {asNativeStructuralCommand,createObject,placeNewObject,
+import {asNativeStructuralCommand,createObject,placeNewObject,versionExportPath,
   type BooleanOperation,type GroupTransform,type InstanceBranch,type InstanceCommand,type MeshResult,
   type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type PrimitiveKind,type PrimitiveParams,type SceneHierarchy,type Vec3
 } from '@modra/shared';
@@ -10,7 +10,7 @@ import {NativeParametricEditors} from './NativeParametricEditors';
 import {BrepShellDialog} from './BrepShellDialog';
 
 const Viewport=lazy(async()=>({default:(await import('./Viewport')).Viewport}));
-type HistoryItem={revision:number;sceneCount:number;geometryCount:number;updatedAt:string};
+type HistoryItem={sha256:string;revision:number;sceneCount:number;geometryCount:number;updatedAt:string};
 const nativeKinds: {kind:PrimitiveKind;label:string}[]=[
   {kind:'box',label:'立方体'},{kind:'cylinder',label:'圆柱体'},
   {kind:'sphere',label:'球体'},{kind:'cone',label:'圆锥体'},
@@ -437,6 +437,8 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
         <div className="native-history">
           {history.map(item=><div key={item.revision}>
             <span>v{item.revision} · {item.sceneCount} 实例</span>
+            <a className="icon-button" download title={`导出 v${item.revision} GLB`} aria-label={`导出 v${item.revision} GLB`}
+              href={versionExportPath(projectId,item.revision,'glb',{source:'v2',digest:item.sha256})}><Download size={14}/></a>
             {item.revision!==branch.document.metadata.revision&&
               <button type="button" disabled={busy} onClick={()=>
                 void submit(()=>api.native.restore(projectId,

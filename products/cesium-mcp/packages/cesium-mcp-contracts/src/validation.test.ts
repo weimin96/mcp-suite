@@ -17,6 +17,16 @@ describe('validateCesiumToolInput', () => {
     })
   })
 
+  it('advertises a bounded WGS84 vertex edit and still accepts display-only edits', () => {
+    const validate = (args: Record<string, unknown>) =>
+      validateCesiumToolInput('updateEntity', { entityId: 'route', ...args }).valid
+    expect(validate({ label: 'A' })).toBe(true)
+    expect(validate({ coordinates: [[0,0], [180,90,150]] })).toBe(true)
+    for (const coordinates of [[], [[0,0]], [[0,0],[-181,0]], [[0,0],[0,91]],
+      [[0,0],[0,0,-12001]], [[0,0],[1,1,0,3]], [[0,0],['10',0]]])
+      expect(validate({ coordinates })).toBe(false)
+  })
+
   it('reports required, range, and additional-property violations', () => {
     const result = validateCesiumToolInput('flyTo', {
       longitude: 181,

@@ -107,6 +107,24 @@ async function renderLayers(): Promise<void> {
     const count = document.createElement('span')
     count.className = 'layer-count'
     count.textContent = String(layer.featureCount)
+    const download = document.createElement('button')
+    download.type = 'button'
+    download.className = 'layer-download'
+    download.textContent = '导出'
+    download.title = '下载 GeoJSON'
+    download.setAttribute('aria-label', '导出 ' + layer.name + ' 为 GeoJSON')
+    download.addEventListener('click', () => {
+      try {
+        const file = new Blob([JSON.stringify(adapter.exportLayer(layer.id))], { type: 'application/geo+json' })
+        const anchor = document.createElement('a')
+        anchor.href = URL.createObjectURL(file)
+        const safeName = layer.name.replace(/[^\p{L}\p{N} _.-]/gu, '_').replace(/^[. ]+|[. ]+$/g, '').slice(0, 100)
+        anchor.download = (safeName || 'layer') + '.geojson'
+        try { anchor.click() } finally { window.setTimeout(() => URL.revokeObjectURL(anchor.href), 1000) }
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '图层导出失败')
+      }
+    })
     const remove = document.createElement('button')
     remove.className = 'layer-remove'
     remove.type = 'button'
@@ -116,7 +134,7 @@ async function renderLayers(): Promise<void> {
       void adapter.execute('remove_layer', { id: layer.id }).then(renderLayers)
     })
     label.append(checkbox, name)
-    row.append(label, count, remove)
+    row.append(label, count, download, remove)
     return row
   }))
 }
