@@ -691,7 +691,15 @@ export class MapSessionManager {
     // this method, never an arbitrary browser payload.
     const next = clone(entry.state)
     const item = next.entities!.find(candidate => candidate.entityId === entityId)!
-    item.updateParams = { ...item.updateParams, ...clone(updates) }
+    const patch = clone(updates)
+    // Keep only the current vertex list. A reshape recomputes the label anchor,
+    // unless this same edit supplies an explicit position; replay must do likewise.
+    if (Array.isArray(patch.coordinates) && (item.action === 'addPolyline' || item.action === 'addPolygon')) {
+      item.createParams.coordinates = patch.coordinates
+      delete patch.coordinates
+      if (item.updateParams) delete item.updateParams.position
+    }
+    item.updateParams = { ...item.updateParams, ...patch }
     if (typeof updates.show === 'boolean') {
       const layer = next.layers.find(candidate => candidate.id === item.layerId)
       if (layer) layer.visible = updates.show

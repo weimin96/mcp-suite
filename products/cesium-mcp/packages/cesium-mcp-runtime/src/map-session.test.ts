@@ -36,6 +36,26 @@ describe('MapSessionManager', () => {
     expect(sessions.getSceneCheckpoint(sid, v2.id)).toEqual(v2)
   })
 
+  it('checkpoints edited vertices once, without changing older versions or other sessions', () => {
+    const sessions = new MapSessionManager()
+    const intent = { entityId: 'route', layerId: 'polyline_route', action: 'addPolyline' as const,
+      createParams: { coordinates: [[1,1],[2,2]], width: 5, label: 'A' } }
+    for (const sid of ['map-one', 'map-two']) sessions.recordSceneEntityCreated(sid, intent)
+    sessions.recordSceneEntityUpdated('map-one', 'route', { position: { longitude: 0, latitude: 0 }, show: false })
+    const old = sessions.createSceneCheckpoint('map-one', { runId: 'before-edit' })
+    const coordinates = [[10,10],[11,12],[14,12]]
+    sessions.recordSceneEntityUpdated('map-one', 'route', { coordinates })
+    const edited = sessions.createSceneCheckpoint('map-one', { runId: 'after-edit' })
+    expect(edited.state.entities![0]).toEqual({ ...intent, createParams: { ...intent.createParams, coordinates }, updateParams: { show: false } })
+    const customAnchor = { longitude: 14, latitude: 12 }
+    sessions.recordSceneEntityUpdated('map-one', 'route', { coordinates, position: customAnchor })
+    expect(sessions.get('map-one')!.entities![0]!.updateParams).toEqual({ show: false, position: customAnchor })
+    expect(sessions.get('map-two')!.entities![0]).toEqual(intent)
+    sessions.forkSceneCheckpoint('map-one', old.id, sessions.get('map-one')!.revision, sessions.sceneFingerprint('map-one')!)
+    expect(sessions.get('map-one')!.entities).toEqual(old.state.entities)
+    expect(sessions.getSceneCheckpoint('map-one', edited.id)!.state.entities![0]!.createParams.coordinates).toEqual(coordinates)
+  })
+
   it('purges an entity intent when its managed layer is removed or all layers cleared', () => {
     const sid = 'entity-intent-cleanup'
     const sessions = new MapSessionManager()
