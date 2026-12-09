@@ -13,7 +13,17 @@ const polygonRingSchema = z.array(coordinateSchema).min(4).max(100_000).refine(r
 }, { message: 'Polygon rings must be closed' })
 export const polygonCoordinatesSchema = z.array(polygonRingSchema).min(1).max(10_000)
 
+const featureAddress = {
+  layerId: z.string().min(1).max(128),
+  featureId: z.union([z.string(), z.number().finite()]),
+}
+
 export const mapToolSchemas = {
+  get_feature_geometry: z.object(featureAddress),
+  replace_feature_geometry: z.object({
+    ...featureAddress, expectedRevision: z.string().uuid(), allowDimensionLoss: z.boolean().optional(),
+    geometry: z.union([z.object({ type: z.string() }).passthrough(), z.null()]),
+  }),
   get_map_state: z.object({}),
   set_view: z.object({
     longitude: z.number().min(-180).max(180),

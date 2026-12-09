@@ -7,6 +7,8 @@ import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import type { MapCommandBroker } from './command-broker.js'
 
 const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
+  get_feature_geometry: 'Read one feature’s WGS84 GeoJSON geometry and revision by stable layerId and featureId. Preserve the original numeric/string feature ID type.',
+  replace_feature_geometry: 'Replace one feature’s WGS84 geometry (1 MiB limit) using the expectedRevision from get_feature_geometry. Preserves identity and properties. Dropping Z/M requires explicit allowDimensionLoss. Stale revisions and invalid geometry fail without writing.',
   get_map_state: 'Read the current map center, zoom, rotation, and visible geographic bounds.',
   set_view: 'Navigate the map to a WGS84 longitude/latitude and optional zoom level.',
   add_marker: 'Add a point marker at WGS84 coordinates.',
@@ -21,7 +23,7 @@ const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   measure: 'Calculate geodesic length or area from a GeoJSON LineString or Polygon.',
 }
 
-const READ_ONLY_TOOLS = new Set<MapToolName>(['get_map_state', 'list_layers', 'export_layer_geojson', 'select_by_area', 'measure'])
+const READ_ONLY_TOOLS = new Set<MapToolName>(['get_map_state', 'get_feature_geometry', 'list_layers', 'export_layer_geojson', 'select_by_area', 'measure'])
 
 function resultText(value: unknown): string {
   return JSON.stringify(value, null, 2)
@@ -115,7 +117,7 @@ export function createMapMcpServer(
       inputSchema: schema as z.ZodType,
       annotations: {
         readOnlyHint: READ_ONLY_TOOLS.has(name),
-        destructiveHint: name === 'remove_layer',
+        destructiveHint: name === 'remove_layer' || name === 'replace_feature_geometry',
         idempotentHint: READ_ONLY_TOOLS.has(name) || name === 'set_view' || name === 'set_layer_visibility',
         openWorldHint: false,
       },

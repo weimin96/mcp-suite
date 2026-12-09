@@ -35,6 +35,16 @@ Use `list_layers` to get the stable ID, then call `export_layer_geojson` with `{
 
 Original feature IDs (including numeric zero), geometry coordinates and attributes survive an import/export cycle; anonymous features get stable IDs. Input must already be WGS84. Duplicate IDs (including `1` and `"1"` in the same layer) are rejected rather than silently discarded. MCP returns an explicit error above 1 MiB of compact UTF-8 GeoJSON; Viewer downloads have no MCP response-size limit. To restore a layer, supply the exported collection to `add_geojson_layer`. This is portable data exchange, not server-side session persistence.
 
+### Edit an existing feature without rebuilding its layer
+
+Choose **编辑几何** in the Viewer and click a visible managed feature. The editor shows its current WGS84 GeoJSON geometry, including Z/M. Change the coordinates and save, or cancel without a change. For a hidden layer or a feature with no geometry, use MCP:
+
+1. Call `get_feature_geometry` with `{"layerId":"roads","featureId":0}`; retain the returned `revision`. Use the original ID type (`0` and `"0"` are not interchangeable).
+2. Call `replace_feature_geometry` with the same IDs, `expectedRevision` and the new GeoJSON `geometry`. A successful write returns the new revision; no other feature, ID or attribute is replaced.
+3. A stale revision never overwrites a newer edit. Read the feature again, reconcile the coordinates and retry. In the Viewer, **读取最新版本** reloads the live geometry instead of applying the old draft.
+
+Geometry edits are limited to 1 MiB. Replacing XYZ/XYZM with fewer ordinates requires explicit `allowDimensionLoss: true`. Generic GeoJSON/drawing layers may use `null` to clear geometry while retaining the feature; dedicated marker/line/polygon layers must keep their original type. Edits are local to the current Viewer session and not persisted after reload: download/export the layer to keep them.
+
 ## MCP over stdio
 
 ```bash
