@@ -1,19 +1,24 @@
 import express,{type Express,type Request} from 'express';
-import {MAX_DEFAULT_LAYER_BYTES,type MapProduct} from '@mcp-suite/control-contracts';
+import {isMapProduct,MAX_DEFAULT_LAYER_BYTES,type MapProduct} from '@mcp-suite/control-contracts';
 import {revisionOf,treeOf} from './default-layers.js';
-import {Fault,type ControlProduct} from './model.js';
+import {Fault} from './model.js';
+import type {adapterAccess} from './adapter-access.js';
 import type {Store} from './db.js';
 
-export function mountCatalogs(app:Express,store:Store,tokens:ReadonlyMap<ControlProduct,string>,matches:(supplied:string|undefined,secret:string)=>boolean){
-  const enabled=(value:unknown):MapProduct=>{
-    if((value!=='openlayers'&&value!=='cesium')||!tokens.has(value))throw new Fault(404,'此地图产品未配置');
+export function mountCatalogs(app:Express,store:Store,adapters:ReturnType<typeof adapterAccess>){
+  const products=adapters.products.filter(isMapProduct);
+  const mapProduct=(value:unknown):MapProduct=>{
+    if(!isMapProduct(value))throw new Fault(404,'此地图产品未配置');
     return value;
   };
-  const p=(req:Request)=>enabled(req.params.product);
+  const p=(req:Request)=>{
+    const product=mapProduct(req.params.product);
+    if(!products.includes(product))throw new Fault(404,'此地图产品未配置');
+    return product;
+  };
   const base='/api/admin/default-layers';
   const body=express.json({limit:MAX_DEFAULT_LAYER_BYTES+4096,strict:true});
-  app.get('/api/admin/products',(_req,res)=>res.json({products:[...tokens.keys()]}));
-  app.get(base,(_req,res)=>res.json({products:[...tokens.keys()].filter(v=>v!=='modra')}));
+  app.get(base,(_req,res)=>res.json({products}));
   app.get(base+'/:product',(req,res)=>res.json(store.catalogState(p(req))));
   app.get(base+'/:product/history',(req,res)=>{
     const before=req.query.before;
@@ -34,8 +39,8 @@ export function mountCatalogs(app:Express,store:Store,tokens:ReadonlyMap<Control
   app.post(base+'/:product/publish',small,(req,res)=>res.json(store.publishCatalog(p(req),revisionOf(req.body?.expectedRevision))));
   app.post(base+'/:product/rollback',small,(req,res)=>res.json(store.publishCatalog(p(req),revisionOf(req.body?.expectedRevision),revisionOf(req.body?.revision,1))));
   app.get('/api/control/v1/default-layers/:product',(req,res)=>{
-    const product=p(req);
-    if(!matches(req.get('authorization'),tokens.get(product)!))throw new Fault(401,'Runtime 凭据无效');
+    const product=mapProduct(req.params.product);
+    adapters.authorize(product,req.get('authorization'),404);
     const release=store.catalogRelease(product);
     if(!release){res.status(204).end();return;}
     res.json(release);

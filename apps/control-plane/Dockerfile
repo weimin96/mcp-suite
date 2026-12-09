@@ -14,6 +14,9 @@ COPY --from=build /suite/node_modules /suite/node_modules
 COPY --from=build /suite/apps/control-plane/package.json ./
 COPY --from=build /suite/apps/control-plane/dist ./dist
 COPY --from=build /suite/apps/control-plane/public ./public
+# COPY preserves source modes; source umask can yield 0600 assets that the
+# non-root node user cannot read. a+rX adds read for all plus traverse for dirs.
+RUN chmod -R a+rX ./public
 COPY --from=build /suite/apps/control-plane/sql ./sql
 RUN install -d -o node -g node -m 0700 /var/lib/mcp-control
 VOLUME ["/var/lib/mcp-control"]
