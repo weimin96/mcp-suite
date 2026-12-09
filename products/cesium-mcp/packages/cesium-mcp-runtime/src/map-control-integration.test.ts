@@ -8,14 +8,23 @@ const A = 'mcpctl_fixture_a', B = 'mcpctl_fixture_b', adapter = 'fixture-adapter
 const version = '2026-07-28'
 const headers = (token:string) => ({ authorization:'Bearer ' + token })
 const revoked = new Set<string>()
+let heartbeat: Record<string, unknown> | undefined
+const managedSpace='33333333-3333-4333-8333-333333333333', keyId='44444444-4444-4444-8444-444444444444'
 const control = createServer(async (req,res) => {
-  if (req.method !== 'POST' || req.url !== '/api/control/v1/authorize' || req.headers.authorization !== 'Bearer ' + adapter) {
+  if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + adapter) {
     res.writeHead(401).end(); return
   }
   const chunks: Buffer[] = []
   for await (const chunk of req) chunks.push(chunk as Buffer)
-  const { product, apiKey } = JSON.parse(Buffer.concat(chunks).toString())
+  const body = JSON.parse(Buffer.concat(chunks).toString())
+  const { product, apiKey } = body
+  if (req.url === '/api/control/v1/heartbeat') {heartbeat=body;res.end('{"ok":true}');return}
+  if (req.url === '/api/control/v1/introspect') {
+    res.end(JSON.stringify({active:product==='cesium' && body.keyId===keyId && body.spaceId===managedSpace && !revoked.has('mcpctl_lifecycle')}));return
+  }
+  if (req.url !== '/api/control/v1/authorize') return void res.writeHead(404).end()
   if (product !== 'cesium' || revoked.has(apiKey)) { res.writeHead(403).end(); return }
+  if (apiKey === 'mcpctl_lifecycle') return void res.end(JSON.stringify({spaceId:managedSpace,keyId}))
   if (apiKey === 'mcpctl_unavailable') { res.writeHead(503).end(); return }
   if (apiKey === 'mcpctl_bad-reply') { res.end('{}'); return }
   if (apiKey !== A && apiKey !== B) { res.writeHead(401).end(); return }
@@ -86,6 +95,20 @@ describe('shared control-plane ingress (real HTTP, MCP and WebSocket)', () => {
     for (const key of ['mcpctl_unavailable','mcpctl_bad-reply']) expect((await rpc(key,'same-thread')).status).toBe(503)
     revoked.add(B)
     try {expect((await rpc(B,'same-thread')).status).toBe(403)} finally {revoked.delete(B)}
+  })
+  it('reports aggregate heartbeat; disabling a grant rejects new Viewer HTTP/WS and closes the active Viewer', async () => {
+    expect(Object.keys(heartbeat ?? {}).sort()).toEqual(['inFlightRequests','instanceId','mcpSessions','product','viewerConnected','viewerReady'].sort())
+    expect(heartbeat).toMatchObject({product:'cesium',mcpSessions:0,viewerConnected:0,viewerReady:0,inFlightRequests:0})
+    const key='mcpctl_lifecycle', binding=await viewer(key), socket=await connect(binding.id,binding.ticket)
+    const closed=new Promise<number>(resolve=>socket.once('close',resolve))
+    revoked.add(key)
+    try {
+      expect((await rpc(key,'same-thread')).status).toBe(403)
+      const path='/api/sessions/'+binding.id+'/checkpoints?session='+binding.id
+      expect((await fetch(base+path,{headers:headers(binding.ticket)})).status).toBe(401)
+      expect(await closed).toBe(1008)
+      await expect(connect(binding.id,binding.ticket)).rejects.toThrow('401')
+    } finally { revoked.delete(key);socket.terminate() }
   })
   it('isolates two spaces with the same external ID, protects reconnect and exposes only readiness counts', async () => {
     for(const key of [local,A,'wrong']) expect((await status(key)).status).toBe(401)

@@ -4,7 +4,9 @@ import { WebSocket, WebSocketServer } from 'ws'
 import type { RawData } from 'ws'
 import type { MapCommandResult, MapToolName, MapViewerStatus } from '@openlayers-mcp/contracts'
 import { isValidSessionId } from '@openlayers-mcp/core'
-import { isControlSessionId, PendingAcks, ViewerTickets, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
+import { isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
+
+import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 
 interface ViewerConnection {
   socket: WebSocket
@@ -69,17 +71,19 @@ export class MapCommandBroker {
   private readonly websocketServer = new WebSocketServer({ noServer: true, maxPayload: 34 * 1024 * 1024 })
   private readonly viewers = new Map<string, ViewerConnection>()
   private readonly pending = new PendingAcks<WebSocket, unknown>(512)
-  private readonly controlTickets = new ViewerTickets()
+  private readonly managedAccess: ManagedViewerAccess | undefined
   private readonly timeoutMs: number
   private readonly requireViewerTicket: boolean
   private readonly allowedOrigins: Set<string> | undefined
   private readonly tickets = new Map<string, { sessionId: string; expiresAt: number }>()
 
   constructor(options: {
+    managedAccess?: ManagedViewerAccess | undefined
     timeoutMs?: number
     requireViewerTicket?: boolean
     allowedOrigins?: string[]
   } = {}) {
+    this.managedAccess = options.managedAccess
     this.timeoutMs = options.timeoutMs ?? 10_000
     this.requireViewerTicket = options.requireViewerTicket ?? false
     this.allowedOrigins = options.allowedOrigins ? new Set(options.allowedOrigins) : undefined
@@ -90,9 +94,12 @@ export class MapCommandBroker {
     return this.requireViewerTicket || isControlSessionId(sessionId)
   }
 
-  issueViewerTicket(sessionId: string, ttlMs = 8 * 60 * 60 * 1000): string {
+  issueViewerTicket(sessionId: string, ttlMs = 8 * 60 * 60 * 1000, grant?: ViewerGrant): string {
     if (!isValidSessionId(sessionId)) throw new TypeError('Invalid sessionId for Viewer ticket')
-    if (isControlSessionId(sessionId)) return this.controlTickets.issue(sessionId)
+    if (isControlSessionId(sessionId)) {
+      if (!this.managedAccess || !grant) throw new Error('Missing managed Viewer authorization')
+      return this.managedAccess.issue(sessionId, grant)
+    }
     if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 24 * 60 * 60 * 1000) {
       throw new RangeError('Viewer ticket lifetime must be between 1000ms and 24 hours')
     }
@@ -108,6 +115,7 @@ export class MapCommandBroker {
 
   attach(server: Server): void {
     server.on('upgrade', (request, socket, head) => {
+      const deny = (status: number) => { if (!socket.destroyed) socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\n\r\n`) }
       const url = new URL(request.url ?? '/', 'http://localhost')
       if (url.pathname !== '/viewer') {
         socket.destroy()
@@ -119,14 +127,14 @@ export class MapCommandBroker {
         socket.destroy()
         return
       }
-      if (!this.isAuthorizedUpgrade(request, sessionId)) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
-        socket.destroy()
-        return
-      }
-      this.websocketServer.handleUpgrade(request, socket, head, websocket => {
-        this.websocketServer.emit('connection', websocket, request)
-      })
+      // A pending introspection may outlive the TCP handshake/client.
+      void this.isAuthorizedUpgrade(request, sessionId).then(allowed => {
+        if (socket.destroyed) return
+        if (!allowed) return deny(401)
+        this.websocketServer.handleUpgrade(request, socket, head, websocket => {
+          this.websocketServer.emit('connection', websocket, request)
+        })
+      }).catch(() => deny(503))
     })
   }
 
@@ -166,6 +174,7 @@ export class MapCommandBroker {
 
   close(): Promise<void> {
     this.pending.clear(new ViewerUnavailableError('Runtime is shutting down'))
+    this.managedAccess?.close()
     this.tickets.clear()
     for (const socket of this.websocketServer.clients) socket.close(1001, 'Runtime shutting down')
     this.viewers.clear()
@@ -179,11 +188,11 @@ export class MapCommandBroker {
       .find(value => value.startsWith('ticket.'))?.slice('ticket.'.length)
   }
 
-  private isAuthorizedUpgrade(request: IncomingMessage, sessionId: string): boolean {
+  private async isAuthorizedUpgrade(request: IncomingMessage, sessionId: string): Promise<boolean> {
     const origin = request.headers.origin
     if (this.allowedOrigins && (!origin || !this.allowedOrigins.has(origin))) return false
     const ticket = this.viewerTicket(request)
-    if (isControlSessionId(sessionId)) return Boolean(ticket && this.controlTickets.verify(sessionId, ticket))
+    if (isControlSessionId(sessionId)) return await this.managedAccess?.allows(sessionId, ticket) ?? false
     if (!ticket) return !this.requireViewerTicket
     const record = this.tickets.get(ticket)
     return Boolean(record && record.sessionId === sessionId && record.expiresAt > Date.now())
@@ -192,6 +201,11 @@ export class MapCommandBroker {
   private handleConnection(socket: WebSocket, request: IncomingMessage): void {
     const url = new URL(request.url ?? '/', 'http://localhost')
     const expectedSessionId = url.searchParams.get('sessionId') ?? 'default'
+    if (isControlSessionId(expectedSessionId)) {
+      if (!this.managedAccess) { socket.close(1008, 'Managed access unavailable'); return }
+      socket.once('close', this.managedAccess.watch(expectedSessionId, this.viewerTicket(request),
+        () => socket.close(1008, 'Viewer authorization ended')))
+    }
     let sessionId: string | undefined
     socket.on('message', raw => {
       if (socket.readyState !== WebSocket.OPEN) return
@@ -202,7 +216,7 @@ export class MapCommandBroker {
           if (sessionId && sessionId !== message.sessionId) throw new Error('Viewer session cannot change after connection')
           // A connection may complete its ready handshake after a newer ticket
           // already took over, even if its own HTTP upgrade was authorized.
-          if (isControlSessionId(expectedSessionId) && !this.controlTickets.admit(expectedSessionId, this.viewerTicket(request))) {
+          if (isControlSessionId(expectedSessionId) && !this.managedAccess?.admit(expectedSessionId, this.viewerTicket(request))) {
             socket.close(1008, 'Viewer ticket is no longer current')
             return
           }

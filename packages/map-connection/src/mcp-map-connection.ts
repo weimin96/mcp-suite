@@ -1,85 +1,22 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 
 export { VIEWER_REPLACED_CLOSE_CODE, shouldReconnectViewer } from './map-connection-policy.js'
-export type MapProduct = 'cesium' | 'openlayers'
-export interface ControlConfig { readonly url: string; readonly adapterToken: string }
-export class ControlError extends Error {
-  readonly status: 400 | 401 | 403 | 503
-  constructor(status: 400 | 401 | 403 | 503, message: string) { super(message); this.name = 'ControlError'; this.status = status }
-}
+export { ControlError, readControlConfig, isAdapterAuthorized, isControlKey, authorizeControlKey } from '@mcp-suite/control-client'
+export type { ControlConfig } from '@mcp-suite/control-client'
+import { ControlError } from '@mcp-suite/control-client'
+import type { MapProduct } from '@mcp-suite/control-contracts'
+export type { MapProduct } from '@mcp-suite/control-contracts'
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
-const asciiToken = /^[\x21-\x7e]+$/
-const validToken = (value: unknown): value is string =>
-  typeof value === 'string' && value.length > 0 && value.length <= 4096 && asciiToken.test(value)
 const productOk = (p: string) => p === 'cesium' || p === 'openlayers'
-export const isControlKey = (token: unknown): boolean => typeof token === 'string' && token.startsWith('mcpctl_')
 export const isControlSessionId = (id: unknown): boolean => typeof id === 'string' && /^ctl-[0-9a-f]{40}$/.test(id)
-// Read only the two configured values; no ambient credentials or default authority.
-export function readControlConfig(env: Readonly<Record<string,string | undefined>>): ControlConfig | null {
-  const url = env.MCP_CONTROL_URL
-  const adapterToken = env.MCP_CONTROL_ADAPTER_TOKEN
-  if (url === undefined && adapterToken === undefined) return null
-  if (!url || !validToken(adapterToken)) throw new Error('Configure both MCP_CONTROL_URL and MCP_CONTROL_ADAPTER_TOKEN')
-  let parsed: URL
-  try { parsed = new URL(url) } catch { throw new Error('Invalid MCP_CONTROL_URL') }
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash || parsed.search) throw new Error('Invalid MCP_CONTROL_URL')
-  return Object.freeze({url: parsed.href.replace(/\/+$/, ''), adapterToken})
-}
 function equalSecret(a: string, b: string): boolean {
   return timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest())
-}
-export function isAdapterAuthorized(config: ControlConfig | null, auth: unknown): boolean {
-  const token = typeof auth === 'string' && /^Bearer /i.test(auth) ? auth.slice(7) : undefined
-  return !!config && validToken(token) && equalSecret(token, config.adapterToken)
 }
 export function scopedSessionId(product: MapProduct, spaceId: string, externalSession: string): string {
   if (!productOk(product) || typeof spaceId !== 'string' || !UUID.test(spaceId)) throw new ControlError(503, 'Invalid authorized space')
   if (typeof externalSession !== 'string' || !/^[A-Za-z0-9._:-]{1,256}$/.test(externalSession))
     throw new ControlError(400, 'Explicit valid session ID required')
   return 'ctl-' + createHash('sha256').update(JSON.stringify([product, spaceId.toLowerCase(), externalSession])).digest('hex').slice(0,40)
-}
-const maxResponse = 4096
-async function readSmallJson(response: Response): Promise<unknown> {
-  if (!response.body || Number(response.headers.get('content-length')) > maxResponse) {
-    await response.body?.cancel()
-    throw new Error('Invalid control reply')
-  }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let size = 0
-  try {
-    while (true) {
-      const {done, value} = await reader.read()
-      if (done) break
-      size += value.length
-      if (size > maxResponse) { await reader.cancel(); throw new Error('Invalid control reply') }
-      chunks.push(value)
-    }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } finally { reader.releaseLock() }
-}
-export async function authorizeControlKey(config: ControlConfig | null, product: MapProduct, apiKey: string): Promise<{spaceId: string}> {
-  if (!config || !productOk(product)) throw new ControlError(503, 'MCP control unavailable')
-  if (!isControlKey(apiKey) || !validToken(apiKey)) throw new ControlError(401, 'Invalid MCP credential')
-  try {
-    const response = await fetch(config.url + '/api/control/v1/authorize', {
-      method:'POST', redirect:'error', cache:'no-store', signal:AbortSignal.timeout(3000),
-      headers:{authorization:'Bearer ' + config.adapterToken, 'content-type':'application/json', accept:'application/json'},
-      body:JSON.stringify({product, apiKey}),
-    })
-    if (response.status !== 200) {
-      await response.body?.cancel()
-      if (response.status === 401 || response.status === 403) throw new ControlError(response.status, 'MCP credential rejected')
-      throw new Error('Invalid control reply')
-    }
-    const body = await readSmallJson(response)
-    if (typeof body !== 'object' || body === null || !('spaceId' in body) || typeof body.spaceId !== 'string' || !UUID.test(body.spaceId))
-      throw new Error('Invalid control reply')
-    return {spaceId: body.spaceId.toLowerCase()}
-  } catch (e) {
-    if (e instanceof ControlError) throw e
-    throw new ControlError(503, 'MCP control unavailable')
-  }
 }
 const maxTtl = 24 * 60 * 60 * 1000
 export class ViewerTickets {

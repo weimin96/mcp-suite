@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import { createMcpHandler } from '@modelcontextprotocol/server'
 import { isValidSessionId } from '@openlayers-mcp/core'
+import { createRuntimeHeartbeat, introspectControlKey } from '@mcp-suite/control-client'
+import { ManagedViewerAccess, type ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import { MapCommandBroker } from './command-broker.js'
 import { createMapMcpServer } from './mcp-server.js'
 import {
@@ -153,17 +155,19 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
   }
 
   const broker = new MapCommandBroker({
+    managedAccess: CONTROL ? new ManagedViewerAccess((keyId,spaceId) =>
+      introspectControlKey(CONTROL, 'openlayers', keyId, spaceId)) : undefined,
     timeoutMs: COMMAND_TIMEOUT_MS,
     requireViewerTicket: Boolean(AUTH_TOKEN),
     allowedOrigins: [...new Set(VIEWER_ALLOWED_ORIGINS)],
   })
   // SDK factories run asynchronously for both protocol versions. Never trust a
   // client header (or fall back to a default) for this verified routing value.
-  const requestSession = new AsyncLocalStorage<string>()
+  const requestSession = new AsyncLocalStorage<{sessionId:string; grant:ViewerGrant | undefined}>()
   const mcpHandler = createMcpHandler(() => {
-    const sessionId = requestSession.getStore()
-    if (!sessionId) throw new Error('No authenticated request scope')
-    return createMapMcpServer(broker, sessionId)
+    const scope = requestSession.getStore()
+    if (!scope) throw new Error('No authenticated request scope')
+    return createMapMcpServer(broker, scope.sessionId, scope.grant)
   }, {
     legacy: 'stateless',
     onerror: error => console.error(`[openlayers-mcp] MCP HTTP error: ${error.message}`),
@@ -190,9 +194,10 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
       return
     }
     let internal = external
+    let grant: ViewerGrant | undefined
     if (managed && CONTROL) {
-      const { spaceId } = await authorizeControlKey(CONTROL, 'openlayers', credential)
-      internal = scopedSessionId('openlayers', spaceId, external)
+      grant = await authorizeControlKey(CONTROL, 'openlayers', credential)
+      internal = scopedSessionId('openlayers', grant.spaceId, external)
     }
     // Pass a minimal SDK request instead of forwarding credentials or changing
     // IncomingMessage (which other server middleware may still inspect).
@@ -201,9 +206,10 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
       headers, method: request.method ?? 'GET', url: request.url ?? '/mcp',
       [Symbol.asyncIterator]: () => request[Symbol.asyncIterator](),
     }
-    await requestSession.run(internal, () => nodeMcpHandler(sdkRequest, response))
+    await requestSession.run({sessionId:internal,grant}, () => nodeMcpHandler(sdkRequest, response))
   }
 
+  let inFlightRequests = 0
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://localhost')
     if (request.method === 'GET' && url.pathname === '/api/control/v1/status') {
@@ -226,6 +232,8 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
       return
     }
     if (url.pathname === '/mcp') {
+      ++inFlightRequests
+      response.once('close', () => { --inFlightRequests })
       void serveMcp(request, response, url).catch(error => {
         const status = error instanceof ControlError ? error.status : 503
         if (!response.headersSent) sendJson(response, status, { error: status === 503 ? 'Control service unavailable' : 'Authorization rejected' })
@@ -246,6 +254,10 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
   broker.attach(server)
   server.listen(listenPort, HOST)
   await once(server, 'listening')
+  // Stateless HTTP creates no retained MCP transport sessions. A Viewer is not an MCP session.
+  const stopHeartbeat = createRuntimeHeartbeat(CONTROL, 'openlayers', () => ({
+    mcpSessions:0, inFlightRequests, ...broker.getConnectionCounts(),
+  }))
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('Expected a TCP listener')
   const originHost = HOST.includes(':') && !HOST.startsWith('[') ? `[${HOST}]` : HOST
@@ -259,6 +271,7 @@ export async function startRuntime(options: { port?: number } = {}): Promise<Run
     broker,
     defaultSessionId: DEFAULT_SESSION_ID,
     async close() {
+      stopHeartbeat()
       await broker.close()
       server.close()
       await once(server, 'close').catch(() => undefined)

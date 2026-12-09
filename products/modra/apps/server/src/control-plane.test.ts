@@ -1,7 +1,7 @@
 import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {randomBytes} from 'node:crypto';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {randomBytes,randomUUID} from 'node:crypto';
+import {existsSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createServer} from 'node:http';
@@ -77,7 +77,7 @@ async function api(t:TestContext,environment:Record<string,string>){
   }
   assert.ok(base,'test service did not start');
   return (path:string,method='GET',credential?:string,body?:unknown,extra:Record<string,string>={})=>
-    fetch(base+path,{method,headers:{...(body!==undefined?{'content-type':'application/json'}:{}),
+    fetch(base+path,{method,redirect:'manual',headers:{...(body!==undefined?{'content-type':'application/json'}:{}),
       ...(credential?{authorization:'Bearer '+credential}:{}),...extra},
       body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
 }
@@ -145,4 +145,56 @@ test('legacy admin can manage Modra-only keys but cannot turn on other products'
   const {record}=await result.json();assert.deepEqual(record.grants,['modra']);
   assert.equal((await req(path,'POST',legacy,{name:'other',grants:['cesium']})).status,403);
   assert.equal((await req(path+'/'+record.id+'/grants','PATCH',legacy,{grants:['cesium']})).status,403);
+});
+
+test('managed Runtime: central grants, stable projects, cookie/SSE revocation, no local writer', {timeout:20000},async t=>{
+  const adapter=token(),initial='modra_sk_'+token(),rotated='mcpctl_'+token(),legacy=token();
+  const spaceId=randomUUID(),firstId=randomUUID(),nextId=randomUUID();
+  let active=initial,available=true,seenHeartbeat:Record<string,unknown>|undefined;
+  const authority=createServer(async(req,res)=>{
+    if(req.method!=='POST'||!req.url?.startsWith('/api/control/v1/')){res.writeHead(404);res.end();return;}
+    const chunks:Buffer[]=[];
+    for await(const chunk of req)chunks.push(chunk);
+    const input=JSON.parse(Buffer.concat(chunks).toString());
+    res.setHeader('content-type','application/json');
+    const send=(status:number,data:unknown)=>{res.writeHead(status);res.end(JSON.stringify(data));};
+    if(!available){send(503,{});return;}
+    if(input.product!=='modra'||req.headers.authorization!=='Bearer '+adapter){send(401,{});return;}
+    const keyId=active===initial?firstId:nextId;
+    if(req.url==='/api/control/v1/heartbeat'){seenHeartbeat=input;send(200,{ok:true});return;}
+    if(req.url==='/api/control/v1/authorize'&&input.apiKey===active&&active){send(200,{spaceId,keyId});return;}
+    if(req.url==='/api/control/v1/introspect'&&active&&input.keyId===keyId&&input.spaceId===spaceId){send(200,{active:true});return;}
+    send(403,{});
+  });
+  authority.listen(0,'127.0.0.1');await once(authority,'listening');
+  t.after(async()=>{authority.closeAllConnections();await new Promise<void>(r=>authority.close(()=>r()));});
+  const address=authority.address();assert.ok(address&&typeof address==='object');
+  const url='http://127.0.0.1:'+address.port,registry=join(rootFor(t),'untouched','keys.json');
+  const req=await api(t,{MCP_CONTROL_URL:url,MCP_CONTROL_ADAPTER_TOKEN:adapter,
+    MCP_CONTROL_PUBLIC_URL:'https://console.example.test/mcp',MODRA_API_KEYS_FILE:registry,
+    MODRA_API_TOKEN:legacy,MODRA_ADMIN_TOKEN:token()});
+  const keyPath='/api/admin/keys';
+  assert.equal((await req(keyPath,'POST',legacy,{name:'not a writer'})).status,410);
+  assert.equal((await req('/admin/keys')).headers.get('location'),'https://console.example.test/mcp/admin/keys');
+  assert.equal((await req('/api/projects','GET',legacy)).status,401);
+  assert.equal((await req('/api/projects')).status,401);
+  const project=await req('/api/projects','POST',initial,{name:'retained space'});assert.equal(project.status,201);
+  const {id}=await project.json();
+  const login=await req('/api/login','POST',undefined,{token:initial});assert.equal(login.status,200);
+  const cookie=login.headers.get('set-cookie')!.split(';')[0];
+  const getWithCookie=(path:string)=>req(path,'GET',undefined,undefined,{cookie});
+  assert.equal((await getWithCookie('/api/projects/'+id)).status,200);
+  const events=await getWithCookie('/api/projects/'+id+'/events');assert.equal(events.status,200);
+  const reader=events.body!.getReader();assert.equal((await reader.read()).done,false);
+  active=rotated;
+  assert.equal((await req('/api/projects/'+id,'GET',rotated)).status,200);
+  assert.equal((await getWithCookie('/api/projects/'+id)).status,401);
+  assert.equal((await req('/api/projects/'+id,'GET',initial)).status,403);
+  assert.equal((await reader.read()).done,true);
+  available=false;
+  assert.equal((await req('/api/projects','GET',rotated)).status,503);
+  assert.equal((await req('/api/projects','GET',legacy)).status,401);
+  assert.equal(existsSync(registry),false);
+  assert.ok(seenHeartbeat);
+  assert.deepEqual([seenHeartbeat.mcpSessions,seenHeartbeat.viewerConnected,seenHeartbeat.viewerReady],[0,null,null]);
 });

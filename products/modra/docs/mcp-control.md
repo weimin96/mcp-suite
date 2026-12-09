@@ -1,4 +1,16 @@
-# MCP 共用管理入口
+# Modra 管理接入
+
+## 独立控制面模式
+
+在 Modra Runtime 同时配置 `MCP_CONTROL_URL`（独立控制面的服务根地址）与产品专属 `MCP_CONTROL_ADAPTER_TOKEN`；只配置一项或传空值会拒绝启动。可选 `MCP_CONTROL_PUBLIC_URL` 是浏览器能访问的管理中心根地址；未设置时不会把内网服务地址暴露给浏览器。两项连接配置都未设置才是下文的旧版独立模式。
+
+- 本模式不创建、读写本地 Key 注册表，不加载旧管理 API，不接受旧环境管理员或默认 Token。API Key 创建、轮换、撤销和授权均在独立控制面进行。已迁移且持有 Modra 授权的旧 `modra_sk_` 仍可打开原项目。
+- 每次产品请求校验归属；登录 Cookie 只携带签名后的 Key ID、Space ID、有效期等信息，不保存原始 Key。已有 SSE 按 Key 每 5 秒复查；拒绝或控制面不通（请求超时 3 秒）即关闭；已完成或正在执行的调用不会倒销。建议显式配置独立、随机的 `MODRA_SESSION_SECRET` 以便重启后维持 Cookie。
+- Modra 对外 MCP 是无状态的；心跳中的 MCP 持久会话数为 0。Modra 不报告无法观测的 Viewer 实例/就绪数量。心跳只上报运行指标，不含提示词、工具参数、模型或项目内容。
+- **切换和回滚不是删环境变量。** 先冻结源端写入，按控制面迁移文档导入并核验最新授权、撤销、轮换和 Space ID，再启用托管。回滚须冻结新写入，从控制面导出最新兼容注册表，核验后才恢复单一旧写进程；不可回退到切换前的过时快照。
+- Docker 从 monorepo 根目录 `docker build -f products/modra/Dockerfile .`；Compose 用 `docker compose -f products/modra/compose.yaml ...`，保留原数据卷挂载位置。
+
+## 旧模式：以 Modra 作为管理入口（仅兼容）
 
 运行 Modra 后，用 **`/admin/keys`** 管平台密钥和产品授权，用 **`/admin/monitor`** 看三个服务。无需单独的管理服务、新端口或额外数据库。Modra 的项目、Cookie、版本、网格、Worker 和 SSE 继续由 Modra 管；地图的 Viewer 和命令在各自的 Runtime 执行，不把地图数据搬进 Modra。
 
@@ -28,5 +40,5 @@
 
 - v1 密钥注册表读取默认仅 Modra，旧 `modra_sk_`、已分配的 space、模型目录不变。第一次写回原子更新为 v2，权限只存聚合状态，密钥只存哈希和尾号提示。新空间 UUID 与 Key ID 不同，轮换永远保留空间。要给旧式 Key 授地图权限，先轮换并把新凭据交给客户，再开启产品授权。不读取或复制地图项目。
 - 操作前停止写入并安全备份注册表和项目数据目录。旧代码不理解 v2；**不要把注册表降级/只改版本号**，也不要恢复旧快照而复活已吊销的凭据。需要暂退集中接入时先停止地图端接受集中 Key，保留 v2 文件及支持 v2 的 Modra 版本；完整灾备恢复需复核恢复点之后的权限变化、吊销状态和轮换。项目目录不需要换 space。单注册表部署只支持一个 Modra 写进程（内部几何 Worker 不写该表）。
-- 两地图的**唯一公共连接源码**是本仓库的 [tools/mcp-map-connection](../tools/mcp-map-connection/README.md)。它是源码/生成工具，不是第四个服务；不在 npm workspaces 内，也不是 Modra 运行时依赖。编辑这里，给地图生成带哈希的快照，提交到各自仓库供独立 Docker 构建；不要手改 vendor。具体生成和 `--check` 命令见链接。
-- 改权限时，跑 `npm run typecheck`、在 `apps/server` 运行 `node --import tsx --test src/api-keys.test.ts src/control-plane.test.ts` 和现有完整测试；几何测试需要先按项目环境构建 Rust kernel。两端生产构建后（`npm run build -w @modra/server && npm run build -w @modra/web`），有本机 agent-browser 时运行 `node scripts/smoke-control-ui.mjs` 验证真实浏览器的建 Key/改授权和宽窄屏监控。均使用临时测试凭据和数据目录。修改公共内核还应在 `tools/mcp-map-connection` 跑 `npm test`，对两个产品运行生成物校验，再分别跑真实 Runtime/Viewer（授权/拒绝、轮换后保留绑定、两个空间同名会话隔离、就绪与断连状态）。
+- 两地图共享源码现位于仓库根目录 [packages/map-connection](../../../packages/map-connection)；直接使用 Workspace 依赖，不再维护快照或同步脚本。平台授权 HTTP 客户端位于 [packages/control-client](../../../packages/control-client)。
+- 根目录执行 `npm run typecheck:modra`、`npm run test:modra`。新增托管 HTTP 测试同时覆盖“无本地写入、旧 Key 授权、轮换不迁空间、Cookie/SSE 撤权和拒绝回退”；不等同于实际 PostgreSQL 迁移、多实例或线上验收。

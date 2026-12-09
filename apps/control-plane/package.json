@@ -1,0 +1,17 @@
+{
+  "name": "@mcp-suite/control-plane",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --import tsx src/main.ts",
+    "start": "node dist/main.js",
+    "build": "tsup --config tsup.config.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "import-registry": "node --import tsx src/migrate.ts",
+    "export-registry": "node --import tsx src/export.ts"
+  },
+  "dependencies": {"@mcp-suite/control-contracts": "1.0.0", "express": "^5.1.0", "pg": "^8.16.3"},
+  "devDependencies": {"@types/express":"^5.0.3","@types/node":"^24.10.0","@types/pg":"^8.15.5","typescript":"^5.9.3","tsx":"^4.23.0","tsup":"^8.5.1"}
+}

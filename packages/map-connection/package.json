@@ -16,10 +16,18 @@
     "./browser": {
       "types": "./dist/map-connection-policy.d.ts",
       "import": "./dist/map-connection-policy.js"
+    },
+    "./viewer-access": {
+      "types": "./dist/viewer-access.d.ts",
+      "import": "./dist/viewer-access.js"
     }
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@mcp-suite/control-client": "1.0.0",
+    "@mcp-suite/control-contracts": "1.0.0"
   }
 }

@@ -33,7 +33,9 @@ import {
 import { isBridgeFailure } from './tool-result.js'
 import { resolveBrowserTarget } from './browser-session-router.js'
 import { BrowserCommandGateway, BrowserCommandNotDispatchedError } from './browser-command-gateway.js'
-import { bindControlRequest, controlContext, controlViewerTickets } from './map-control.js'
+import { bindControlRequest, controlContext, type ManagedRequestContext } from './map-control.js'
+import { createRuntimeHeartbeat, introspectControlKey } from '@mcp-suite/control-client'
+import { ManagedViewerAccess } from '@mcp-suite/map-connection/viewer-access'
 import { ControlError, isAdapterAuthorized, isControlKey, isControlSessionId } from '@mcp-suite/map-connection/server'
 import { authorizeHttp, checkNetworkRequest, createNetworkPolicy, requestCredential } from './network-policy.js'
 import type { NetworkPolicy } from './network-policy.js'
@@ -483,8 +485,9 @@ const runtimeResourceDependencies: RuntimeResourceDependencies = {
   viewerOrigin: () => resolveCesiumMcpAppViewerOrigin(_relayPort || _runtimeHttpPort),
   getViewerSessionCredential: id => {
     if (!isControlSessionId(id)) return getViewerSessionCredential(id)
-    if (controlContext.getStore()?.sessionId !== id) throw new Error('Viewer session is not authorized')
-    return controlViewerTickets.issue(id)
+    const scope = controlContext.getStore()
+    if (scope?.sessionId !== id) throw new Error('Viewer session is not authorized')
+    return scope.access.issue(id, scope.grant)
   },
 }
 
@@ -1638,30 +1641,29 @@ async function handleAssetHttpRequest(
   }
 }
 
+function viewerCounts() {
+  const connected = [...browserClients.entries()].filter(([, ws]) => ws.readyState === WebSocket.OPEN)
+  return { viewerConnected:connected.length, viewerReady:connected.filter(([id]) => browserGateway.phase(id) === 'ready').length }
+}
+
 /** HTTP 请求处理：POST /api/command */
 async function handleHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
   policy: NetworkPolicy,
   maxJsonBodyBytes = maxHttpJsonBodyBytes,
-  maxMcpBodyBytes = maxMcpHttpBodyBytes,
   maxCommandBatch = maxCommandBatchSize,
+  viewerAccess?: ManagedViewerAccess,
 ) {
   const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname
-  if (requestPath === '/mcp') {
-    await _handleMcpRequest(req, res, policy, maxMcpBodyBytes)
-    return
-  }
 
   if (requestPath === '/api/control/v1/status') {
     if (!authorizeHttp(req, res, { ...policy, token: undefined })) return
     res.setHeader('Cache-Control', 'no-store')
     if (!policy.control || req.method !== 'GET') { res.writeHead(404).end(); return }
     if (!isAdapterAuthorized(policy.control, req.headers.authorization)) { res.writeHead(401).end(); return }
-    const connected = [...browserClients.entries()].filter(([, ws]) => ws.readyState === WebSocket.OPEN)
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-      product: 'cesium', viewerConnected: connected.length,
-      viewerReady: connected.filter(([id]) => browserGateway.phase(id) === 'ready').length,
+      product: 'cesium', ...viewerCounts(),
     }))
     return
   }
@@ -1675,10 +1677,10 @@ async function handleHttpRequest(
     )
     const sessionId = resolved.context?.sessionId
     const supplied = requestCredential(req)
-    if (sessionId && isControlSessionId(sessionId) && req.method !== 'OPTIONS' &&
-        (!policy.control || !controlViewerTickets.verify(sessionId, supplied))) {
-      res.writeHead(401).end()
-      return
+    if (sessionId && isControlSessionId(sessionId) && req.method !== 'OPTIONS') {
+      try {
+        if (!await viewerAccess?.allows(sessionId, supplied)) { res.writeHead(401).end(); return }
+      } catch { res.writeHead(503).end(); return }
     }
     const token = sessionId
       ? (isControlSessionId(sessionId) ? supplied : viewerSessionCredentials.get(sessionId))
@@ -2030,18 +2032,36 @@ export function createRuntimeHttpServer(
   if (!Number.isSafeInteger(commandBatchLimit) || commandBatchLimit < 1) {
     throw new Error('maxCommandBatchSize must be a positive safe integer')
   }
+  const viewerAccess = policy.control ? new ManagedViewerAccess((keyId,spaceId) =>
+    introspectControlKey(policy.control, 'cesium', keyId, spaceId)) : undefined
+  let inFlightRequests = 0
+  // Both the Viewer port and the dedicated --transport http port share this
+  // ingress; a ticket minted on either must be accepted by the same WS listener.
+  const serveMcp = (req: IncomingMessage, res: ServerResponse) => {
+    ++inFlightRequests
+    res.once('close', () => { --inFlightRequests })
+    return _handleMcpRequest(req, res, policy, options.maxMcpBodyBytes, viewerAccess)
+  }
   const httpServer = createServer((req, res) => {
+    if (new URL(req.url ?? '/', 'http://localhost').pathname === '/mcp') { void serveMcp(req,res); return }
     void handleHttpRequest(
       req,
       res,
       policy,
       options.maxJsonBodyBytes ?? maxHttpJsonBodyBytes,
-      options.maxMcpBodyBytes ?? maxMcpHttpBodyBytes,
-      commandBatchLimit,
+      commandBatchLimit, viewerAccess,
     )
+  })
+  let stopHeartbeat = () => {}
+  httpServer.once('listening', () => {
+    // HTTP MCP is stateless. Viewer bindings and stored map sessions are not MCP transports.
+    stopHeartbeat = createRuntimeHeartbeat(policy.control, 'cesium', () => ({
+      mcpSessions:0, inFlightRequests, ...viewerCounts(),
+    }))
   })
   reservedRuntimeHttpServer = httpServer
   const releaseReservation = () => {
+    stopHeartbeat(); viewerAccess?.close()
     if (reservedRuntimeHttpServer === httpServer) reservedRuntimeHttpServer = undefined
   }
   httpServer.once('close', releaseReservation)
@@ -2061,7 +2081,7 @@ export function createRuntimeHttpServer(
       const sessionId = requestedSessionId ?? 'default'
       const central = isControlSessionId(sessionId)
       const supplied = requestCredential(req, true)
-      if (central && (!policy.control || !controlViewerTickets.verify(sessionId, supplied))) {
+      if (central && (!viewerAccess || !supplied)) {
         done(false, 401, 'Valid Viewer ticket required')
         return
       }
@@ -2080,11 +2100,12 @@ export function createRuntimeHttpServer(
         done(false, 503, 'Map session capacity reached')
         return
       }
-      if (central && !controlViewerTickets.admit(sessionId, supplied)) {
-        done(false, 401, 'Valid Viewer ticket required')
-        return
-      }
-      done(true)
+      if (!central) { done(true); return }
+      void viewerAccess!.allows(sessionId, supplied).then(allowed => {
+        if (req.socket.destroyed) return
+        if (!allowed || !viewerAccess!.admit(sessionId, supplied)) { done(false,401,'Valid Viewer ticket required'); return }
+        done(true)
+      }).catch(() => { if (!req.socket.destroyed) done(false,503,'Control unavailable') })
     },
     handleProtocols: protocols => protocols.has('cesium-mcp') ? 'cesium-mcp' : false,
   })
@@ -2092,8 +2113,8 @@ export function createRuntimeHttpServer(
   // Prevent unhandled error crash when httpServer fails to bind
   wss.on('error', () => { /* handled by httpServer error listener in _tryListen */ })
 
-  _setupWss(wss)
-  return httpServer
+  _setupWss(wss, viewerAccess)
+  return Object.assign(httpServer,{serveMcp})
 }
 
 async function startServer() {
@@ -2106,7 +2127,7 @@ async function startServer() {
     console.error('[cesium-mcp-runtime] POST /api/command — 推送地图命令')
     console.error('[cesium-mcp-runtime] POST /api/relay   — 命令中继（request-response）')
     console.error('[cesium-mcp-runtime] GET  /api/status  — 连接状态')
-    return
+    return httpServer.serveMcp
   }
 
   // Phase 2: port in use — check if it's another cesium-mcp-runtime
@@ -2127,7 +2148,7 @@ async function startServer() {
       _runtimeHttpPort = tryPort
       console.error(`[cesium-mcp-runtime] Port ${WS_PORT} occupied by another service, using port ${tryPort}`)
       console.error(`[cesium-mcp-runtime] HTTP + WebSocket server on http://localhost:${tryPort}`)
-      return
+      return altServer.serveMcp
     }
     altServer.close()
   }
@@ -2135,10 +2156,16 @@ async function startServer() {
   console.error(`[cesium-mcp-runtime] Could not find available port (tried ${WS_PORT}-${WS_PORT + MAX_PORT_RETRIES}), WebSocket server disabled`)
 }
 
-function _setupWss(wss: WebSocketServer) {
+function _setupWss(wss: WebSocketServer, viewerAccess?: ManagedViewerAccess) {
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const connectionUrl = new URL(req.url ?? '/', 'http://localhost')
     const sessionId = connectionUrl.searchParams.get('session') ?? 'default'
+    if (isControlSessionId(sessionId)) {
+      if (!viewerAccess) { ws.close(1008,'Managed access unavailable'); return }
+      ws.once('close', viewerAccess.watch(sessionId, requestCredential(req,true),
+        () => ws.close(1008,'Viewer authorization ended')))
+      if (ws.readyState !== WebSocket.OPEN) return
+    }
     const isRuntimeViewer = connectionUrl.searchParams.get('client') === 'runtime-viewer-v1'
     try {
       mapSessions.setConnected(sessionId, true)
@@ -2399,6 +2426,7 @@ async function _handleMcpRequest(
   res: ServerResponse,
   policy = networkPolicy,
   maxBodyBytes = maxMcpHttpBodyBytes,
+  viewerAccess?: ManagedViewerAccess,
 ) {
   const isCentral = isControlKey(requestCredential(req))
   if (!authorizeHttp(req, res, isCentral ? { ...policy, token: undefined } : policy)) return
@@ -2427,9 +2455,9 @@ async function _handleMcpRequest(
     return
   }
 
-  let scope: MapRequestContext | undefined
+  let scope: ManagedRequestContext | undefined
   if (isCentral) {
-    try { scope = await bindControlRequest(req, policy, _relayPort > 0) }
+    try { scope = await bindControlRequest(req, policy, _relayPort > 0, viewerAccess) }
     catch (error) {
       writeMcpRequestError(res, error instanceof ControlError ? error.status : 503, -32000,
         error instanceof ControlError ? error.message : 'Control authorization unavailable')
@@ -2507,12 +2535,12 @@ export async function main(argv: string[] = []) {
   if (configuredStateDirectory && !redisStateClient) {
     console.error(`[cesium-mcp-runtime] Persistent state: ${configuredStateDirectory}`)
   }
-  await startServer()
+  const serveMcp = await startServer()
 
   if (transportArg === 'http') {
     // Streamable HTTP transport mode
     const port = mcpPortArg || WS_PORT + 100 // default: WS_PORT + 100 (e.g. 9200)
-    const mcpHttpServer = createServer(_handleMcpRequest)
+    const mcpHttpServer = createServer(serveMcp ?? _handleMcpRequest)
     mcpHttpServer.listen(port, networkPolicy.host, () => {
       const allToolCount = _toolDefs.size
       const defaultToolCount = _configuredState.enabledTools.size + cesiumRuntimeAlwaysToolNames.length

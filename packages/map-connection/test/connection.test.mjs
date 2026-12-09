@@ -1,24 +1,17 @@
 import {test, before, after} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
-import {mkdtemp, writeFile, readFile, rm} from 'node:fs/promises'
-import {tmpdir} from 'node:os'
+import {readFile} from 'node:fs/promises'
 import {join} from 'node:path'
-import {pathToFileURL,fileURLToPath} from 'node:url'
-import {stripTypeScriptTypes} from 'node:module'
+import {fileURLToPath} from 'node:url'
 const root = fileURLToPath(new URL('../',import.meta.url))
-let dir, lib, server, url, other, otherUrl, observed, redirected=0
+let lib, server, url, other, otherUrl, observed, redirected=0
 const key='mcpctl_test_key'
 const adapter='distinct-adapter-test-key'
 const space='00000000-0000-4000-8000-123456789abc'
 let reply
 before(async()=>{
-  dir=await mkdtemp(join(tmpdir(),'mcp-map-test-')); await writeFile(join(dir,'package.json'),'{"type":"module"}')
-  for(const n of ['map-connection-policy','mcp-map-connection']) {
-    const ts=await readFile(join(root,'src',n+'.ts'),'utf8')
-    await writeFile(join(dir,n+'.js'),stripTypeScriptTypes(ts,{mode:'strip'}))
-  }
-  lib=await import(pathToFileURL(join(dir,'mcp-map-connection.js')))
+  lib=await import('../dist/mcp-map-connection.js')
   other=createServer((_req,res)=>{redirected++;res.end('{}')})
   await new Promise(r=>other.listen(0,'127.0.0.1',r));otherUrl='http://127.0.0.1:'+other.address().port
   server=createServer((req,res)=>{
@@ -36,7 +29,6 @@ before(async()=>{
 })
 after(async()=>{
   for(const srv of [server,other]) if(srv) {srv.closeAllConnections();await new Promise(r=>srv.close(r))}
-  if(dir)await rm(dir,{force:true,recursive:true})
 })
 const conf=()=>lib.readControlConfig({MCP_CONTROL_URL:url+'/',MCP_CONTROL_ADAPTER_TOKEN:adapter})
 const check=(status)=> e=>e instanceof lib.ControlError && e.status===status && !e.message.includes(key) && !e.message.includes(adapter)
