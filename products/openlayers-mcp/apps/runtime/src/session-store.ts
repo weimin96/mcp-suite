@@ -1,3 +1,5 @@
+import {installWorkflowTables,useWorkflowTables} from './analysis-workflow-store.js'
+import type {AnalysisWorkflowTool} from '@openlayers-mcp/contracts'
 import { createHash } from 'node:crypto'
 import { constants, closeSync, fstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
@@ -88,7 +90,17 @@ export class SessionStore {
       this.db.prepare('SELECT id,fingerprint,revision FROM ol_commit LIMIT 0').all()
       this.db.prepare('SELECT placed,direction,layers_json,layers_hash,bytes FROM ol_history LIMIT 0').all()
       if (this.db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw new Error('OpenLayers sessions require a local SQLite disk with WAL support')
+      this.tx(()=>installWorkflowTables(this.db))
     } catch (e) { this.close(); throw e }
+  }
+  analysisWorkflow(sid:string,action:AnalysisWorkflowTool,params:unknown){
+    checkSession(sid)
+    const readOnly=['preview_analysis_workflow','list_analysis_workflows','get_analysis_workflow','get_analysis_run'].includes(action)
+    try{return this.tx(()=>useWorkflowTables(this.db,sid,action,params,()=>this.load(sid)),readOnly)}
+    catch(e){
+      if(e instanceof Error && 'code' in e && String(e.code).startsWith('ERR_SQLITE'))throw new Error('Analysis workflow storage unavailable')
+      throw e
+    }
   }
   close() {
     if (!this.closed) { this.closed=true; this.db.close() }

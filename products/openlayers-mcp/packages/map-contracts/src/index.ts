@@ -204,3 +204,5 @@ export const MCP_LAYER_EXPORT_BYTES = 1024 * 1024
 export function needsSavedSession(tool:MapToolName): boolean {
   return tool === 'apply_batch_attributes' || Object.hasOwn(savedFeatureSchemas,tool) || Object.hasOwn(spatialResultSchemas,tool)
 }
+
+export * from './analysis-workflow.js'

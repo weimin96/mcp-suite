@@ -1,3 +1,4 @@
+import {registerAnalysisWorkflowTools} from './analysis-workflow-mcp.js'
 import { McpServer } from '@modelcontextprotocol/server'
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server'
 import { z } from 'zod'
@@ -183,6 +184,7 @@ export function createMapMcpServer(
     return {content:[{type:'text',text:resultText(info)}],structuredContent:info}
   })
 
+  registerAnalysisWorkflowTools(server,broker,sessionId)
   return server
 }
 

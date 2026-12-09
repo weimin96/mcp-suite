@@ -1,3 +1,4 @@
+import type {AnalysisWorkflowTool} from '@openlayers-mcp/contracts'
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { IncomingMessage, Server } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -126,6 +127,11 @@ export class MapCommandBroker {
     this.requireViewerTicket = options.requireViewerTicket ?? false
     this.allowedOrigins = options.allowedOrigins ? new Set(options.allowedOrigins) : undefined
     this.websocketServer.on('connection', (socket, request) => this.handleConnection(socket, request))
+  }
+
+  analysisWorkflow(sessionId:string,action:AnalysisWorkflowTool,params:unknown){
+    if(!this.store)throw new Error('Analysis workflows require SQLite persistence')
+    return this.store.analysisWorkflow(sessionId,action,params)
   }
 
   requiresTicket(sessionId: string): boolean {
