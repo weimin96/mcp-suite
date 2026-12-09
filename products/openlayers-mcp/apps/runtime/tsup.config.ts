@@ -5,6 +5,7 @@ export default defineConfig({
   outDir: 'dist',
   format: ['esm'],
   platform: 'node',
+  removeNodeProtocol: false,
   target: 'node22',
   splitting: false,
   sourcemap: true,

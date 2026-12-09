@@ -12,6 +12,8 @@
         <h1 class="sr-only">OpenLayers GIS MCP</h1>
         <div class="brand"><span class="brand-mark">O</span><span>OpenLayers MCP</span></div>
         <div class="toolbar" role="toolbar" aria-label="地图工具">
+          <button id="undo-edit" class="tool-button" type="button" title="撤销上一次图层修改" hidden disabled>撤销</button>
+          <button id="redo-edit" class="tool-button" type="button" title="重做上一次图层修改" hidden disabled>重做</button>
           <button class="tool-button active" data-mode="none" type="button">浏览</button>
           <button class="tool-button" data-mode="select" type="button">点选</button>
           <button class="tool-button" data-mode="edit-geometry" type="button" title="点选要素，编辑 WGS84 坐标">编辑几何</button>

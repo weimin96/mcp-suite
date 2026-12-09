@@ -1,7 +1,8 @@
 import Feature from 'ol/Feature.js'
 import GeoJSON from 'ol/format/GeoJSON.js'
 import type Geometry from 'ol/geom/Geometry.js'
-import { parseFeatureCollection, type GeoJsonFeatureCollection } from '@openlayers-mcp/core'
+import { MCP_LAYER_EXPORT_BYTES } from '@openlayers-mcp/contracts'
+import { parseFeatureCollection, randomUuidV4, type GeoJsonFeatureCollection } from '@openlayers-mcp/core'
 
 const projection = { dataProjection: 'EPSG:4326', featureProjection: 'EPSG:3857' }
 const format = new GeoJSON()
@@ -33,11 +34,7 @@ function geometryVersion(feature: Feature<Geometry>): string {
   const geom = feature.getGeometry(), revision = geom?.getRevision()
   const known = versions.get(feature)
   if (known && known.geom === geom && known.revision === revision) return known.token
-  // Browser Viewer supports HTTP on intranets, where randomUUID may be unavailable.
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = ((bytes[6] ?? 0) & 15) | 64; bytes[8] = ((bytes[8] ?? 0) & 63) | 128
-  const hex = Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('')
-  const token = [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
+  const token = randomUuidV4()
   versions.set(feature,{geom,revision,token})
   return token
 }
@@ -121,7 +118,7 @@ export function readLayerFeatures(data: GeoJsonFeatureCollection, layerId: strin
   })
 }
 
-export const MCP_EXPORT_BYTES = 1024 * 1024
+export const MCP_EXPORT_BYTES = MCP_LAYER_EXPORT_BYTES
 export function writeLayerFeatures(features: Feature<Geometry>[], maxBytes?: number): GeoJsonFeatureCollection {
   const rows: GeoJsonFeatureCollection['features'] = []
   const out: GeoJsonFeatureCollection = {type:'FeatureCollection', features:rows}

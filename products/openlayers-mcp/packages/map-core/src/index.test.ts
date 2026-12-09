@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createStableId, isCoordinate, isValidSessionId, parseFeatureCollection } from './index.js'
 
 describe('map-core domain validation', () => {
@@ -44,3 +44,13 @@ describe('map-core domain validation', () => {
   })
 })
 
+
+it('generates v4 IDs over plain HTTP without crypto.randomUUID', () => {
+  const original=crypto
+  vi.stubGlobal('crypto',{getRandomValues:original.getRandomValues.bind(original)})
+  try {
+    const a=createStableId('drawing'), b=createStableId('drawing')
+    expect(a).toMatch(/^drawing_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    expect(a).not.toBe(b)
+  } finally { vi.unstubAllGlobals() }
+})

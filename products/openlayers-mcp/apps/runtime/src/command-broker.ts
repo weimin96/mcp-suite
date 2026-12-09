@@ -2,15 +2,17 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { IncomingMessage, Server } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { RawData } from 'ws'
-import type { MapCommandResult, MapToolName, MapViewerStatus } from '@openlayers-mcp/contracts'
+import { mapToolWrites, MCP_LAYER_EXPORT_BYTES, type MapCommandResult, type MapToolName, type MapViewerStatus } from '@openlayers-mcp/contracts'
 import { isValidSessionId } from '@openlayers-mcp/core'
 import { isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
 
 import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
+import type { SessionStore } from './session-store.js'
 
 interface ViewerConnection {
   socket: WebSocket
   status: MapViewerStatus
+  awaitingHydration: number | undefined
 }
 
 interface ViewerReadyMessage {
@@ -18,6 +20,7 @@ interface ViewerReadyMessage {
   sessionId: string
   engine: 'openlayers'
   protocolVersion: 1
+  persistence?: true
 }
 
 interface ViewerResultMessage {
@@ -26,7 +29,11 @@ interface ViewerResultMessage {
   result: MapCommandResult
 }
 
-type ViewerMessage = ViewerReadyMessage | ViewerResultMessage | {
+type ViewerMessage = ViewerReadyMessage | ViewerResultMessage
+| {type:'session_hydrated';revision:number}
+| {type:'session_commit';id:string;baseRevision:number;snapshot:unknown}
+| {type:'session_history';id:string;baseRevision:number;direction:'undo'|'redo'}
+| {
   type: 'event'
   event: string
   data?: unknown
@@ -53,10 +60,20 @@ function decodeMessage(raw: RawData): ViewerMessage {
     return message as unknown as ViewerReadyMessage
   }
   if (message.type === 'result') {
-    if (typeof message.id !== 'string' || !message.result || typeof message.result !== 'object') {
+    if (typeof message.id !== 'string' || !message.result || typeof message.result !== 'object'
+      || typeof (message.result as Record<string,unknown>).success !== 'boolean') {
       throw new TypeError('Invalid Viewer command result')
     }
     return message as unknown as ViewerResultMessage
+  }
+  if (message.type === 'session_hydrated' && Number.isSafeInteger(message.revision) && Number(message.revision) >= 0) {
+    return message as unknown as ViewerMessage
+  }
+  if ((message.type === 'session_commit' || message.type === 'session_history') &&
+    typeof message.id === 'string' && message.id.length > 0 && message.id.length <= 128 &&
+    Number.isSafeInteger(message.baseRevision) && Number(message.baseRevision) >= 0 &&
+    (message.type === 'session_commit' || message.direction === 'undo' || message.direction === 'redo')) {
+    return message as unknown as ViewerMessage
   }
   if (message.type === 'event' && typeof message.event === 'string') {
     return message as unknown as ViewerMessage
@@ -67,10 +84,20 @@ function decodeMessage(raw: RawData): ViewerMessage {
 export class ViewerUnavailableError extends Error {}
 export class ViewerCommandTimeoutError extends Error {}
 
+function publicStoreError(error:unknown): Error {
+  // Keep product validation/CAS errors actionable, never send SQL, filesystem
+  // paths or SQLite driver messages over MCP / WebSocket.
+  if (error instanceof Error && 'code' in error &&
+    ['INVALID_SNAPSHOT','INVALID_COMMIT','REVISION_CONFLICT','COMMIT_ID_REUSE','NO_HISTORY'].includes(String(error.code))) return error
+  return new Error('Session storage unavailable')
+}
+
 export class MapCommandBroker {
   private readonly websocketServer = new WebSocketServer({ noServer: true, maxPayload: 34 * 1024 * 1024 })
   private readonly viewers = new Map<string, ViewerConnection>()
   private readonly pending = new PendingAcks<WebSocket, unknown>(512)
+  private readonly mutations = new Map<string,{socket:WebSocket; revision?:number}>()
+  private readonly store: SessionStore | undefined
   private readonly managedAccess: ManagedViewerAccess | undefined
   private readonly timeoutMs: number
   private readonly requireViewerTicket: boolean
@@ -78,11 +105,13 @@ export class MapCommandBroker {
   private readonly tickets = new Map<string, { sessionId: string; expiresAt: number }>()
 
   constructor(options: {
+    store?: SessionStore | undefined
     managedAccess?: ManagedViewerAccess | undefined
     timeoutMs?: number
     requireViewerTicket?: boolean
     allowedOrigins?: string[]
   } = {}) {
+    this.store = options.store
     this.managedAccess = options.managedAccess
     this.timeoutMs = options.timeoutMs ?? 10_000
     this.requireViewerTicket = options.requireViewerTicket ?? false
@@ -144,32 +173,83 @@ export class MapCommandBroker {
     params: Record<string, unknown>,
   ): Promise<unknown> {
     const viewer = this.viewers.get(sessionId)
-    if (!viewer || viewer.socket.readyState !== WebSocket.OPEN) {
+    // Never return an optimistic Viewer layer list or export an uncommitted edit.
+    if (this.store && (action === 'list_layers' || action === 'export_layer_geojson')) {
+      const layers = this.useStore(s => s.load(sessionId)).snapshot?.layers ?? []
+      if (action === 'list_layers') return layers.map(({id,name,type,visible,data}) =>
+        ({id,name,type,visible,featureCount:data.features.length}))
+      const layer = layers.find(layer => layer.id === params.id)
+      if (!layer) throw new Error('Layer not found: ' + params.id)
+      if (Buffer.byteLength(JSON.stringify(layer.data)) > MCP_LAYER_EXPORT_BYTES) throw new Error('Layer export exceeds the 1 MiB MCP limit; use Viewer download')
+      return layer.data
+    }
+    if (!viewer || viewer.socket.readyState !== WebSocket.OPEN || viewer.awaitingHydration !== undefined) {
       throw new ViewerUnavailableError(`Map Viewer is not connected for session "${sessionId}"`)
     }
     if (this.pending.size >= 512) throw new Error('Map command queue is full (512 pending commands)')
 
-    const id = randomUUID()
-    return this.pending.request(id, viewer.socket, this.timeoutMs,
-      () => viewer.socket.send(JSON.stringify({ type: 'command', id, action, params })),
-      () => new ViewerCommandTimeoutError(`Map command "${action}" timed out after ${this.timeoutMs}ms`))
+    const id = 'mcp-' + randomUUID()
+    if (this.store && mapToolWrites[action]) this.mutations.set(id,{socket:viewer.socket})
+    try {
+      return await this.pending.request(id, viewer.socket, this.timeoutMs,
+        () => viewer.socket.send(JSON.stringify({ type: 'command', id, action, params })),
+        () => new ViewerCommandTimeoutError(`Map command "${action}" timed out after ${this.timeoutMs}ms`))
+    } catch (error) {
+      const revision = this.mutations.get(id)?.revision
+      if (revision !== undefined) throw new Error(`Map mutation committed at revision ${revision}, but the Viewer did not confirm the result. Read the committed state before retrying.`)
+      throw error
+    } finally { this.mutations.delete(id) }
   }
 
   getViewerStatuses(): MapViewerStatus[] {
-    return [...this.viewers.values()].map(({ status }) => ({ ...status }))
+    return [...this.viewers.values()].filter(v => v.awaitingHydration === undefined).map(({ status }) => ({ ...status }))
   }
 
   getConnectionCounts(): { viewerConnected: number; viewerReady: number } {
     const open = (socket: WebSocket) => socket.readyState === WebSocket.OPEN
     return {
       viewerConnected: [...this.websocketServer.clients].filter(open).length,
-      viewerReady: [...this.viewers.values()].filter(viewer => open(viewer.socket)).length,
+      viewerReady: [...this.viewers.values()].filter(viewer => open(viewer.socket) && viewer.awaitingHydration === undefined).length,
     }
   }
 
   isConnected(sessionId: string): boolean {
     const viewer = this.viewers.get(sessionId)
-    return Boolean(viewer && viewer.socket.readyState === WebSocket.OPEN)
+    return Boolean(viewer && viewer.socket.readyState === WebSocket.OPEN && viewer.awaitingHydration === undefined)
+  }
+
+  get durable(): boolean { return Boolean(this.store) }
+
+  private useStore<T>(fn:(store:SessionStore)=>T):T {
+    if (!this.store) throw new Error('Session persistence is not enabled')
+    try { return fn(this.store) } catch (error) { throw publicStoreError(error) }
+  }
+
+  sessionStatus(sessionId: string) {
+    return this.store ? {durable:true, ...this.useStore(s => s.status(sessionId))} : {durable:false}
+  }
+
+  moveHistory(sessionId:string, direction:'undo'|'redo', expectedRevision?:number, operationId?:string) {
+    const result = this.useStore(s => s.moveHistory(sessionId,expectedRevision ?? s.status(sessionId).revision,
+      operationId ?? randomUUID(),direction))
+    const viewer = this.viewers.get(sessionId)
+    if (!result.replayed && viewer && viewer.socket.readyState === WebSocket.OPEN) this.sync(sessionId,viewer)
+    return result
+  }
+
+  // While a snapshot is on the wire, earlier commands may still be queued
+  // in the browser. They cannot settle a command or replace the canonical state.
+  private sync(sessionId:string, viewer:ViewerConnection): void {
+    this.pending.rejectClient(viewer.socket,new Error('Map commands interrupted by session resynchronization'))
+    try {
+      const state = this.useStore(s => s.load(sessionId))
+      viewer.awaitingHydration = state.revision
+      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,...state}))
+    } catch {
+      // The preceding commit may already be durable. Force fresh hydration on
+      // reconnect rather than emitting a second, contradictory commit outcome.
+      viewer.socket.close(1011,'Session synchronization unavailable')
+    }
   }
 
   close(): Promise<void> {
@@ -213,7 +293,8 @@ export class MapCommandBroker {
         const message = decodeMessage(raw)
         if (message.type === 'ready') {
           if (message.sessionId !== expectedSessionId) throw new Error('Viewer sessionId does not match its connection URL')
-          if (sessionId && sessionId !== message.sessionId) throw new Error('Viewer session cannot change after connection')
+          if (sessionId) throw new Error('Viewer has already sent its handshake')
+          if (this.store && message.persistence !== true) throw new Error('A persistence-capable Viewer is required for this session')
           // A connection may complete its ready handshake after a newer ticket
           // already took over, even if its own HTTP upgrade was authorized.
           if (isControlSessionId(expectedSessionId) && !this.managedAccess?.admit(expectedSessionId, this.viewerTicket(request))) {
@@ -226,8 +307,9 @@ export class MapCommandBroker {
             this.pending.rejectClient(previous.socket, new ViewerUnavailableError('Viewer connection was replaced'))
             previous.socket.close(VIEWER_REPLACED_CLOSE_CODE, 'Viewer connection replaced')
           }
-          this.viewers.set(sessionId, {
+          const viewer:ViewerConnection = {
             socket,
+            awaitingHydration:undefined,
             status: {
               sessionId,
               connected: true,
@@ -235,25 +317,67 @@ export class MapCommandBroker {
               protocolVersion: 1,
               connectedAt: new Date().toISOString(),
             },
-          })
+          }
+          this.viewers.set(sessionId, viewer)
+          if (this.store) this.sync(sessionId,viewer)
+          else if (message.persistence) socket.send(JSON.stringify({type:'session_sync',durable:false,revision:0,snapshot:null}))
+          return
+        }
+
+        const viewer = this.viewers.get(expectedSessionId)
+        if (!sessionId || !viewer || viewer.socket !== socket) throw new Error('Viewer is not the active session connection')
+        if (message.type === 'session_hydrated') {
+          if (!this.store) throw new Error('Session persistence is disabled')
+          // An earlier restore may finish after a newer sync was already sent.
+          if (message.revision === viewer.awaitingHydration) viewer.awaitingHydration = undefined
+          return
+        }
+        if (message.type === 'session_commit' || message.type === 'session_history') {
+          if (!this.store) throw new Error('Session persistence is disabled')
+          const mutation = this.mutations.get(message.id)
+          try {
+            if (viewer.awaitingHydration !== undefined) throw new Error('Session hydration is incomplete')
+            if (message.id.startsWith('mcp-') && (!mutation || mutation.socket !== socket || message.type !== 'session_commit')) {
+              throw new Error('Command expired or is not a pending map mutation')
+            }
+            const outcome = message.type === 'session_commit'
+              ? this.store.commit(sessionId,message.baseRevision,message.id,message.snapshot)
+              : this.store.moveHistory(sessionId,message.baseRevision,message.id,message.direction)
+            if (mutation) mutation.revision = outcome.revision
+            const syncRequired = message.type === 'session_history' ||
+              (outcome.replayed && this.store.status(sessionId).revision !== outcome.revision)
+            socket.send(JSON.stringify({type:'session_commit_result',id:message.id,success:true,...outcome,syncRequired}))
+            if (syncRequired) this.sync(sessionId,viewer)
+          } catch (error) {
+            // Expose only expected CAS/validation errors, not host paths or SQL.
+            const reason = error instanceof Error && ['Session hydration is incomplete','Command expired or is not a pending map mutation'].includes(error.message)
+              ? error.message : publicStoreError(error).message
+            this.pending.settle(message.id,socket,{ok:false,error:new Error(reason)})
+            socket.send(JSON.stringify({type:'session_commit_result',id:message.id,success:false,revision:viewer.awaitingHydration ?? this.useStore(s => s.status(expectedSessionId)).revision,error:reason}))
+            this.sync(sessionId,viewer)
+          }
           return
         }
 
         if (message.type === 'result') {
+          const mutation = this.mutations.get(message.id)
+          if (message.result.success && mutation?.socket === socket && mutation.revision === undefined) {
+            this.pending.settle(message.id,socket,{ok:false,error:new Error('Viewer acknowledged a map mutation without committing it')})
+            this.sync(sessionId,viewer)
+            return
+          }
+          if (viewer.awaitingHydration !== undefined) return
           this.pending.settle(message.id, socket, message.result.success
             ? { ok: true, value: message.result.data }
             : { ok: false, error: new Error(message.result.error || 'Map command failed') })
           return
         }
 
-        if (message.type === 'event') {
-          if (message.event === 'map:ready' && !sessionId) {
-            throw new Error('Viewer must complete its ready handshake before sending events')
-          }
-        }
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        socket.close(1008, reason.slice(0, 120))
+        // JSON parser errors may quote the incoming document. Keep close
+        // reasons free of map content and do not exceed the 123-byte wire limit.
+        const reason = error instanceof SyntaxError ? 'Malformed Viewer message' : error instanceof Error ? error.message : 'Invalid Viewer message'
+        socket.close(1008, /^[\x20-\x7e]{1,120}$/.test(reason) ? reason : 'Invalid Viewer message')
       }
     })
 
