@@ -3,6 +3,7 @@ import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@model
 import { z } from 'zod'
 import { mapToolSchemas, type MapToolName } from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
+import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import type { MapCommandBroker } from './command-broker.js'
 
 const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
@@ -28,6 +29,7 @@ function resultText(value: unknown): string {
 export function createMapMcpServer(
   broker: MapCommandBroker,
   sessionId: string,
+  grant?: ViewerGrant,
 ): McpServer {
   if (!isValidSessionId(sessionId)) throw new TypeError('Invalid map session ID')
   const defaultViewerOrigin = process.env.NODE_ENV === 'production'
@@ -69,7 +71,7 @@ export function createMapMcpServer(
     contents: (() => {
       const appViewerUrl = new URL(viewerUrl)
       if (broker.requiresTicket(sessionId)) {
-        appViewerUrl.hash = new URLSearchParams({ ticket: broker.issueViewerTicket(sessionId) }).toString()
+        appViewerUrl.hash = new URLSearchParams({ ticket: broker.issueViewerTicket(sessionId, undefined, grant) }).toString()
       }
       return [{
         uri: appResourceUri,

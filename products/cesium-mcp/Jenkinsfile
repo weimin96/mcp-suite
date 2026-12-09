@@ -9,6 +9,11 @@ pipeline {
     skipDefaultCheckout(true)
   }
 
+  // CI builds by default. Publishing/deploying the new suite is an explicit release operation.
+  parameters {
+    booleanParam(name: 'PUBLISH_RELEASE', defaultValue: false, description: 'Publish and deploy this Cesium release')
+  }
+
   triggers {
     pollSCM('H/5 * * * *')
   }
@@ -38,9 +43,9 @@ pipeline {
         sh '''#!/bin/sh
           set -eu
           npm ci
-          npm run typecheck
-          npm test -- --run
-          sh deploy/nginx/test-configure-embedding.sh
+          npm run typecheck:cesium
+          npm run test:cesium
+          sh products/cesium-mcp/deploy/nginx/test-configure-embedding.sh
         '''
       }
     }
@@ -49,13 +54,14 @@ pipeline {
       steps {
         sh '''#!/bin/sh
           set -eu
-          docker build --platform linux/arm64 -f Dockerfile -t "$RUNTIME_IMAGE" .
-          docker build --platform linux/arm64 -f deploy/docker/Dockerfile.proxy -t "$WEB_IMAGE" .
+          docker build --platform linux/arm64 -f products/cesium-mcp/Dockerfile -t "$RUNTIME_IMAGE" .
+          docker build --platform linux/arm64 -f products/cesium-mcp/deploy/docker/Dockerfile.proxy -t "$WEB_IMAGE" .
         '''
       }
     }
 
     stage('Ensure Harbor project') {
+      when { expression { params.PUBLISH_RELEASE } }
       steps {
         withCredentials([usernamePassword(credentialsId: 'Harbor', usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASSWORD')]) {
           sh '''#!/bin/sh
@@ -75,6 +81,7 @@ pipeline {
     }
 
     stage('Push Harbor') {
+      when { expression { params.PUBLISH_RELEASE } }
       steps {
         withCredentials([usernamePassword(credentialsId: 'Harbor', usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASSWORD')]) {
           sh '''#!/bin/sh
@@ -90,6 +97,7 @@ pipeline {
     }
 
     stage('Deploy Kubernetes') {
+      when { expression { params.PUBLISH_RELEASE } }
       steps {
         withCredentials([usernamePassword(credentialsId: 'Harbor', usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASSWORD')]) {
           sh '''#!/bin/sh
@@ -100,10 +108,10 @@ pipeline {
               --docker-username="$HARBOR_USER" \
               --docker-password="$HARBOR_PASSWORD" \
               --dry-run=client -o yaml | kubectl -n "$NAMESPACE" apply -f -
-            kubectl -n "$NAMESPACE" apply -f deploy/k8s/app/service.yaml
+            kubectl -n "$NAMESPACE" apply -f products/cesium-mcp/deploy/k8s/app/service.yaml
             sed -e "s|__RUNTIME_IMAGE__|$RUNTIME_IMAGE|g" \
                 -e "s|__WEB_IMAGE__|$WEB_IMAGE|g" \
-                deploy/k8s/app/deployment.yaml | kubectl -n "$NAMESPACE" apply -f -
+                products/cesium-mcp/deploy/k8s/app/deployment.yaml | kubectl -n "$NAMESPACE" apply -f -
             kubectl -n "$NAMESPACE" rollout status deployment/cesium-mcp-runtime --timeout=300s
             kubectl -n "$NAMESPACE" rollout status deployment/cesium-mcp-web --timeout=300s
             kubectl -n "$NAMESPACE" get deployments -o wide
@@ -113,6 +121,7 @@ pipeline {
     }
 
     stage('Public HTTP smoke') {
+      when { expression { params.PUBLISH_RELEASE } }
       steps {
         sh '''#!/bin/sh
           set -eu
@@ -126,7 +135,7 @@ pipeline {
   }
 
   post {
-    success { echo "Published ${env.RUNTIME_IMAGE} and ${env.WEB_IMAGE}" }
+    success { echo "CI completed for ${env.RUNTIME_IMAGE} and ${env.WEB_IMAGE}" }
     failure { echo 'Cesium MCP release failed; inspect the failed stage. Do not delete its persistent volume.' }
   }
 }

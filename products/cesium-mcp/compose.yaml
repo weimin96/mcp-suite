@@ -3,8 +3,8 @@ name: deerflow-cesium
 services:
   runtime:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: products/cesium-mcp/Dockerfile
     image: cesium-mcp-runtime:1.145.3-source
     container_name: cesium-mcp-runtime
     network_mode: host

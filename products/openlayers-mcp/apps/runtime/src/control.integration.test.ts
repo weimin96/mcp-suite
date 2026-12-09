@@ -19,16 +19,29 @@ const grants = new Map([
 describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
   let runtime: RuntimeHandle
   let id = 0
+  let heartbeat: Record<string,unknown> | undefined
+  let grantEnabled=true
+  const managedSpace="33333333-3333-4333-8333-333333333333", keyId="44444444-4444-4444-8444-444444444444"
   const sockets = new Set<WebSocket>()
   const control = createServer(async (req, res) => {
-    if (req.method !== 'POST' || req.url !== '/api/control/v1/authorize'
+    if (req.method !== 'POST'
         || req.headers.authorization !== 'Bearer ' + serviceKey) {
       res.writeHead(401).end()
       return
     }
     const parts = []
     for await (const chunk of req) parts.push(chunk)
-    const { product, apiKey } = JSON.parse(Buffer.concat(parts).toString())
+    const body = JSON.parse(Buffer.concat(parts).toString())
+    const { product, apiKey } = body
+    if (req.url === '/api/control/v1/heartbeat') {heartbeat=body;res.end('{"ok":true}');return}
+    if (req.url === '/api/control/v1/introspect') {
+      res.end(JSON.stringify({active:product==='openlayers' && body.keyId===keyId && body.spaceId===managedSpace && grantEnabled})); return
+    }
+    if (req.url !== '/api/control/v1/authorize') return void res.writeHead(404).end()
+    if (apiKey === 'mcpctl_lifecycle') {
+      if (!grantEnabled) return void res.writeHead(403).end()
+      return void res.end(JSON.stringify({spaceId:managedSpace,keyId}))
+    }
     if (product !== 'openlayers') return void res.writeHead(403).end()
     if (apiKey === 'mcpctl_outage') return void res.writeHead(503).end()
     if (apiKey === 'mcpctl_invalid_reply') return void res.end(JSON.stringify({ spaceId: 'not-a-uuid' }))
@@ -163,6 +176,18 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     const reconnected = await openViewer(newBinding, 'A reconnect')
     expect(await readMap(keyA)).toEqual({label:'A reconnect',action:'get_map_state'})
     reconnected.close(); sb.close()
+  })
+  it('reports aggregate heartbeat and rejects revoked credentials, existing and reconnecting Viewer', async () => {
+    expect(Object.keys(heartbeat ?? {}).sort()).toEqual(['inFlightRequests','instanceId','mcpSessions','product','viewerConnected','viewerReady'].sort())
+    expect(heartbeat).toMatchObject({product:'openlayers',mcpSessions:0,viewerConnected:0,viewerReady:0,inFlightRequests:0})
+    const binding=await readViewer('mcpctl_lifecycle','?sessionId=lifecycle')
+    const live=await openViewer(binding,'live'), closed=once(live,'close')
+    grantEnabled=false
+    try {
+      expect((await rpc('?sessionId=lifecycle','mcpctl_lifecycle','tools/list',{})).status).toBe(403)
+      expect(await rejectWs(binding.session,binding.ticket)).toBe(401)
+      expect((await closed)[0]).toBe(1008)
+    } finally { grantEnabled=true;live.terminate() }
   })
   it('preserves request scope in the modern MCP factory as well as legacy stateless HTTP', async () => {
     const expected = await readViewer(keyB)

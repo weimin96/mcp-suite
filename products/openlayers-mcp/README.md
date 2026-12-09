@@ -25,7 +25,9 @@ The Runtime owns MCP, HTTP, WebSocket routing, and session-scoped browser comman
 
 Set both `MCP_CONTROL_URL` (the trusted control server) and `MCP_CONTROL_ADAPTER_TOKEN` (the dedicated OpenLayers adapter credential, not a customer or legacy token). Existing local stdio and instance-token clients do not require a control server. A shared `mcpctl_` client must use **Bearer** auth and pass exactly one explicit `sessionId` on `/mcp`. It is authorized against the control server on each request. When verification is unavailable the request fails rather than joining a local or default map.
 
-Map routing is scoped by product, customer space, and the requested session name. Use the `show_map` app resource to open its Viewer: the browser receives a short-lived, session-only ticket, not the API key. The previous window stops reconnecting once replaced. `GET /api/control/v1/status` accepts only the adapter credential and returns aggregate connected and ready counts. Public health/status does not list managed sessions.
+Map routing is scoped by product, customer space, and the requested session name. Use the `show_map` app resource to open its Viewer: the browser receives a short-lived, session-only ticket, not the API key. The previous window stops reconnecting once replaced. `GET /api/control/v1/status` accepts only the adapter credential and returns aggregate connected and ready counts. Public health/status does not list managed sessions. The independent control plane receives aggregate heartbeats. This HTTP transport is stateless (no retained MCP sessions); pending HTTP requests, connected Viewers and ready Viewers are counted separately.
+
+With the independent control plane, each Viewer upgrade checks its current grant. Open sockets recheck every 10 seconds; a revoked grant is closed when observed, and a control outage is bounded at 30 seconds plus the maintenance tick. Existing sockets may outlive the original five-minute ticket while the grant remains active. With an old control server that returns no key identity, the socket ends at ticket expiry. A new MCP resource read obtains a fresh ticket.
 
 ## MCP over stdio
 
@@ -38,6 +40,8 @@ The stdio process also starts the local Runtime HTTP/WebSocket endpoint used by 
 For an MCP client using stdio, configure the command as the absolute path to the Monorepo root `node_modules/.bin/tsx` and pass the absolute path to `products/openlayers-mcp/apps/runtime/src/stdio.ts` as its argument. Do not launch the stdio process and `npm run dev` simultaneously on the same Runtime port. For HTTP clients, use `http://127.0.0.1:9110/mcp?sessionId=default` while `npm run dev` is running.
 
 ## Production build
+
+From the suite root, build the independent image with `docker build -f products/openlayers-mcp/Dockerfile .`. Set `OPENLAYERS_AUTH_TOKEN` for the container (non-loopback binding), and configure the public Viewer origin/origins.
 
 ```bash
 npm install

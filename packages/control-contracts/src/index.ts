@@ -8,3 +8,11 @@ export type RuntimeSummary={
   viewerConnected:number|null;
   viewerReady:number|null;
 };
+
+/** null means the adapter does not observe this counter; zero is a real measurement. */
+export type RuntimeCounters = {
+  mcpSessions: number | null
+  viewerConnected: number | null
+  viewerReady: number | null
+  inFlightRequests: number | null
+}

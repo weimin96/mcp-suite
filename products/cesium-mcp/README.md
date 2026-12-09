@@ -9,11 +9,12 @@ DeerFlow -> MCP -> cesium-mcp-runtime -> WebSocket -> Cesium Viewer
 ## Development
 
 ```bash
+cd ../..  # mcp-suite root
 npm ci
-npm run dev
+npm run dev:cesium
 ```
 
-`npm run dev` starts:
+`npm run dev:cesium` starts:
 
 - the Cesium MCP Runtime on port `9100`
 - the Vite Viewer development server on port `5174`
@@ -30,15 +31,15 @@ Viewer source changes are reloaded through Vite. Runtime source changes are rest
 ## Verification
 
 ```bash
-npm run build
-npm run typecheck
-npm test
+npm run build:cesium
+npm run typecheck:cesium
+npm run test:cesium
 ```
 
 For the focused Runtime/DeerFlow suite:
 
 ```bash
-npm run test:runtime
+npm run test:cesium:runtime
 ```
 
 ## Default DeerFlow geometry tools
@@ -264,9 +265,13 @@ The script verifies the Viewer handshake, GeoJSON loading, camera navigation, re
 
 ### Optional shared MCP control plane
 
-Existing stdio clients and service-token clients keep their current URLs and scene data. To enable centrally issued keys on the primary HTTP runtime, set `MCP_CONTROL_URL` (the trusted Modra origin) and `MCP_CONTROL_ADAPTER_TOKEN` (the Cesium-specific adapter secret). Keep `CESIUM_AUTH_TOKEN` distinct, even on loopback. Omit both control variables to disable. Use a private service network or TLS.
+Existing stdio clients and service-token clients keep their current URLs and scene data. To enable centrally issued keys on the primary HTTP runtime, set `MCP_CONTROL_URL` (the independent control-plane origin) and `MCP_CONTROL_ADAPTER_TOKEN` (the Cesium-specific adapter secret). Keep `CESIUM_AUTH_TOKEN` distinct, even on loopback. Omit both control variables to disable. Use a private service network or TLS.
 
-Send `Authorization: Bearer mcpctl_…` to `/mcp` with an explicit `X-Cesium-Session-Id` or `?session=…`, including on Viewer resource reads. Every request is authorized online; denial, timeouts and invalid replies never fall back to a local key or another Viewer. A secondary relay is not a supported control endpoint. Each Viewer resource embeds a five-minute ticket for its own mapped session, never an operator or API key. Reopen the MCP resource to refresh an expired ticket before reconnecting or making further browser HTTP requests. An established WebSocket is not forcibly closed when the ticket expires or a key is revoked.
+Send `Authorization: Bearer mcpctl_…` to `/mcp` with an explicit `X-Cesium-Session-Id` or `?session=…`, including on Viewer resource reads. Every request is authorized online; denial, timeouts and invalid replies never fall back to a local key or another Viewer. A secondary relay is not a supported control endpoint. Each Viewer resource embeds a five-minute ticket for its own mapped session, never an operator or API key. Reopen the MCP resource to refresh an expired ticket before reconnecting or making further browser HTTP requests. With the independent control plane, new Viewer connections and ticket-authenticated asset/session HTTP check the current grant. Established Viewer sockets recheck every 10 seconds; explicit denial disconnects immediately upon observation, and an unreachable authority cannot keep them alive beyond 30 seconds plus the maintenance tick. A legacy authority that returns only a space ID cannot introspect a grant: its socket ends at the five-minute ticket expiry. An enabled grant can keep an established socket beyond ticket expiry; refresh the resource before reconnecting.
+
+The primary runtime sends aggregate heartbeat counters to the control plane. Stateless HTTP has no retained MCP transport sessions; concurrent HTTP requests and connected/ready Viewers are counted separately. Both HTTP MCP ports share the same ticket and permission checks.
+
+Build from the suite root: `docker build -f products/cesium-mcp/Dockerfile .`. The product Jenkinsfile verifies and builds images by default; registry publishing and deployment require the explicit `PUBLISH_RELEASE` parameter.
 
 Identity is scoped by product, space and external session. Changing an existing host to use a control key does **not** automatically adopt its old scenes, assets or checkpoints. Continue using the original credential for those scenes until an explicit data migration. The namespace `ctl-` followed by 40 lowercase hex digits is reserved; check pre-existing custom session names before cutover. Adapter-only `GET /api/control/v1/status` returns aggregate connected/ready counts, not session identifiers.
 

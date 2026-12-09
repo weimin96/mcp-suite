@@ -1,0 +1,20 @@
+FROM node:24-bookworm-slim AS build
+WORKDIR /suite
+COPY package*.json ./
+COPY apps/control-plane/package.json ./apps/control-plane/
+COPY packages/control-contracts/package.json ./packages/control-contracts/
+RUN npm ci --workspace @mcp-suite/control-plane --include-workspace-root=false --no-audit --no-fund
+COPY packages/control-contracts ./packages/control-contracts
+COPY apps/control-plane ./apps/control-plane
+RUN npm run build -w @mcp-suite/control-plane && npm prune --omit=dev --workspace @mcp-suite/control-plane --include-workspace-root=false
+FROM node:24-bookworm-slim
+WORKDIR /suite/apps/control-plane
+COPY --from=build /suite/node_modules /suite/node_modules
+COPY --from=build /suite/apps/control-plane/package.json ./
+COPY --from=build /suite/apps/control-plane/dist ./dist
+COPY --from=build /suite/apps/control-plane/public ./public
+COPY --from=build /suite/apps/control-plane/sql ./sql
+USER node
+ENV MCP_CONTROL_HOST=0.0.0.0 MCP_CONTROL_PORT=9120
+EXPOSE 9120
+CMD ["node","dist/main.js"]
