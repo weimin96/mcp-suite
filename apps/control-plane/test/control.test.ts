@@ -2,6 +2,13 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
+import {mkdtemp,rm,access,chmod,stat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {spawn} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {createInterface} from 'node:readline';
+import {DatabaseSync} from 'node:sqlite';
 import {makeApp,config} from '../src/app.js';
 import {Store} from '../src/db.js';
 import {importRegistry,issue,beatOf,digest} from '../src/model.js';
@@ -25,35 +32,74 @@ test('heartbeat accepts unknown counters, rejects unknown fields and impossible 
   assert.deepEqual(beatOf(value),value);for(const invalid of [{...value,prompt:'no'},{...value,viewerReady:4},{...value,mcpSessions:-1}])assert.throws(()=>beatOf(invalid));
 });
 
-const base=process.env.MCP_CONTROL_TEST_DATABASE_URL;
-test('real PostgreSQL and HTTP: migrations, scoped auth and introspection, atomic rotation, telemetry and freeze/rollback', {skip:!base&&'requires disposable local MCP_CONTROL_TEST_DATABASE_URL'},async t=>{
-  const u=new URL(base!);
-  if(!['127.0.0.1','localhost','[::1]',''].includes(u.hostname)||u.searchParams.has('host')&&!u.searchParams.get('host')?.startsWith('/'))throw new Error('tests only accept local PostgreSQL');
-  const schema='control_test_'+randomBytes(10).toString('hex'),bootstrap=new Store(u.href);
-  await bootstrap.pool.query('CREATE SCHEMA '+schema);
-  t.after(async()=>{try{await bootstrap.pool.query('DROP SCHEMA '+schema+' CASCADE');}finally{await bootstrap.close();}});
-  u.searchParams.set('options','-c search_path='+schema);
-  const db=new Store(u.href),peer=new Store(u.href);
-  t.after(async()=>{await Promise.all([db.close(),peer.close()]);});
+test('only initializes a private registry; rejects missing export sources and unknown database formats without changing them',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'mcp-control-file-test-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'control.sqlite');
+  const missing=new Store(file,{mustExist:true});
+  try{await assert.rejects(missing.init(),{code:'ENOENT'});await assert.rejects(access(file),{code:'ENOENT'});}finally{await missing.close();}
+  const registry=new Store(file);try{await registry.init();}finally{await registry.close();}
+  if(process.platform!=='win32'){
+    assert.equal((await stat(file)).mode & 0o077,0);
+    await chmod(file,0o644);
+    const exposed=new Store(file);
+    try{await assert.rejects(exposed.init());}finally{await exposed.close();await chmod(file,0o600);}
+  }
+  const existing=new DatabaseSync(file);
+  try{existing.exec('PRAGMA user_version=99');}finally{existing.close();}
+  const future=new Store(file);try{await assert.rejects(future.init());}finally{await future.close();}
+  const proof=new DatabaseSync(file,{readOnly:true});try{assert.equal(proof.prepare('PRAGMA user_version').get()?.user_version,99);}finally{proof.close();}
+  const other=join(dir,'different.sqlite'),foreign=new DatabaseSync(other);
+  try{foreign.exec('CREATE TABLE unrelated(id INTEGER PRIMARY KEY); INSERT INTO unrelated VALUES(1)');}finally{foreign.close();}
+  await chmod(other,0o600);
+  const wrong=new Store(other);try{await assert.rejects(wrong.init());}finally{await wrong.close();}
+  const after=new DatabaseSync(other,{readOnly:true});
+  try{assert.deepEqual(after.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(x=>x.name),['unrelated']);
+    assert.equal(after.prepare('SELECT id FROM unrelated').get()?.id,1);}
+  finally{after.close();}
+});
+
+test('real SQLite and HTTP: migrations, scoped auth, cross-process atomic rotation, telemetry and freeze/rollback', async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'mcp-control-sqlite-test-')),file=join(dir,'control.sqlite');
+  const cleanup:Array<()=>unknown>=[()=>rm(dir,{recursive:true,force:true})];
+  t.after(async()=>{for(const close of cleanup.reverse())await close();});
+  const db=new Store(file),peer=new Store(file);
+  cleanup.push(()=>db.close(),()=>peer.close());
   await Promise.all([db.init(),peer.init()]);
   const tokens={modra:secret(),cesium:secret(),openlayers:secret()},admin=secret();
   const app=makeApp(db,config({MCP_CONTROL_ADMIN_TOKEN:admin,MCP_CONTROL_MODRA_TOKEN:tokens.modra,MCP_CONTROL_CESIUM_TOKEN:tokens.cesium,MCP_CONTROL_OPENLAYERS_TOKEN:tokens.openlayers}));
   const server=app.listen(0,'127.0.0.1');await once(server,'listening');
-  t.after(async()=>{server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));});
+  cleanup.push(async()=>{server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));});
   const a=server.address();assert.ok(a&&typeof a==='object');const origin='http://127.0.0.1:'+a.port;
   const req=(path:string,token:string,method='GET',body?:unknown)=>fetch(origin+path,{method,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});
   const auth=(p:keyof typeof tokens,key:string,token=tokens[p])=>req('/api/control/v1/authorize',token,'POST',{product:p,apiKey:key});
   const introspect=(p:keyof typeof tokens,keyId:string,spaceId:string)=>req('/api/control/v1/introspect',tokens[p],'POST',{product:p,keyId,spaceId});
   const legacy='modra_sk_'+secret(),row={...issue('legacy',['modra']).record,keyHash:digest(legacy),keyHint:'modra_sk_••••'+legacy.slice(-4)};
+  // The second insert fails after the first one would have been written. Neither may escape the transaction.
+  await assert.rejects(db.migrate([row,{...row,id:randomUUID()}]));
+  assert.deepEqual(await peer.list(),[]);
   await db.migrate(importRegistry({version:1,keys:[row]}));await assert.rejects(peer.migrate([row]),/非空/);
   assert.deepEqual(await (await auth('modra',legacy)).json(),{spaceId:row.spaceId,keyId:row.id});
   assert.equal((await auth('cesium',legacy)).status,403);
   assert.equal((await auth('modra',legacy,tokens.cesium)).status,401);
   assert.equal((await req('/api/admin/keys',tokens.cesium)).status,401);
   assert.equal((await req('/api/admin/keys/'+row.id+'/grants',admin,'PATCH',{grants:['cesium']})).status,400);
-  const race=await Promise.all([db.rotate(row.id),peer.rotate(row.id)].map(p=>p.then(value=>({value})).catch(e=>({err:e}))));
-  assert.equal(race.filter(r=>'value'in r).length,1);assert.equal(race.filter(r=>'err'in r&&r.err.status===409).length,1);
-  const ok=race.find(r=>'value'in r);assert.ok(ok&&'value'in ok);const replacement=ok.value;
+  // Two independent event loops and SQLite connections contend for the same enabled key.
+  // Promise.all on two synchronous DatabaseSync wrappers in one process is not a concurrency test.
+  const child=spawn(process.execPath,['--import','tsx',fileURLToPath(new URL('../src/main.ts',import.meta.url))],{
+    env:{PATH:process.env.PATH,HOME:dir,MCP_CONTROL_SQLITE_PATH:file,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_ADMIN_TOKEN:admin},
+    stdio:['ignore','pipe','pipe'],
+  });
+  const closed=once(child,'close');
+  cleanup.push(async()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGTERM');await closed;});
+  const lines=createInterface({input:child.stdout});
+  cleanup.push(()=>lines.close());
+  const [line]=await Promise.race([once(lines,'line',{signal:AbortSignal.timeout(15000)}),closed.then(()=>{throw Error('Peer did not start');})]);
+  const remote=String(line).match(/http:\/\/127\.0\.0\.1:\d+$/)?.[0];assert.ok(remote,'peer ready on an ephemeral loopback port');
+  const races=await Promise.all([origin,remote].map(base=>fetch(base+'/api/admin/keys/'+row.id+'/rotate',
+    {method:'POST',headers:{authorization:'Bearer '+admin,connection:'close'}})));
+  assert.deepEqual(races.map(r=>r.status).sort((a,b)=>a-b),[200,409]);
+  const replacement=await races.find(r=>r.ok)!.json();
   assert.equal(replacement.record.spaceId,row.spaceId);assert.equal((await auth('modra',legacy)).status,403);
   assert.equal((await introspect('modra',row.id,row.spaceId)).status,403);
   const id=replacement.record.id;
@@ -69,7 +115,8 @@ test('real PostgreSQL and HTTP: migrations, scoped auth and introspection, atomi
   const configured=new Set<keyof typeof tokens>(['cesium','modra','openlayers']);
   const snapshot=await peer.monitor(configured);const c=snapshot.runtimes.find(r=>r.product==='cesium')!;
   assert.equal(c.viewerConnected,2);assert.equal(c.inFlightRequests,null);assert.equal(c.state,'reachable');
-  await db.pool.query("UPDATE mcp_control_heartbeats SET received_at=now()-interval '31 seconds' WHERE product='cesium'");
+  const clockFixture=new DatabaseSync(file);
+  try{clockFixture.prepare('UPDATE mcp_control_heartbeats SET received_at=? WHERE product=?').run(Date.now()-31_000,'cesium');}finally{clockFixture.close();}
   const stale=(await peer.monitor(configured)).runtimes.find(r=>r.product==='cesium')!;
   assert.equal(stale.state,'unavailable');assert.equal(stale.viewerConnected,null);
   const issued=await req('/api/admin/keys',admin,'POST',{name:'second',grants:['cesium']});assert.equal(issued.status,201);const info=await issued.json();assert.ok(info.key.startsWith('mcpctl_'));
@@ -77,6 +124,6 @@ test('real PostgreSQL and HTTP: migrations, scoped auth and introspection, atomi
   assert.equal((await req('/api/admin/keys/'+id,admin,'DELETE')).status,200);for(const p of ['modra','cesium','openlayers'] as const)assert.equal((await auth(p,replacement.key)).status,403);
   const exported=await db.freezeAndExport();assert.equal(importRegistry(exported).length,3);assert.equal(exported.keys.find(k=>k.id===row.id)?.keyHash,row.keyHash);
   await assert.rejects(peer.create('blocked',['modra']),/已冻结/);
-  const restarted=new Store(u.href);try{await restarted.init();assert.deepEqual(await restarted.authorize('cesium',info.key),{spaceId:info.record.spaceId,keyId:info.record.id});}finally{await restarted.close();}
+  const restarted=new Store(file);try{await restarted.init();await assert.rejects(restarted.create('frozen after reopen',['modra']),/已冻结/);assert.deepEqual(await restarted.authorize('cesium',info.key),{spaceId:info.record.spaceId,keyId:info.record.id});}finally{await restarted.close();}
   await peer.thaw();assert.ok((await db.create('resumed',['modra'])).key);
 });

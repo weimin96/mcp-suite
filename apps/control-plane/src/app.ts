@@ -23,7 +23,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
     res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"});next();
   });
   app.get('/healthz',(_req,res)=>res.json({ok:true}));
-  app.get('/readyz',async(_req,res)=>{await store.pool.query('SELECT 1');res.json({ok:true});});
+  app.get('/readyz',async(_req,res)=>{await store.ready();res.json({ok:true});});
   app.use('/api/admin',(req,_res,next)=>authenticated(req.get('authorization'),secrets.admin)?next():next(new Fault(401,'管理凭据无效')));
   app.use('/api/control/v1',(req,_res,next)=>req.get('origin')?next(new Fault(403,'仅支持服务端调用')):next());
   app.use('/api',express.json({limit:'6kb',strict:true}));

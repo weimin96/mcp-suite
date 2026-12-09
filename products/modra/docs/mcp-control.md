@@ -41,4 +41,4 @@
 - v1 密钥注册表读取默认仅 Modra，旧 `modra_sk_`、已分配的 space、模型目录不变。第一次写回原子更新为 v2，权限只存聚合状态，密钥只存哈希和尾号提示。新空间 UUID 与 Key ID 不同，轮换永远保留空间。要给旧式 Key 授地图权限，先轮换并把新凭据交给客户，再开启产品授权。不读取或复制地图项目。
 - 操作前停止写入并安全备份注册表和项目数据目录。旧代码不理解 v2；**不要把注册表降级/只改版本号**，也不要恢复旧快照而复活已吊销的凭据。需要暂退集中接入时先停止地图端接受集中 Key，保留 v2 文件及支持 v2 的 Modra 版本；完整灾备恢复需复核恢复点之后的权限变化、吊销状态和轮换。项目目录不需要换 space。单注册表部署只支持一个 Modra 写进程（内部几何 Worker 不写该表）。
 - 两地图共享源码现位于仓库根目录 [packages/map-connection](../../../packages/map-connection)；直接使用 Workspace 依赖，不再维护快照或同步脚本。平台授权 HTTP 客户端位于 [packages/control-client](../../../packages/control-client)。
-- 根目录执行 `npm run typecheck:modra`、`npm run test:modra`。新增托管 HTTP 测试同时覆盖“无本地写入、旧 Key 授权、轮换不迁空间、Cookie/SSE 撤权和拒绝回退”；不等同于实际 PostgreSQL 迁移、多实例或线上验收。
+- 根目录执行 `npm run typecheck:modra`、`npm run test:modra`。新增托管 HTTP 测试同时覆盖“无本地写入、旧 Key 授权、轮换不迁空间、Cookie/SSE 撤权和拒绝回退”；不等同于独立控制面真实迁移或线上验收。
