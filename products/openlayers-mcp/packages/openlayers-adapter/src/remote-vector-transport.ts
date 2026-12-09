@@ -7,7 +7,7 @@ export const WFS_LIMITS = Object.freeze({
 })
 type Limits = { [K in keyof typeof WFS_LIMITS]: number }
 type Bbox = readonly [number, number, number, number]
-type Source = Pick<WfsBusinessSource, 'url' | 'typeName'>
+type Source = Pick<WfsBusinessSource, 'url' | 'typeName' | 'profile'>
 type Options = { signal: AbortSignal; limits?: Partial<Limits> }
 type Reason = 'feature-limit' | 'page-limit' | 'byte-limit' | 'time-limit'
 export type WfsViewportResult = { data: GeoJsonFeatureCollection; pages: number } &
@@ -89,9 +89,13 @@ function countField(raw: unknown, unknownAllowed: boolean): number | undefined {
   return n
 }
 
-function assertCrs(record: Record<string, unknown>) {
+function assertCrs(record: Record<string, unknown>, profile?: Source['profile']) {
   if (record.crs == null) return
   const crs = record.crs as { type?: unknown; properties?: { name?: unknown } }
+  // GeoServer's GeoJSON encoder may identify the explicitly requested CRS84
+  // result as EPSG:4326 at collection level, while serializing positions as x/y.
+  // Only the catalog operator can enable this profile. Never infer/swap axes.
+  if (profile === 'geoserver' && crs.type === 'name' && crs.properties?.name === 'urn:ogc:def:crs:EPSG::4326') return
   if (crs.type !== 'name' || (crs.properties?.name !== WFS_CRS84 && crs.properties?.name !== 'OGC:CRS84'))
     throw new Error('WFS GeoJSON must use longitude-first CRS84')
 }
@@ -101,14 +105,14 @@ function checkGeometryCrs(geometry: NonNullable<GeoJsonFeatureCollection['featur
     for (const child of geometry.geometries ?? []) checkGeometryCrs(child as typeof geometry)
 }
 
-function checkedPage(value: unknown, count: number) {
+function checkedPage(value: unknown, count: number, profile?: Source['profile']) {
   let collection: GeoJsonFeatureCollection
   try {
     collection = parseFeatureCollection(value, { maxFeatures: count, maxSerializedBytes: WFS_LIMITS.maxBytes })
   } catch {
     throw new TypeError('WFS returned invalid WGS84 GeoJSON or exceeded the requested page size')
   }
-  assertCrs(collection)
+  assertCrs(collection, profile)
   for (const f of collection.features) {
     assertCrs(f)
     if ((typeof f.id !== 'string' || !f.id.trim() || f.id.length > 1024) && !Number.isSafeInteger(f.id))
@@ -156,7 +160,7 @@ export async function loadWfsViewport(source: Source, bbox: Bbox, options: Optio
         throw new Error('WFS request failed (network, CORS or redirect)')
       }
       const result = await readPage(response, limits.maxBytes - bytes, checkDeadline)
-      const page = checkedPage(result.page, count)
+      const page = checkedPage(result.page, count, source.profile)
       if (page.matched !== undefined) {
         if (matched !== undefined && matched !== page.matched) throw new Error('WFS result count changed during paging; retry')
         matched = page.matched
