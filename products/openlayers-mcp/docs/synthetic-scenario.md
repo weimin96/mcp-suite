@@ -73,7 +73,7 @@ printf '独立恢复副本：%s\n' "$BACKUPS/restored.sqlite"
 只想自动验证，不必保持本演示运行。从仓库根目录执行（第二条需要已安装的 Chromium 与 `agent-browser`，以及前面的 OpenLayers 构建）：
 
 ```sh
-node --test products/openlayers-mcp/test-fixtures/synthetic-scenario/scenario.test.mjs
+node --test products/openlayers-mcp/test-fixtures/synthetic-scenario/scenario-check.mjs
 node products/openlayers-mcp/scripts/smoke-synthetic-scenario.mjs
 ```
 

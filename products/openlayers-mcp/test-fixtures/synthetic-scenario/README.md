@@ -18,7 +18,7 @@
 在仓库根目录运行，无须联网、安装依赖或使用外部数据：
 
 ```sh
-node --test products/openlayers-mcp/test-fixtures/synthetic-scenario/scenario.test.mjs
+node --test products/openlayers-mcp/test-fixtures/synthetic-scenario/scenario-check.mjs
 node products/openlayers-mcp/test-fixtures/synthetic-scenario/wfs.mjs
 ```
 
