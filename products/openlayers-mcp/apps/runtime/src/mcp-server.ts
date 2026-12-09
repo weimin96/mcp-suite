@@ -1,12 +1,18 @@
 import { McpServer } from '@modelcontextprotocol/server'
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server'
 import { z } from 'zod'
-import { mapToolSchemas, mapToolWrites, type MapToolName } from '@openlayers-mcp/contracts'
+import {
+  businessLayerDescriptions, featureWorkflowDescriptions, mapToolSchemas, mapToolWrites,
+  spatialAnalysisDescriptions, type MapToolName,
+} from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
 import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import type { MapCommandBroker } from './command-broker.js'
 
 const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
+  ...featureWorkflowDescriptions,
+  ...businessLayerDescriptions,
+  ...spatialAnalysisDescriptions,
   get_feature_geometry: 'Read one feature’s WGS84 GeoJSON geometry and revision by stable layerId and featureId. Preserve the original numeric/string feature ID type.',
   replace_feature_geometry: 'Replace one feature’s WGS84 geometry (1 MiB limit) using the expectedRevision from get_feature_geometry. Preserves identity and properties. Dropping Z/M requires explicit allowDimensionLoss. Stale revisions and invalid geometry fail without writing.',
   get_map_state: 'Read the current map center, zoom, rotation, and visible geographic bounds.',
@@ -16,7 +22,7 @@ const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
   add_polygon: 'Draw a polygon from closed WGS84 coordinate rings.',
   add_geojson_layer: 'Load a GeoJSON FeatureCollection as a managed vector layer.',
   export_layer_geojson: 'Export one entire managed vector layer by stable ID as a WGS84 GeoJSON FeatureCollection, including hidden and off-screen features. Limited to 1 MiB; use the Viewer download for larger layers.',
-  list_layers: 'List managed map layers, visibility, and feature counts.',
+  list_layers: 'List managed vector and raster layers in bottom-to-top order, including visibility, feature counts and configured presentation metadata.',
   set_layer_visibility: 'Show or hide a managed map layer.',
   remove_layer: 'Remove a managed map layer by its stable layer ID.',
   select_by_area: 'Find loaded vector features intersecting a WGS84 bounding box.',
@@ -57,7 +63,7 @@ export function createMapMcpServer(
       'Use add_marker, add_polyline, add_polygon, and add_geojson_layer to create map content.',
       'Layer IDs returned by creation tools are stable identifiers for subsequent visibility and removal operations.',
       broker.durable
-        ? 'Layer listing, GeoJSON export and edit history use the committed SQLite session, even offline. Interactive edits need an open, hydrated Viewer.'
+        ? 'Layer listing, whole-layer GeoJSON export, spatial analysis, and edit history use the committed SQLite session, even offline. Feature queries, edits, selected-feature exports and the business-source catalog require an open, hydrated Viewer.'
         : 'Map tools require the Viewer for the selected session to be open and connected.',
     ].join(' '),
   })
@@ -117,9 +123,9 @@ export function createMapMcpServer(
       inputSchema: schema as z.ZodType,
       annotations: {
         readOnlyHint: !mapToolWrites[name],
-        destructiveHint: name === 'remove_layer' || name === 'replace_feature_geometry',
-        idempotentHint: !mapToolWrites[name] || name === 'set_view' || name === 'set_layer_visibility',
-        openWorldHint: false,
+        destructiveHint: ['remove_layer','replace_feature_geometry','delete_feature','update_feature_properties'].includes(name),
+        idempotentHint: !mapToolWrites[name] || ['set_view','set_layer_visibility','set_layer_opacity','set_layer_field_style','move_layer'].includes(name),
+        openWorldHint: name === 'add_business_layer',
       },
     }, async (rawParams) => {
       try {

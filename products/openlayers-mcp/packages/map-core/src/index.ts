@@ -31,7 +31,11 @@ export function summarizeLayer(layer: MapLayerSummary): MapLayerSummary {
     type: layer.type,
     visible: layer.visible,
     featureCount: layer.featureCount,
+    ...(layer.opacity === undefined ? {} : { opacity: layer.opacity }),
+    ...(layer.sourceId === undefined ? {} : { sourceId: layer.sourceId }),
+    ...(layer.fieldStyle === undefined ? {} : { fieldStyle: layer.fieldStyle }),
   }
 }
 
 export { parseSessionSnapshot, MAX_SESSION_SNAPSHOT_BYTES } from './session-snapshot.js'
+export { runSpatialAnalysis } from './spatial-analysis.js'

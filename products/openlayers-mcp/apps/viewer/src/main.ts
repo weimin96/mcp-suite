@@ -1,4 +1,6 @@
 import './style.css'
+import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
+import {loadBusinessLayerCatalog,mountBusinessLayerPanel} from './business-layer-panel'
 import { localId, SessionChannel } from './session-channel'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
@@ -57,6 +59,7 @@ const session = new SessionChannel({
       reload.hidden = false
       $('geometry-error').textContent = '地图已重新载入。请读取最新版本后再编辑。'
     }
+    workflow.restored()
     void renderLayers()
   },
   changed: () => {
@@ -66,6 +69,7 @@ const session = new SessionChannel({
     document.querySelector('main')!.inert = locked
     document.querySelector<HTMLElement>('.toolbar')!.inert = locked
     $<HTMLButtonElement>('geometry-save').disabled = locked
+    $<HTMLButtonElement>('feature-record-save').disabled = locked
     undoButton.hidden = redoButton.hidden = !session.durable
     undoButton.disabled = locked || !session.canUndo
     redoButton.disabled = locked || !session.canRedo
@@ -79,6 +83,13 @@ function execute(action: MapToolName, params: Record<string,unknown>, id = local
     return data
   })
 }
+const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,
+  startBox:()=>document.querySelector<HTMLButtonElement>('[data-mode="box-select"]')?.click()})
+mountBusinessLayerPanel($('business-layer-panel'),{execute:async (action,params)=>{
+  const result=await execute(action,params)
+  if(mapToolWrites[action]) await renderLayers()
+  return result
+}})
 function reportFailure(error: unknown) { showToast(error instanceof Error ? error.message : '地图操作失败') }
 
 function showToast(message: string): void {
@@ -106,12 +117,18 @@ function handleMapEvent(event: MapViewerEvent): void {
     const point = event.data as { longitude: number; latitude: number }
     coordinateStatus.textContent = `经度 ${point.longitude.toFixed(6)} · 纬度 ${point.latitude.toFixed(6)}`
   }
+  if(event.type==='feature:vertices') {
+    void execute('replace_feature_geometry',event.data as Record<string,unknown>).then(()=>showToast('已保存顶点修改')).catch(reportFailure)
+  }
+  if(event.type==='feature:hint') showToast(String(event.data))
+  if(event.type==='feature:box') workflow.box((event.data as {bbox:number[]}).bbox)
   if (event.type === 'feature:edit') {
     const {layerId, featureId} = event.data as FeatureRef
     void openGeometryEditor({layerId,featureId})
   }
   if (event.type === 'feature:selected') {
-    const result = event.data as { count?: number; featureId?: string; properties?: Record<string, unknown> }
+    const result = event.data as { layerId?:string; count?: number; featureId?: string|number; properties?: Record<string, unknown> }
+    if(result.layerId && result.featureId!==undefined) workflow.select(result.layerId,result.featureId)
     if (typeof result.count === 'number') showToast(`框选到 ${result.count} 个要素`)
     else showToast(`已选中要素 ${result.featureId ?? ''}`)
   }
@@ -132,6 +149,7 @@ function handleMapEvent(event: MapViewerEvent): void {
 
 async function renderLayers(): Promise<void> {
   const layers = await adapter.execute('list_layers', {}) as MapLayerSummary[]
+  workflow.refreshLayers(layers)
   if (layers.length === 0) {
     layerList.innerHTML = '<div class="empty-state">暂无图层</div>'
     return
@@ -162,12 +180,7 @@ async function renderLayers(): Promise<void> {
     download.setAttribute('aria-label', '导出 ' + layer.name + ' 为 GeoJSON')
     download.addEventListener('click', () => {
       try {
-        const file = new Blob([JSON.stringify(adapter.exportLayer(layer.id))], { type: 'application/geo+json' })
-        const anchor = document.createElement('a')
-        anchor.href = URL.createObjectURL(file)
-        const safeName = layer.name.replace(/[^\p{L}\p{N} _.-]/gu, '_').replace(/^[. ]+|[. ]+$/g, '').slice(0, 100)
-        anchor.download = (safeName || 'layer') + '.geojson'
-        try { anchor.click() } finally { window.setTimeout(() => URL.revokeObjectURL(anchor.href), 1000) }
+        downloadFeatures(adapter.exportLayer(layer.id),layer.name)
       } catch (error) {
         showToast(error instanceof Error ? error.message : '图层导出失败')
       }
@@ -181,7 +194,13 @@ async function renderLayers(): Promise<void> {
       void execute('remove_layer', { id: layer.id }).catch(reportFailure).finally(renderLayers)
     })
     label.append(checkbox, name)
-    row.append(label, count, download, remove)
+    row.append(label,count)
+    if(layer.type!=='raster'){
+      const table=document.createElement('button');table.type='button';table.className='layer-download';table.textContent='属性'
+      table.setAttribute('aria-label','属性表 '+layer.name);table.onclick=()=>workflow.open(layer.id)
+      row.append(table,download)
+    }
+    row.append(remove)
     return row
   }))
 }
@@ -243,6 +262,7 @@ function connect(): void {
       if (connection.readyState === OPEN_SOCKET_STATE) {
         connection.send(JSON.stringify({ type: 'result', id: payload.id, result: { success: true, data } }))
       }
+      if(mapToolWrites[payload.action]) workflow.dataChanged()
       void renderLayers()
     } catch (error) {
       if (connection.readyState === OPEN_SOCKET_STATE) {
@@ -332,6 +352,7 @@ const modeLabels: Record<MapInteractionMode, string> = {
   select: '点选模式',
   'box-select': '框选模式',
   'edit-geometry': '编辑几何：点选要修改的要素',
+  vertices:'顶点编辑：先点选要素',
   'draw-point': '画点模式',
   'draw-line': '画线模式',
   'draw-polygon': '画面模式',
@@ -367,7 +388,7 @@ $('refresh-layers').addEventListener('click', () => void renderLayers())
 undoButton.addEventListener('click', () => { void session.history('undo').catch(reportFailure) })
 redoButton.addEventListener('click', () => { void session.history('redo').catch(reportFailure) })
 void renderLayers()
-connect()
+void loadBusinessLayerCatalog().then(v=>adapter.configureBusinessSources(v)).catch(reportFailure).finally(connect)
 
 window.addEventListener('beforeunload', () => {
   if (reconnectTimer) window.clearTimeout(reconnectTimer)

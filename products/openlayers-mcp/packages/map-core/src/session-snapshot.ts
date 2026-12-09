@@ -1,9 +1,9 @@
-import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import { businessSourceIdSchema, fieldStyleSchema, type MapSessionSnapshot } from '@openlayers-mcp/contracts'
 import { isCoordinate, parseFeatureCollection } from './geojson.js'
 
 export const MAX_SESSION_SNAPSHOT_BYTES = 32 * 1024 * 1024
 const MAX_FEATURES = 100_000
-const types = new Set(['marker', 'line', 'polygon', 'drawing', 'geojson'])
+const types = new Set(['marker', 'line', 'polygon', 'drawing', 'geojson', 'raster'])
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new TypeError('Invalid map snapshot: ' + message)
@@ -59,12 +59,23 @@ export function parseSessionSnapshot(value: unknown): MapSessionSnapshot {
   const ids = new Set<string>()
   let remaining = MAX_FEATURES
   for (const layer of value.layers) {
-    exact(layer, ['id','name','type','visible','style','data'])
+    exact(layer, ['id','name','type','visible','style','data','opacity','sourceId'])
     check(typeof layer.id === 'string' && layer.id.length > 0 && layer.id.length <= 128 && !ids.has(layer.id), 'invalid or duplicate layer ID')
     ids.add(layer.id)
     check(typeof layer.name === 'string' && layer.name.length <= 200 && typeof layer.type === 'string' && types.has(layer.type) && typeof layer.visible === 'boolean', 'invalid layer metadata')
     const style = layer.style
-    exact(style, ['color','width','fillOpacity'])
+    check(layer.opacity === undefined || between(layer.opacity, 0, 1), 'invalid layer opacity')
+    if (layer.type === 'raster') {
+      check(businessSourceIdSchema.safeParse(layer.sourceId).success, 'invalid or missing raster source ID')
+      exact(style, [])
+      exact(layer.data, ['type','features'])
+      check(layer.data.type === 'FeatureCollection' && Array.isArray(layer.data.features) && !layer.data.features.length,
+        'raster layers cannot store features or source configuration')
+      continue
+    }
+    check(layer.sourceId === undefined, 'unexpected vector source ID')
+    exact(style, ['color','width','fillOpacity','fieldStyle'])
+    check(style.fieldStyle === undefined || fieldStyleSchema.safeParse(style.fieldStyle).success, 'invalid field style')
     check((style.color === undefined || typeof style.color === 'string' && style.color.length <= 64 && !/url\s*\(|https?:|data:/i.test(style.color)) &&
       (style.width === undefined || between(style.width, 0.5, 32)) &&
       (style.fillOpacity === undefined || between(style.fillOpacity, 0, 1)), 'invalid layer style')

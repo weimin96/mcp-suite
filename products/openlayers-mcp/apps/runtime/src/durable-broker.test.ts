@@ -86,6 +86,56 @@ describe('durable sessions over a ticketed Viewer WebSocket', () => {
     await expect(broker.send('bob','list_layers',{})).resolves.toEqual([])
     await expect(broker.send('bob','export_layer_geojson',{id:'sites'})).rejects.toThrow('Layer not found')
   })
+  it('persists P2 only as display metadata, sees old P0 data, restores layer order, and never exports raster features', async () => {
+    const fieldStyle = {field:'city',categories:[{value:'深圳',color:'#aa3366'}],fallback:'#999999'}
+    store.commit('alice',0,'old',scene)
+    const raster = {id:'roads',name:'Roads',type:'raster',visible:true,opacity:0.25,sourceId:'roads',
+      style:{},data:{type:'FeatureCollection',features:[]}}
+    const vector = {...scene.layers[0]!,opacity:0.5,style:{fieldStyle}}
+    store.commit('alice',1,'new',{...scene,layers:[raster,vector]})
+    await expect(broker.send('alice','list_layers',{})).resolves.toEqual([
+      {id:'roads',name:'Roads',type:'raster',visible:true,opacity:0.25,sourceId:'roads',featureCount:0},
+      {id:'sites',name:'sites',type:'geojson',visible:false,featureCount:1,opacity:0.5,fieldStyle}])
+    await expect(broker.send('alice','export_layer_geojson',{id:'roads'})).rejects.toThrow(/vector/)
+    await expect(broker.send('alice','buffer_feature',{layerId:'roads',featureId:7,distance:10,unit:'meters'})).rejects.toThrow(/vector/)
+    for (const invalid of [{...raster,sourceId:'https://invalid.test/tiles'},
+      {...raster,url:'https://invalid.test/'},{...raster,opacity:1.01},
+      {...raster,data:{...raster.data,url:'https://invalid.test/'}},{...raster,data:vector.data},
+      {...raster,style:{fieldStyle}},{...vector,sourceId:'roads'},
+      {...vector,style:{fieldStyle:{...fieldStyle,fallback:'url(x)'}}}]) {
+      expect(() => store.commit('alice',2,'invalid',{...scene,layers:[invalid]})).toThrow()
+    }
+    expect(store.status('alice').revision).toBe(2)
+    store.moveHistory('alice',2,'undo','undo')
+    expect(store.load('alice').snapshot).toEqual(scene)
+    store.moveHistory('alice',3,'redo','redo')
+    expect(store.load('alice').snapshot).toEqual({...scene,layers:[raster,vector]})
+  })
+  it('answers P3 against the committed session while the Viewer is offline without adding history', async () => {
+    store.commit('alice',0,'original',scene)
+    const polygon = {type:'Polygon',coordinates:[[[113.9,21.9],[114.1,21.9],[114.1,22.1],[113.9,22.1],[113.9,21.9]]]}
+    const params = {layerId:'sites',polygon}
+    const result = await broker.send('alice','select_by_polygon',params)
+    expect(result).toMatchObject({total:1,featureIds:[7],nextOffset:null})
+    await expect(broker.send('bob','select_by_polygon',params)).rejects.toThrow()
+    expect(store.status('alice').revision).toBe(1)
+    expect(store.load('alice').snapshot).toEqual(scene)
+  })
+  it('requires committed snapshots before a successful feature or business-layer mutation ACK', async () => {
+    const c = await connect()
+    await hydrate(c)
+    for (const [name,args] of [
+      ['insert_feature',{layerId:'sites',feature:{type:'Feature',id:1,properties:null,geometry:null}}],
+      ['set_layer_opacity',{id:'sites',opacity:0.5}],
+    ] as const) {
+      const pending = expect(broker.send(c.sid,name,args)).rejects.toThrow('without committing')
+      const cmd = await c.next()
+      c.send({type:'result',id:cmd.id,result:{success:true}})
+      await pending
+      await hydrate(c)
+    }
+    expect(store.status(c.sid).revision).toBe(0)
+  })
   it('handles a real SQLite write rejection without reporting success or exposing database details', async () => {
     const c = await connect(); await hydrate(c)
     const db = new DatabaseSync(dbPath)

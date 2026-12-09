@@ -117,7 +117,10 @@ async function serveViewerAsset(request: IncomingMessage, response: ServerRespon
     response.writeHead(200, {
       'Content-Type': CONTENT_TYPES[extname(filePath)] ?? 'application/octet-stream',
       'Content-Length': content.byteLength,
-      'Cache-Control': isHtml ? 'no-store' : 'public, max-age=31536000, immutable',
+      // The same-origin, operator-managed public catalog is mutable, unlike
+      // fingerprinted bundle assets. Never pin an outdated endpoint for a year.
+      'Cache-Control': isHtml || filePath === resolve(root,'business-layers.json')
+        ? 'no-store' : 'public, max-age=31536000, immutable',
       'X-Content-Type-Options': 'nosniff',
     })
     response.end(request.method === 'HEAD' ? undefined : content)
