@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "import-registry": "node --import tsx src/migrate.ts",
-    "export-registry": "node --import tsx src/export.ts"
+    "export-registry": "node --import tsx src/export.ts",
+    "snapshot": "node --import tsx src/snapshot.ts"
   },
   "dependencies": {"@mcp-suite/control-contracts": "1.0.0", "express": "^5.1.0"},
   "devDependencies": {"@types/express":"^5.0.3","@types/node":"^24.10.0","typescript":"^5.9.3","tsx":"^4.23.0","tsup":"^8.5.1"}

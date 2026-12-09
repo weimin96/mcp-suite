@@ -11,6 +11,9 @@ const revoked = new Set<string>()
 let heartbeat: Record<string, unknown> | undefined
 const managedSpace='33333333-3333-4333-8333-333333333333', keyId='44444444-4444-4444-8444-444444444444'
 const control = createServer(async (req,res) => {
+  if (req.method === 'GET' && req.url === '/api/control/v1/default-layers/cesium' && req.headers.authorization === 'Bearer ' + adapter) {
+    res.end(JSON.stringify({revision:2,tree:{product:'cesium',schemaVersion:1,nodes:[]}})); return
+  }
   if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + adapter) {
     res.writeHead(401).end(); return
   }
@@ -95,6 +98,15 @@ describe('shared control-plane ingress (real HTTP, MCP and WebSocket)', () => {
     for (const key of ['mcpctl_unavailable','mcpctl_bad-reply']) expect((await rpc(key,'same-thread')).status).toBe(503)
     revoked.add(B)
     try {expect((await rpc(B,'same-thread')).status).toBe(403)} finally {revoked.delete(B)}
+  })
+  it('serves only the active, correctly scoped managed Cesium Viewer; standalone sessions cannot see that catalog', async () => {
+    const a = await viewer(A), b = await viewer(B)
+    const read = (id:string, token:string) => fetch(base + '/api/default-layers?session=' + id, {headers:headers(token)})
+    expect(await (await read(a.id,a.ticket)).json()).toEqual({revision:2,tree:{product:'cesium',schemaVersion:1,nodes:[]}})
+    for (const t of [A,adapter,local,b.ticket]) expect((await read(a.id,t)).status).toBe(401)
+    expect((await read('legacy',local)).status).toBe(403)
+    const wrong = await fetch(base + '/api/default-layers?session=' + a.id, {headers:{...headers(a.ticket),'X-Cesium-Session-Id':b.id}})
+    expect(wrong.status).toBe(400)
   })
   it('reports aggregate heartbeat; disabling a grant rejects new Viewer HTTP/WS and closes the active Viewer', async () => {
     expect(Object.keys(heartbeat ?? {}).sort()).toEqual(['inFlightRequests','instanceId','mcpSessions','product','viewerConnected','viewerReady'].sort())

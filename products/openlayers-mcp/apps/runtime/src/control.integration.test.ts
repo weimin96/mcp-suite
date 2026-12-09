@@ -26,7 +26,13 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
   let grantEnabled=true
   const managedSpace="33333333-3333-4333-8333-333333333333", keyId="44444444-4444-4444-8444-444444444444"
   const sockets = new Set<WebSocket>()
+  let defaultReads=0, defaultStatus=200
+  const releasedTree={schemaVersion:1,product:'openlayers',nodes:[{kind:'group',id:'map',name:'仅限授权',children:[]}]}
   const control = createServer(async (req, res) => {
+    if(req.method==='GET' && req.url==='/api/control/v1/default-layers/openlayers' &&
+       req.headers.authorization==='Bearer '+serviceKey) {
+      defaultReads++;return void res.writeHead(defaultStatus).end(defaultStatus===200?JSON.stringify({revision:1,tree:releasedTree}):'')
+    }
     if (req.method !== 'POST'
         || req.headers.authorization !== 'Bearer ' + serviceKey) {
       res.writeHead(401).end()
@@ -187,6 +193,34 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     expect(binding.session).toBe('default')
     expect(binding.ticket).toBeTruthy()
     expect((await readViewer(legacyKey)).session).toBe('same')
+  })
+  it('releases defaults only on the admitted managed socket; withdrawal/rejection clears, outage cannot expose local config',async()=>{
+    // No sleeps: each fresh authorized connection gets one quota-free read.
+    const read=async(key:string)=>{
+      const b=await readViewer(key,'?sessionId=default-tree')
+      const socket=ws(b.session,b.ticket);sockets.add(socket);await once(socket,'open')
+      try {
+        socket.send(JSON.stringify({type:'ready',sessionId:b.session,engine:'openlayers',protocolVersion:1}))
+        const packet=once(socket,'message')
+        socket.send(JSON.stringify({type:'default_layers_read',sessionId:'untrusted-alternate-id'}))
+        return JSON.parse((await packet)[0].toString())
+      } finally {const closed=once(socket,'close');socket.close();await closed}
+    }
+    try {
+      const before=defaultReads
+      expect(await read(legacyKey)).toEqual({type:'default_layers',mode:'none',revision:null,tree:null})
+      expect(defaultReads).toBe(before)
+      const first=await read(keyA)
+      expect(first).toEqual({type:'default_layers',mode:'managed',revision:'1',tree:releasedTree})
+      defaultStatus=503
+      expect(await read(keyA)).toEqual(first)
+      defaultStatus=404
+      expect(await read(keyA)).toMatchObject({type:'default_layers_error',discard:true})
+      defaultStatus=503
+      expect(await read(keyA)).toMatchObject({type:'default_layers_error'})
+      defaultStatus=204
+      expect(await read(keyA)).toEqual({type:'default_layers',mode:'managed',revision:null,tree:null})
+    } finally {defaultStatus=200}
   })
   it('isolates same-name clients, new/rotated keys, Viewer tickets, commands and replacement', async () => {
     const [a,b] = await Promise.all([readViewer(keyA),readViewer(keyB)])

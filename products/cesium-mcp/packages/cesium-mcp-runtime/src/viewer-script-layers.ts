@@ -289,7 +289,8 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
 
   function renderLayers(layers) {
     if (!layerListEl) return
-    if (layerCountEl) layerCountEl.textContent = String(layers.length)
+    sessionLayerCount = layers.length
+    updateTreeCount()
     if (!layers.length) {
       layerListEl.innerHTML = '<div class="empty">暂无图层，可通过 SHP 或 GeoJSON 添加空间数据。</div>'
       return
@@ -402,7 +403,7 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
   }
 
   var refreshBtn = $('btnRefreshLayers')
-  if (refreshBtn) refreshBtn.addEventListener('click', function () { refreshLayers() })
+  if (refreshBtn) refreshBtn.addEventListener('click', function () { refreshLayers(); refreshDefaultCatalog() })
   var layerToggle = $('layerToggle')
   var layerPopover = $('layerPopover')
   var layerPopoverClose = $('layerPopoverClose')
@@ -415,7 +416,7 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
       e.stopPropagation()
       var open = layerPopover.classList.toggle('open')
       layerToggle.classList.toggle('active', open)
-      if (open) refreshLayers()
+      if (open) { refreshLayers(); refreshDefaultCatalog() }
     })
     if (layerPopoverClose) {
       layerPopoverClose.addEventListener('click', function (e) {

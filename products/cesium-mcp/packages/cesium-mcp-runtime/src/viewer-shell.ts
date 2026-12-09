@@ -173,7 +173,13 @@ ${authMarkup}
         ${viewerButton({ id: 'layerPopoverClose', icon: 'close', className: 'ui-btn-ghost ui-btn-icon', title: '关闭图层树', iconOnly: true })}
       </div>
     </div>
-    <div class="layers layer-tree" id="layerList"></div>
+    <div class="layer-scroll">
+      <section id="defaultLayerSection" hidden aria-label="默认图层">
+        <h3>默认图层</h3><div id="defaultLayerTree"></div>
+      </section>
+      <div id="defaultLayerStatus" role="status" aria-live="polite"></div>
+      <section aria-label="会话图层"><h3>会话图层</h3><div class="layers layer-tree" id="layerList"></div></section>
+    </div>
   </div>
 </div>
 

@@ -552,6 +552,14 @@ body.history-readonly .measurement-actions,body.history-readonly .coordbar{displ
 .layer-tree-type{display:block;font-size:9.5px;color:#94a3b8;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .layer-tree-entry{border-bottom:1px solid #eef2f6}
 .layer-tree-entry:last-child{border-bottom:0}
+.layer-scroll{max-height:calc(min(66vh,560px) - 49px);overflow:auto;padding:5px 8px}
+.layer-scroll .layers{max-height:none;padding:0}
+.layer-scroll h3{font-size:11px;color:var(--ui-text-muted);margin:8px 4px}
+#defaultLayerTree details{margin-left:8px}
+#defaultLayerTree summary{padding:5px;cursor:pointer;font-size:12px}
+#defaultLayerTree .layer-tree-row{display:flex;cursor:pointer;margin:0 4px}
+#defaultLayerStatus:not(:empty){font-size:11px;color:var(--ui-text-muted);padding:4px}
+
 .layer-adjust{width:28px!important;height:28px!important;min-width:28px!important;padding:0!important;border-radius:7px!important;color:var(--ui-text-muted)!important}
 .layer-adjust .ui-icon{width:14px;height:14px}
 .layer-adjust:hover{background:var(--ui-surface-subtle)!important;border-color:var(--ui-line-strong)!important;color:var(--ui-text)!important}

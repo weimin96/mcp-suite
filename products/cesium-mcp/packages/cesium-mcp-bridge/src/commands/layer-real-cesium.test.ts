@@ -17,6 +17,25 @@ function makeViewer() {
 }
 
 describe('LayerManager with real Cesium ImageryLayerCollection', () => {
+  it('keeps non-session imagery outside MCP clear and above replacement basemaps', async () => {
+    const {viewer,imageryLayers}=makeViewer()
+    Object.assign(viewer, {entities:new Cesium.EntityCollection(),dataSources:new Cesium.DataSourceCollection()})
+    const provider=()=>new Cesium.UrlTemplateImageryProvider({url:'https://example.test/{z}/{x}/{y}'})
+    imageryLayers.addImageryProvider(provider())
+    const manager=new LayerManager(viewer)
+    const overlay=imageryLayers.addImageryProvider(provider(), manager.basemapLayerCount)
+    await manager.loadImageryService({id:'same',name:'Session-owned',serviceType:'xyz',url:'https://example.test/user/{z}/{x}/{y}'})
+    const user=manager.getCesiumRefs('same')!.imageryLayer!
+    manager.setBasemap({basemap:'dark',url:'https://example.test/replaced/{z}/{x}/{y}'})
+    expect(imageryLayers.indexOf(overlay)).toBe(1)
+    expect(imageryLayers.indexOf(user)).toBe(2)
+    expect(manager.listLayers().map(l=>l.name)).toEqual(['Session-owned'])
+    manager.clearAll()
+    expect(user.isDestroyed()).toBe(true)
+    expect(imageryLayers.contains(overlay)).toBe(true)
+    expect(manager.listLayers()).toEqual([])
+  })
+
   it('replaces only basemap resources while preserving separately managed business imagery', async () => {
     const { viewer, imageryLayers } = makeViewer()
     const startingBasemap = imageryLayers.addImageryProvider(new Cesium.UrlTemplateImageryProvider({

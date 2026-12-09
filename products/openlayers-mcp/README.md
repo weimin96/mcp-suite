@@ -127,6 +127,37 @@ node products/openlayers-mcp/scripts/smoke-p123.mjs
 
 The test serves a temporary Viewer copy, a local tile catalog and generated colored tile fixtures. It exercises local file import, real table and vertex edits, and checks actual rendered colors and restored layer order/opacity. It compares polygon selection, statistics and area results through the public MCP interface. It does not contact a live GIS provider.
 
+## Default layer tree: OpenLayers only
+
+**Standalone:** build/start just OpenLayers. Set `OPENLAYERS_DEFAULT_LAYERS_PATH` to a private JSON file readable by its Runtime, **outside Viewer assets and any public directory**. Leave both control environment variables unset. Omit the file setting to run with no default tree. In Docker, mount this one file read-only. Neither Cesium nor a control service is required.
+
+```json
+{
+  "product": "openlayers",
+  "schemaVersion": 1,
+  "nodes": [{
+    "kind": "group", "id": "planning", "name": "规划图层",
+    "children": [{
+      "kind": "layer", "id": "parcels", "name": "宗地",
+      "visible": true, "opacity": 0.7,
+      "source": {"kind": "wms", "url": "/gis/wms", "layers": "survey:parcels", "version": "1.3.0"}
+    }]
+  }]
+}
+```
+
+Use stable IDs. IDs are unique within one tree; names may repeat. The example relative source URL must resolve from the **Viewer** origin, not the control plane; configure the GIS route at your reverse proxy. Supported profiles: XYZ or TMS (`{y}` or `{-y}`), tiled WMS 1.1.1/1.3.0, and KVP WMTS with explicit matrix IDs on the existing 256px EPSG:3857 grid. Raster URLs are visible to the authorized browser: use public/same-origin tile endpoints with no embedded credentials, bearer tokens, queries or fragments.
+
+**Managed:** configure both `MCP_CONTROL_URL` and `MCP_CONTROL_ADAPTER_TOKEN` for this Runtime. Save and **publish** the OpenLayers tree in the control console. Only admitted OpenLayers managed Viewer sessions receive the published revision on their existing WebSocket. No new public catalog endpoint, service credential or Cesium dependency is introduced. An ordinary unscoped legacy Viewer cannot read it. A new Viewer with no successful publication does **not** substitute the standalone file, even on control outage. A previously validated publication can remain visible during a transient outage while Viewer authorization remains valid; explicit withdrawal or rejection clears it.
+
+The Viewer refreshes every 15 seconds while configured, or immediately with **默认图层 → 刷新** (brief throttling applies). Folders group the ordered leaves. Defaults render above the base map and below personal layers; personal opacity/visibility changes survive same-tab reload by stable ID, and ↺ restores the published value. Publishing or removing defaults never writes to a map session, replaces a same-ID personal layer, creates undo history, or changes MCP `list_layers`. The pre-existing `/business-layers.json` is a separate *manual-add* source catalog, not a fallback for default layers.
+
+Browser-only standalone acceptance (from suite root after building OpenLayers, requires Chromium + `agent-browser`):
+
+```sh
+node products/openlayers-mcp/scripts/smoke-p123.mjs --default-layers-only
+```
+
 ## MCP over stdio
 
 ```bash

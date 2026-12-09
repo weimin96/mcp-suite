@@ -3,6 +3,9 @@ import {dirname,isAbsolute} from 'node:path';
 import {DatabaseSync,type SQLOutputValue} from 'node:sqlite';
 import {Fault,controlProducts,digest,grantsOf,issue,validCredential,metrics,summary,type Key,type ControlProduct,type Beat,type Metrics} from './model.js';
 
+import {CatalogRepository} from './default-layers.js';
+import type {MapProduct,DefaultLayerTree} from '@mcp-suite/control-contracts';
+
 const APP_ID=0x4d435053; // MCPS. Do not initialize or migrate an unrelated SQLite database.
 const columns='id,name,key_hash AS keyHash,key_hint AS keyHint,space_id AS spaceId,grants,enabled,created_at AS createdAt';
 type Row=Record<string,SQLOutputValue>;
@@ -39,14 +42,17 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && version===1) {
+        if(owner===APP_ID && (version===1||version===2)) {
           this.checkState();
-          return;
+          if(version===2)return;
+        }else{
+          if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
+            throw new Error('不支持的控制面存储或版本');
+          db.exec(readFileSync(new URL('../sql/001-registry.sql',import.meta.url),'utf8'));
+          db.exec('PRAGMA application_id='+APP_ID);
         }
-        if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
-          throw new Error('不支持的控制面存储或版本');
-        db.exec(readFileSync(new URL('../sql/001-registry.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA application_id='+APP_ID+'; PRAGMA user_version=1');
+        db.exec(readFileSync(new URL('../sql/002-default-layers.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=2');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -59,8 +65,8 @@ export class Store {
   }
   async ready(){this.checkState();}
   // No await in this scope. BEGIN IMMEDIATE serializes mutations with the CLI and other connections.
-  private tx<T>(fn:()=>T):T {
-    const db=this.db;db.exec('BEGIN IMMEDIATE');
+  private tx<T>(fn:()=>T,readOnly=false):T {
+    const db=this.db;db.exec(readOnly?'BEGIN':'BEGIN IMMEDIATE');
     try{const result=fn();db.exec('COMMIT');return result;}catch(e){
       try{db.exec('ROLLBACK');}catch{
         // Some SQLite I/O errors abort a transaction automatically. Never reuse a connection of uncertain state.
@@ -69,7 +75,13 @@ export class Store {
       throw e;
     }
   }
-  private write<T>(fn:()=>T){return this.tx(()=>{if(this.checkState()!==0)throw new Fault(409,'密钥管理写入已冻结');return fn();});}
+  private write<T>(fn:()=>T){return this.tx(()=>{if(this.checkState()!==0)throw new Fault(409,'管理写入已冻结');return fn();});}
+  private get catalogs(){return new CatalogRepository(this.db);}
+  catalogState(product:MapProduct){return this.tx(()=>this.catalogs.state(product),true);}
+  catalogHistory(product:MapProduct,before?:number){return this.catalogs.history(product,before);}
+  catalogRelease(product:MapProduct,revision?:number){return this.catalogs.release(product,revision);}
+  saveCatalog(product:MapProduct,expected:number,tree:DefaultLayerTree){return this.write(()=>this.catalogs.save(product,expected,tree));}
+  publishCatalog(product:MapProduct,expected:number,restore?:number){return this.write(()=>this.catalogs.publish(product,expected,restore));}
   private insert(k:Key){
     this.db.prepare('INSERT INTO mcp_control_keys(id,name,key_hash,key_hint,space_id,grants,enabled,created_at) VALUES(?,?,?,?,?,?,?,?)')
       .run(k.id,k.name,k.keyHash,k.keyHint,k.spaceId,JSON.stringify(grantsOf(k.grants)),Number(k.enabled),new Date(k.createdAt).toISOString());

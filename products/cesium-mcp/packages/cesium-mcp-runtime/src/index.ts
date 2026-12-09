@@ -33,6 +33,7 @@ import {
 import { isBridgeFailure } from './tool-result.js'
 import { resolveBrowserTarget } from './browser-session-router.js'
 import { BrowserCommandGateway, BrowserCommandNotDispatchedError } from './browser-command-gateway.js'
+import { createCesiumCatalogReader, type CesiumCatalogReader } from './default-layer-catalog.js'
 import { bindControlRequest, controlContext, type ManagedRequestContext } from './map-control.js'
 import { createRuntimeHeartbeat, introspectControlKey } from '@mcp-suite/control-client'
 import { ManagedViewerAccess } from '@mcp-suite/map-connection/viewer-access'
@@ -1655,6 +1656,7 @@ async function handleHttpRequest(
   maxJsonBodyBytes = maxHttpJsonBodyBytes,
   maxCommandBatch = maxCommandBatchSize,
   viewerAccess?: ManagedViewerAccess,
+  readCatalog?: CesiumCatalogReader,
 ) {
   const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname
 
@@ -1668,8 +1670,9 @@ async function handleHttpRequest(
     }))
     return
   }
+  const catalogRequest = requestPath === '/api/default-layers'
   const scopedViewerTokens: string[] = []
-  if (requestPath.startsWith('/api/assets/') || requestPath.startsWith('/api/sessions/')) {
+  if (catalogRequest || requestPath.startsWith('/api/assets/') || requestPath.startsWith('/api/sessions/')) {
     const resolved = resolveMapRequestContext(
       `http://localhost${req.url ?? '/'}`,
       typeof req.headers['x-cesium-session-id'] === 'string'
@@ -1677,6 +1680,13 @@ async function handleHttpRequest(
         : undefined,
     )
     const sessionId = resolved.context?.sessionId
+    if (catalogRequest && req.method !== 'OPTIONS' && (!sessionId || resolved.error || Array.isArray(req.headers['x-cesium-session-id']) ||
+        new URL(req.url!, 'http://localhost').searchParams.getAll('session').length > 1)) {
+      res.writeHead(400).end(); return
+    }
+    if (catalogRequest && policy.control && sessionId && !isControlSessionId(sessionId) && req.method !== 'OPTIONS') {
+      res.writeHead(403).end(); return
+    }
     const supplied = requestCredential(req)
     if (sessionId && isControlSessionId(sessionId) && req.method !== 'OPTIONS') {
       try {
@@ -1700,6 +1710,20 @@ async function handleHttpRequest(
   if (req.method === 'OPTIONS') {
     res.writeHead(204)
     res.end()
+    return
+  }
+
+  if (catalogRequest) {
+    res.setHeader('Cache-Control', 'private, no-store')
+    if (req.method !== 'GET') { res.writeHead(405, { Allow: 'GET, OPTIONS' }).end(); return }
+    try {
+      const published = await readCatalog!()
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(published))
+    } catch (error) {
+      const status = error instanceof ControlError ? error.status : 503
+      // A managed reader already served its last authorized value for transient failure.
+      res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Cesium default layers unavailable', clear: Boolean(policy.control) }))
+    }
     return
   }
 
@@ -2035,6 +2059,7 @@ export function createRuntimeHttpServer(
   }
   const viewerAccess = policy.control ? new ManagedViewerAccess((keyId,spaceId) =>
     introspectControlKey(policy.control, 'cesium', keyId, spaceId)) : undefined
+  const readCatalog = createCesiumCatalogReader(policy.control, policy.defaultLayerTreeFile)
   let inFlightRequests = 0
   // Both the Viewer port and the dedicated --transport http port share this
   // ingress; a ticket minted on either must be accepted by the same WS listener.
@@ -2050,7 +2075,7 @@ export function createRuntimeHttpServer(
       res,
       policy,
       options.maxJsonBodyBytes ?? maxHttpJsonBodyBytes,
-      commandBatchLimit, viewerAccess,
+      commandBatchLimit, viewerAccess, readCatalog,
     )
   })
   let stopHeartbeat = () => {}
@@ -2114,7 +2139,7 @@ export function createRuntimeHttpServer(
   // Prevent unhandled error crash when httpServer fails to bind
   wss.on('error', () => { /* handled by httpServer error listener in _tryListen */ })
 
-  _setupWss(wss, viewerAccess)
+  _setupWss(wss, readCatalog, viewerAccess)
   return Object.assign(httpServer,{serveMcp})
 }
 
@@ -2157,7 +2182,7 @@ async function startServer() {
   console.error(`[cesium-mcp-runtime] Could not find available port (tried ${WS_PORT}-${WS_PORT + MAX_PORT_RETRIES}), WebSocket server disabled`)
 }
 
-function _setupWss(wss: WebSocketServer, viewerAccess?: ManagedViewerAccess) {
+function _setupWss(wss: WebSocketServer, readCatalog: CesiumCatalogReader, viewerAccess?: ManagedViewerAccess) {
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const connectionUrl = new URL(req.url ?? '/', 'http://localhost')
     const sessionId = connectionUrl.searchParams.get('session') ?? 'default'
@@ -2184,6 +2209,7 @@ function _setupWss(wss: WebSocketServer, viewerAccess?: ManagedViewerAccess) {
       windowMs: browserEventRateWindowMs,
     })
 
+    let readingCatalog = false
     ws.on('message', (raw: RawData) => {
       if (!browserGateway.owns(sessionId, ws)) return
       const parsed = parseBrowserMessage(raw.toString())
@@ -2202,6 +2228,26 @@ function _setupWss(wss: WebSocketServer, viewerAccess?: ManagedViewerAccess) {
               : JSON.stringify(parsed.message.result),
           })
         }
+        return
+      }
+
+      if (parsed.kind === 'catalog') {
+        const respond = (reply: object) => {
+          // Recheck after the async read: replacing/revoking the socket invalidates delivery.
+          if (ws.readyState === WebSocket.OPEN && browserGateway.owns(sessionId, ws)) {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: parsed.requestId, ...reply }))
+          }
+        }
+        if (viewerAccess && !isControlSessionId(sessionId)) {
+          respond({ error: { code: -32003, message: 'Managed Viewer required' } }); return
+        }
+        if (readingCatalog || !eventRateLimiter.allow()) {
+          respond({ error: { code: -32029, message: 'Too many catalog requests' } }); return
+        }
+        readingCatalog = true
+        void readCatalog().then(catalog => respond({ result: { catalog } }), () => {
+          respond({ error: { code: viewerAccess ? -32003 : -32000, message: 'Default layers unavailable' } })
+        }).finally(() => { readingCatalog = false })
         return
       }
 

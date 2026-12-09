@@ -4,6 +4,7 @@ import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:
 
 export interface NetworkPolicy {
   host: string
+  defaultLayerTreeFile?: string
   control: ControlConfig | null
   token?: string
   allowedHosts: Set<string>
@@ -54,7 +55,7 @@ export function createNetworkPolicy(env: NodeJS.ProcessEnv): NetworkPolicy {
     }
     proxyAllowedOrigins.add(origin)
   }
-  return { host, control, token, allowedHosts, allowedOrigins, proxyAllowedOrigins }
+  return { host, control, token, allowedHosts, allowedOrigins, proxyAllowedOrigins, ...(env.CESIUM_DEFAULT_LAYER_TREE_FILE ? { defaultLayerTreeFile: env.CESIUM_DEFAULT_LAYER_TREE_FILE } : {}) }
 }
 
 function parseOrigin(value: string): URL | undefined {

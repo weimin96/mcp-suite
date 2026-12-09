@@ -146,6 +146,9 @@ export class LayerManager {
     }
   }
 
+  /** Insert presentation overlays above the basemap but below session-owned imagery. */
+  get basemapLayerCount(): number { return this._basemapLayers.length }
+
   get layers(): LayerInfo[] {
     return this._layers
   }
@@ -1916,7 +1919,7 @@ export class LayerManager {
     const nextLayers: Cesium.ImageryLayer[] = []
     try {
       for (const provider of providers) {
-        nextLayers.push(this._viewer.imageryLayers.addImageryProvider(provider))
+        nextLayers.push(this._viewer.imageryLayers.addImageryProvider(provider, nextLayers.length))
       }
     } catch (error) {
       for (const layer of nextLayers) this._viewer.imageryLayers.remove(layer, true)

@@ -29,8 +29,23 @@ async function listen(server: Server) {
 const service = 'fixture-service-key', adapter = 'fixture-adapter-key', key = 'mcpctl_smoke'
 const profile = await mkdtemp(join(tmpdir(), 'cesium-shared-viewer-'))
 let chrome: ReturnType<typeof spawn> | undefined
+let catalogOrigin = ''
+const tileRequests = new Set<string>()
+// Transparent 1x1 PNG, distributed entirely over loopback to the real Cesium engine.
+const tile = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/WrkAAAAASUVORK5CYII=', 'base64')
+let reads = 0
 try {
   const control = await listen(createServer(async (req,res) => {
+    if (req.method === 'GET' && req.url === '/api/control/v1/default-layers/cesium') {
+      if (req.headers.authorization !== 'Bearer ' + adapter) {res.writeHead(403).end();return}
+      reads++
+      const nodes = ['xyz','tms'].map(kind => ({
+        kind:'layer', id:kind, name:kind, visible:true, opacity:0.6,
+        source:{kind:'xyz',maxZoom:3,url:catalogOrigin+'/test-tiles/'+kind+'/{z}/{x}/'+(kind==='xyz' ? '{y}' : '{-y}')+'.png'},
+      }))
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({revision:1,
+        tree:{schemaVersion:1,product:'cesium',nodes:[{kind:'group',id:'base',name:'Imagery',children:nodes}]}}));return
+    }
     if (req.method !== 'POST' || req.url !== '/api/control/v1/authorize') {res.writeHead(404).end();return}
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
@@ -48,7 +63,7 @@ try {
   const version = '2026-07-28'
   async function rpc(token:string, name:string, args:Record<string,unknown> = {}) {
     const resource = name === 'ui://cesium/viewer', method = resource ? 'resources/read' : 'tools/call'
-    const r = await fetch(runtime + '/mcp?toolsets=deerflow,entity', {method:'POST',headers:{
+    const r = await fetch(runtime + '/mcp?toolsets=deerflow,entity,layer', {method:'POST',headers:{
       authorization:'Bearer ' + token, 'content-type':'application/json', accept:'application/json, text/event-stream',
       'X-Cesium-Session-Id':'same-thread', 'MCP-Protocol-Version':version,'Mcp-Method':method,'Mcp-Name':name,
     }, body:JSON.stringify({id:1,jsonrpc:'2.0',method,params:{
@@ -81,6 +96,10 @@ try {
         res.writeHead(200,{'content-type':'text/html'}).end(html
           .replaceAll('https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/', '/cesium-dist/')
           .replace('</head>', '<script>window.__CESIUM_MCP_RUNTIME_ORIGIN__='+JSON.stringify(runtime)+'</script></head>'))
+      } else if (url.pathname.startsWith('/test-tiles/')) {
+        assert.ok(!req.headers.authorization, 'No MCP/service credentials on tile requests')
+        tileRequests.add(url.pathname)
+        res.writeHead(200,{'content-type':'image/png','access-control-allow-origin':'*'}).end(tile)
       } else if (url.pathname === '/bridge.js') {
         const r = await fetch(runtime + '/bridge.js')
         res.writeHead(r.status,{'content-type':'application/javascript'}).end(await r.text())
@@ -92,6 +111,7 @@ try {
       } else res.writeHead(404).end()
     } catch {if (!res.headersSent) res.writeHead(404);res.end()}
   }))
+  catalogOrigin = preview
   process.env.CESIUM_MCP_PUBLIC_ORIGIN = preview
   async function openViewers() {
     for (const [name, token] of [['legacy',service],['central',key]]) {
@@ -142,6 +162,22 @@ try {
     assert.notEqual(value.success, false, name + ': ' + value.error)
     return value.data ?? value
   }
+  // A northern close-up (23 N) must fetch a real inverted row in TMS, not just resolve {y}.
+  function hasMirroredTile() {
+    for (const path of tileRequests) {
+      const m = /^\/test-tiles\/xyz\/(\d+)\/(\d+)\/(\d+)\.png$/.exec(path)
+      if (!m) continue
+      const [,z,x,y] = m
+      if (Number(z)>=2 && Number(y)<2**(Number(z)-1) &&
+          tileRequests.has('/test-tiles/tms/'+z+'/'+x+'/'+(2**Number(z)-1-Number(y))+'.png')) return true
+    }
+    return false
+  }
+  for (let i=0;i<100 && !hasMirroredTile();i++) await sleep(150)
+  assert.ok(reads > 0 && hasMirroredTile(), 'no matching actual XYZ/TMS tile hits: ' + JSON.stringify([...tileRequests].slice(0,35)))
+  const catalogList = await tool(key,'listLayers',{})
+  assert.ok(!JSON.stringify(catalogList).includes('Imagery'), 'defaults must not be session layers')
+  console.log('PASS: real Cesium requested local XYZ and reverse-row TMS tiles without operator credentials.')
   const shapes: Array<{ entityId: string; style: Record<string, number> }> = []
   const coordinates = [[10,1,20],[11,2,30],[12,1,40]]
   async function assertShape(entityId: string, style: Record<string,number>) {
