@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "id": "synthetic-districts-v1",
+  "synthetic": true,
+  "crs": "OGC:CRS84",
+  "extent": [
+    -31.016,
+    11.993,
+    -30.984,
+    12.007
+  ],
+  "view": {
+    "longitude": -31,
+    "latitude": 12,
+    "zoom": 13
+  },
+  "layers": [
+    {
+      "id": "districts",
+      "file": "districts.geojson",
+      "name": "模拟分区"
+    },
+    {
+      "id": "road",
+      "file": "road.geojson",
+      "name": "跨区连线"
+    },
+    {
+      "id": "residents",
+      "file": "residents.geojson",
+      "name": "模拟需求点"
+    },
+    {
+      "id": "services",
+      "file": "services.geojson",
+      "name": "模拟服务点"
+    }
+  ],
+  "expected": {
+    "districtMembers": [
+      {
+        "zoneId": "west",
+        "residentIds": [
+          7,
+          "R-7"
+        ]
+      },
+      {
+        "zoneId": "east",
+        "residentIds": [
+          8,
+          9
+        ]
+      }
+    ],
+    "nearest": [
+      {
+        "sourceId": 7,
+        "targetId": "service-west"
+      },
+      {
+        "sourceId": "R-7",
+        "targetId": "service-west"
+      },
+      {
+        "sourceId": 8,
+        "targetId": "service-east"
+      },
+      {
+        "sourceId": 9,
+        "targetId": "service-east"
+      }
+    ],
+    "demandTotals": {
+      "west": 3,
+      "east": 7
+    },
+    "crossingRoadId": "connector",
+    "westSelection": [
+      7,
+      "R-7"
+    ]
+  },
+  "localIdOverrides": {
+    "residents": [
+      {
+        "sourceId": "7",
+        "localId": "R-7"
+      }
+    ]
+  }
+}
