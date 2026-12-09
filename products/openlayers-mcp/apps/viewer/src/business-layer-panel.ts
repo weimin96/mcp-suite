@@ -1,4 +1,5 @@
 import type {MapLayerSummary,MapToolName} from '@openlayers-mcp/contracts'
+import type {OpenLayersMapAdapter} from '@openlayers-mcp/openlayers-adapter'
 import './business-layer-panel.css'
 
 // Fetch exactly one deployment-owned document, never a URL supplied via a query, MCP command or snapshot.
@@ -19,7 +20,7 @@ export async function loadBusinessLayerCatalog():Promise<unknown> {
       if(total>limit){await reader.cancel();throw new Error('业务图源目录超过 384 KiB')}
       body+=decoder.decode(value,{stream:true})
     }
-    return JSON.parse(body+decoder.decode())
+    try{return JSON.parse(body+decoder.decode())}catch{throw new Error('业务图源目录不是有效 JSON')}
   }finally{reader.releaseLock()}
 }
 
@@ -35,6 +36,9 @@ type CatalogItem={id:string,name:string,kind:string}
 
 export function mountBusinessLayerPanel(host:HTMLElement,opts:{
   execute:(action:MapToolName,params:Record<string,unknown>)=>Promise<unknown>
+  preview:OpenLayersMapAdapter['previewBusinessSource']
+  reload:()=>Promise<void>
+  catalogIssue:()=>string
   changed?:()=>void|Promise<void>
 }){
   const panel=el('details');panel.className='business-layer-panel'
@@ -42,6 +46,29 @@ export function mountBusinessLayerPanel(host:HTMLElement,opts:{
   const body=el('div'),status=el('p')
   status.setAttribute('aria-live','polite')
   const sources=el('select'),targets=el('select')
+  sources.dataset.role='approved-source'
+  const previewOut=el('div');previewOut.className='source-preview';previewOut.setAttribute('aria-live','polite')
+  let previewURL:string|undefined,job:AbortController|undefined
+  function clearPreview(){job?.abort();job=undefined;if(previewURL)URL.revokeObjectURL(previewURL);previewURL=undefined;previewOut.replaceChildren()}
+  const test=el('button','检测并预览');test.type='button';test.dataset.action='preview-source'
+  test.disabled=true
+  test.addEventListener('click',async()=>{
+    clearPreview();const current=new AbortController();job=current
+    previewOut.textContent='正在检测…'
+    try{
+      const r=await opts.preview(sources.value,current.signal)
+      if(job!==current)return
+      previewOut.replaceChildren()
+      if(r.kind==='image'){
+        const image=el('img');image.alt='当前地图中心的样例瓦片';previewURL=URL.createObjectURL(r.blob);image.src=previewURL
+        previewOut.append(el('span','影像总览 · '+r.width+' × '+r.height),image)
+      }else{
+        previewOut.append(el('span','当前视窗 · '+r.count+' 条样本'+(r.partial?'（部分结果）':'')))
+        for(const row of r.rows)previewOut.append(el('span',String(row.id)+' · '+row.geometry+(row.fields.length?' · '+row.fields.join('，'):'')))
+      }
+    }catch(e){if(job===current)previewOut.textContent=e instanceof Error?e.message:'预览失败'}
+  })
+  sources.addEventListener('change',clearPreview)
   const opacity=el('input');opacity.type='number';opacity.min='0';opacity.max='1';opacity.step='any'
   const field=el('input');field.placeholder='例如：用地性质';field.maxLength=128
   const colors=el('textarea');colors.rows=3
@@ -74,12 +101,14 @@ export function mountBusinessLayerPanel(host:HTMLElement,opts:{
     const keep=targets.value,source=sources.value
     catalog=await opts.execute('list_business_sources',{}) as CatalogItem[]
     rows=await opts.execute('list_layers',{}) as MapLayerSummary[]
-    sources.replaceChildren(...catalog.map(c=>new Option(c.name+' · '+c.kind.toUpperCase(),c.id)))
+    sources.replaceChildren(...catalog.map(c=>new Option(c.name+' · '+(c.kind==='wfs'?'视窗属性':'影像总览')+' / '+c.kind.toUpperCase(),c.id)))
     if(catalog.some(c=>c.id===source))sources.value=source
     targets.replaceChildren(...rows.map((l,i)=>new Option((i+1)+'. '+l.name+(l.type==='raster'?'（影像）':l.type==='remote-vector'?'（WFS，视窗只读）':''),l.id)))
     if(rows.some(l=>l.id===keep))targets.value=keep
     add.disabled=!catalog.length
-    catalogHelp.hidden=Boolean(catalog.length)
+    test.disabled=!catalog.length
+    catalogHelp.textContent=opts.catalogIssue()||'尚未配置业务图源。请在 Viewer 的 business-layers.json 中登记 XYZ、WMS、WMTS 或 WFS 2.0。'
+    catalogHelp.hidden=Boolean(catalog.length)&&!opts.catalogIssue()
     displayed()
   }
   async function write(action:MapToolName,params:Record<string,unknown>,success:string){
@@ -94,6 +123,7 @@ export function mountBusinessLayerPanel(host:HTMLElement,opts:{
   const add=button('添加图源',async()=>{
     await write('add_business_layer',{sourceId:sources.value},'已添加业务图层')
   })
+  add.disabled=true
   const catalogHelp=el('small','尚未配置业务图源。请在 Viewer 的 business-layers.json 中登记 XYZ、WMS、WMTS 或 WFS 2.0。')
   async function move(delta:number){
     // Other clients may have updated the stack while the panel was open.
@@ -117,9 +147,9 @@ export function mountBusinessLayerPanel(host:HTMLElement,opts:{
       await write('set_layer_field_style',{id:targets.value,fieldStyle:{field:field.value,categories,fallback:fallback.value}},'已应用分类样式')
     }),button('还原默认样式',()=>write('set_layer_field_style',{id:targets.value,fieldStyle:null},'已还原默认样式')))
   targets.addEventListener('change',displayed)
-  body.append(labelled('已批准的图源',sources),add,catalogHelp,labelled('图层（从底到顶）',targets),controls,thematic,
-    button('刷新图源与图层',refresh),status)
+  body.append(labelled('已批准的图源',sources),test,previewOut,add,catalogHelp,labelled('图层（从底到顶）',targets),controls,thematic,
+    button('刷新图源与图层',async()=>{clearPreview();try{await opts.reload();status.textContent='目录已校验'}finally{await refresh()}}),status)
   panel.append(title,body);host.replaceChildren(panel)
-  panel.addEventListener('toggle',()=>{if(panel.open)void refresh().catch(e=>{status.textContent=e instanceof Error?e.message:'图层读取失败'})})
-  return panel
+  panel.addEventListener('toggle',()=>{if(panel.open)void refresh().catch(e=>{status.textContent=e instanceof Error?e.message:'图层读取失败'});else clearPreview()})
+  return {panel,clearPreview}
 }

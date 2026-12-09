@@ -149,6 +149,7 @@ export class OpenLayersMapAdapter {
   }
 
   configureBusinessSources(value:unknown):void { this.business.configure(value);this.remote.update(true) }
+  previewBusinessSource(id:string,signal:AbortSignal){return this.business.preview(id,this.getMapState(),signal)}
   setViewportSessionActive(active:boolean){this.remote.setActive(active)}
   refreshViewport(id:string){this.remote.retry(id)}
 
