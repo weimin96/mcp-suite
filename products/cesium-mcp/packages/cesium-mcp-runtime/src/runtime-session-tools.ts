@@ -40,6 +40,7 @@ export interface RuntimeSessionToolDependencies {
   browserClients: Map<string, WebSocket>
   mapSessions: MapSessionManager
   assetStore: MapAssetStore
+  flushScene: () => Promise<void>
   resolveMapSessionId: (sessionId?: string) => string
   refreshMapSessionFromBrowser: (sessionId: string) => Promise<string[]>
   isBrowserSessionConnected: (sessionId: string) => Promise<boolean>
@@ -391,16 +392,18 @@ export function registerRuntimeSessionToolDefinitions(
       })
       const interaction = state.interaction!
       try {
-        await dependencies.sendToBrowser('session.requestInteraction', {
+        await dependencies.flushScene()
+        dependencies.readBridgeData(await dependencies.sendToBrowser('session.requestInteraction', {
           sessionId,
           interactionId: interaction.interactionId,
           type: interaction.type,
           mode: interaction.mode,
           ...(interaction.prompt ? { prompt: interaction.prompt } : {}),
-        })
+        }))
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         dependencies.mapSessions.failInteraction(sessionId, interaction.interactionId, message)
+        await dependencies.flushScene()
         return {
           content: [{ type: 'text' as const, text: JSON.stringify({ success: false, interactionId: interaction.interactionId, error: message }) }],
           isError: true,

@@ -10,6 +10,7 @@ export interface RedisMapSessionPersistenceOptions {
   debounceMs?: number
   retryMs?: number
   initialStates?: unknown[]
+  beforeSave?: () => Promise<void> | undefined
 }
 
 function sessionKey(sessionId: string): string {
@@ -46,6 +47,7 @@ export class RedisMapSessionPersistence implements MapSessionPersistence {
     }
     this.writes = new SessionWriteQueue(async (id, operation) => {
       if (operation.kind === 'save') {
+        await options.beforeSave?.()
         await this.store.setJson(sessionKey(id), operation.state, this.ttlSeconds)
       } else await this.store.delete(sessionKey(id))
     }, options)

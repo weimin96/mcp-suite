@@ -45,23 +45,27 @@ export class SessionWriteQueue {
       this.timer = undefined
     }
     if (this.active) return this.active
-    this.active = Promise.resolve().then(() => this.drain()).finally(() => {
-      this.active = undefined
-      this.schedule(this.retryMs)
-    })
+    this.active = Promise.resolve().then(() => this.drain())
     return this.active
   }
 
   private async drain(): Promise<void> {
-    while (this.pending.size) {
-      const [id, operation] = this.pending.entries().next().value!
-      this.pending.delete(id)
-      try {
-        await this.write(id, operation)
-      } catch (error) {
-        if (!this.pending.has(id)) this.pending.set(id, operation)
-        throw error
+    try {
+      while (this.pending.size) {
+        const [id, operation] = this.pending.entries().next().value!
+        this.pending.delete(id)
+        try {
+          await this.write(id, operation)
+        } catch (error) {
+          if (!this.pending.has(id)) this.pending.set(id, operation)
+          throw error
+        }
       }
+    } finally {
+      // Clear the active promise in the same turn that finds the queue empty.
+      // A later save can then start its own flush rather than join an old one.
+      this.active = undefined
+      this.schedule(this.retryMs)
     }
   }
 
