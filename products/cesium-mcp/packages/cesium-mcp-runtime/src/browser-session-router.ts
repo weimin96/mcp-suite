@@ -1,4 +1,4 @@
-import { isControlSessionId } from './vendor/mcp-map-connection.js'
+import { isControlSessionId } from '@mcp-suite/map-connection/server'
 
 export interface BrowserClientLike {
   readyState: number

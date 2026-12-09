@@ -8,7 +8,7 @@ import {createRemoteService} from './remote-service.js';
 import {handleMcp} from './mcp.js';
 import {ApiKeyRepository,type AuthenticatedApiKey} from './api-keys.js';
 import {ControlPlane} from './control-plane.js';
-import {controlProducts} from '@modra/shared';
+import {controlProducts} from '@mcp-suite/control-contracts';
 import {currentSpaceId,runInSpace,scopedEventName} from './request-context.js';
 import {RuntimeMonitor} from './monitor.js';
 import {encodeMeshBinary,towerLayerKinds} from '@modra/shared';

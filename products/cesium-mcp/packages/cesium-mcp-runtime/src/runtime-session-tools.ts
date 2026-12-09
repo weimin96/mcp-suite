@@ -1,4 +1,4 @@
-import { isControlSessionId } from './vendor/mcp-map-connection.js'
+import { isControlSessionId } from '@mcp-suite/map-connection/server'
 import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { WebSocket } from 'ws'

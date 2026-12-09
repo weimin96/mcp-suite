@@ -1,4 +1,4 @@
-import { PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from './vendor/mcp-map-connection.js'
+import { PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
 import { WebSocket } from 'ws'
 
 import {

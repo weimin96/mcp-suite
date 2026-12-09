@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { IncomingMessage } from 'node:http'
-import { authorizeControlKey, ControlError, isControlKey, scopedSessionId, ViewerTickets } from './vendor/mcp-map-connection.js'
+import { authorizeControlKey, ControlError, isControlKey, scopedSessionId, ViewerTickets } from '@mcp-suite/map-connection/server'
 import { requestCredential, type NetworkPolicy } from './network-policy.js'
 import { resolveMapRequestContext, type MapRequestContext } from './map-request-context.js'
 

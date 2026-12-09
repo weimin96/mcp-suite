@@ -1,4 +1,4 @@
-import { readControlConfig, type ControlConfig } from './vendor/mcp-map-connection.js'
+import { readControlConfig, type ControlConfig } from '@mcp-suite/map-connection/server'
 import { timingSafeEqual } from 'node:crypto'
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 

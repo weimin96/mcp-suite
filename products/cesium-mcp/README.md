@@ -257,7 +257,7 @@ http://127.0.0.1:9100/?session=delivery-acceptance
 Then run:
 
 ```bash
-npm run acceptance:browser
+node products/cesium-mcp/scripts/browser-acceptance.mjs
 ```
 
 The script verifies the Viewer handshake, GeoJSON loading, camera navigation, rectangle selection handoff, selection query, thread-scoped context, and PNG map export. Draw a rectangle when the Viewer asks for one; the terminal prints `[acceptance] PASS` when the whole flow succeeds.
@@ -270,6 +270,6 @@ Send `Authorization: Bearer mcpctl_…` to `/mcp` with an explicit `X-Cesium-Ses
 
 Identity is scoped by product, space and external session. Changing an existing host to use a control key does **not** automatically adopt its old scenes, assets or checkpoints. Continue using the original credential for those scenes until an explicit data migration. The namespace `ctl-` followed by 40 lowercase hex digits is reserved; check pre-existing custom session names before cutover. Adapter-only `GET /api/control/v1/status` returns aggregate connected/ready counts, not session identifiers.
 
-The runtime includes generated TypeScript snapshots so a Docker build does not require sibling repos. For a local multi-repo checkout, run `node ../mcp-map-connection/scripts/sync-consumer.mjs packages/cesium-mcp-runtime/src/vendor --check`; omit `--check` to refresh.
+The Runtime and Viewer import the shared `@mcp-suite/map-connection` workspace package through separate server and browser entry points. Build it from the Monorepo root before building the Cesium product; no generated vendor snapshots or synchronization script are used.
 
-Local browser acceptance: after `npm run build`, run `node --import tsx scripts/control-browser-smoke.mts` (`CESIUM_CHROME_PATH` overrides Chromium's executable). This launches a clean temporary profile, serves bundled CesiumJS locally, and verifies that a managed flyTo changes only its own camera while a legacy Viewer with the same external name remains unchanged.
+Local browser acceptance: after `npm run build:cesium` from the Monorepo root, run `node --import tsx products/cesium-mcp/scripts/control-browser-smoke.mts` (`CESIUM_CHROME_PATH` overrides Chromium's executable). This launches a clean temporary profile, serves bundled CesiumJS locally, and verifies that a managed flyTo changes only its own camera while a legacy Viewer with the same external name remains unchanged.

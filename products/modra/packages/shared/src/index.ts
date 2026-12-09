@@ -643,5 +643,3 @@ export function placeNewObject(object:ModelObject,index:number):ModelObject{
 }
 
 export {encodeMeshBinary,decodeMeshBinary} from './mesh-codec.js';
-
-export * from './control-plane.js';

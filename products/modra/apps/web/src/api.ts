@@ -1,4 +1,5 @@
-import {decodeMeshBinary,type ControlProduct,type RuntimeSummary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary} from '@modra/shared';
+import type {ControlProduct,RuntimeSummary} from '@mcp-suite/control-contracts';
+import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary} from '@modra/shared';
 
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
   const res=await fetch(path,{

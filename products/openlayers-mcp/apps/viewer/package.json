@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@openlayers-mcp/contracts": "0.1.0",
-    "@openlayers-mcp/openlayers-adapter": "0.1.0"
+    "@openlayers-mcp/openlayers-adapter": "0.1.0",
+    "@mcp-suite/map-connection": "1.0.0"
   }
 }
-

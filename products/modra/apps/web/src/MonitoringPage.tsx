@@ -2,7 +2,7 @@ import {useCallback,useEffect,useMemo,useState,type FormEvent} from 'react';
 import {Activity,Box,Clock3,Eye,KeyRound,RefreshCw,Shapes,Wrench,X} from 'lucide-react';
 import type {MeshResult} from '@modra/shared';
 import {api,type MonitorCustomer,type MonitorOverview,type MonitorProject} from './api';
-import type {RuntimeSummary} from '@modra/shared';
+import type {RuntimeSummary} from '@mcp-suite/control-contracts';
 import './control-plane.css';
 import {ModelPreview} from './ModelPreview';
 

@@ -4,7 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import type { RawData } from 'ws'
 import type { MapCommandResult, MapToolName, MapViewerStatus } from '@openlayers-mcp/contracts'
 import { isValidSessionId } from '@openlayers-mcp/core'
-import { isControlSessionId, PendingAcks, ViewerTickets, VIEWER_REPLACED_CLOSE_CODE } from './vendor/mcp-map-connection.js'
+import { isControlSessionId, PendingAcks, ViewerTickets, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
 
 interface ViewerConnection {
   socket: WebSocket
