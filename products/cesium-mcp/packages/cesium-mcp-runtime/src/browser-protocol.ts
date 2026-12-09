@@ -35,6 +35,7 @@ export interface BrowserEventAck {
 
 export type ParsedBrowserMessage =
   | { kind: 'response'; message: BrowserResponse }
+  | { kind: 'catalog'; requestId: string }
   | { kind: 'event'; requestId: string; event: BrowserSessionEvent }
   | { kind: 'invalid'; requestId?: string; error: string }
 
@@ -69,6 +70,12 @@ export function parseBrowserMessage(raw: string): ParsedBrowserMessage {
   }
   if (typeof method !== 'string') {
     return { kind: 'invalid', requestId, error: 'Invalid browser method' }
+  }
+  if (method === 'session.defaultLayers') {
+    // No product/session/path override. The server selects Cesium and this socket's grant.
+    if (!requestId || requestId.length > 128 || Object.keys(message).some(k => !['jsonrpc', 'method', 'id'].includes(k)) || raw.length > 512)
+      return { kind: 'invalid', requestId, error: 'Invalid default layers request' }
+    return { kind: 'catalog', requestId }
   }
   if (method !== 'session.event') {
     return {

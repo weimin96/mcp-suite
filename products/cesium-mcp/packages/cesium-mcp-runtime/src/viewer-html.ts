@@ -10,6 +10,7 @@ import { VIEWER_IDENTIFY_CLUSTER_SCRIPT } from './viewer-script-identify-cluster
 import { VIEWER_DRAWING_SCRIPT } from './viewer-script-drawing.js'
 import { VIEWER_DRAWING_EDIT_SCRIPT } from './viewer-script-drawing-edit.js'
 import { VIEWER_HISTORY_SCRIPT } from './viewer-script-history.js'
+import { VIEWER_DEFAULT_LAYERS_SCRIPT } from './viewer-script-default-layers.js'
 import { VIEWER_LAYERS_SCRIPT } from './viewer-script-layers.js'
 import { VIEWER_BINDINGS_SCRIPT } from './viewer-script-bindings.js'
 import { serializeCesiumLayerCapabilities } from 'cesium-mcp-contracts'
@@ -136,7 +137,7 @@ ${renderViewerShell(authMarkup)}
   }
   var SESSION = new URLSearchParams(location.search).get('session') || 'default'
   var minimalLongitudeBounds = (${minimalLongitudeBoundsSource})
-${VIEWER_CORE_SCRIPT}${VIEWER_CONNECTION_SCRIPT}${VIEWER_RESTORATION_SCRIPT}${VIEWER_TOOLS_SCRIPT}${VIEWER_SELECTION_SCRIPT}${VIEWER_IDENTIFY_CLUSTER_SCRIPT}${VIEWER_DRAWING_SCRIPT}${VIEWER_DRAWING_EDIT_SCRIPT}${VIEWER_LAYERS_SCRIPT}${VIEWER_HISTORY_SCRIPT}${VIEWER_BINDINGS_SCRIPT}
+${VIEWER_CORE_SCRIPT}${VIEWER_CONNECTION_SCRIPT}${VIEWER_RESTORATION_SCRIPT}${VIEWER_TOOLS_SCRIPT}${VIEWER_SELECTION_SCRIPT}${VIEWER_IDENTIFY_CLUSTER_SCRIPT}${VIEWER_DRAWING_SCRIPT}${VIEWER_DRAWING_EDIT_SCRIPT}${VIEWER_DEFAULT_LAYERS_SCRIPT}${VIEWER_LAYERS_SCRIPT}${VIEWER_HISTORY_SCRIPT}${VIEWER_BINDINGS_SCRIPT}
 })()
 </script>
 </body></html>`

@@ -4,10 +4,11 @@ import { WebSocket, WebSocketServer } from 'ws'
 import type { RawData } from 'ws'
 import { isSpatialAnalysisTool, mapToolWrites, MCP_LAYER_EXPORT_BYTES, type MapCommandResult, type MapToolName, type MapViewerStatus } from '@openlayers-mcp/contracts'
 import { isValidSessionId, runSpatialAnalysis } from '@openlayers-mcp/core'
-import { isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
+import { ControlError, isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
 
 import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import type { SessionStore } from './session-store.js'
+import type { DefaultLayerProvider } from './default-layers.js'
 
 interface ViewerConnection {
   socket: WebSocket
@@ -30,6 +31,7 @@ interface ViewerResultMessage {
 }
 
 type ViewerMessage = ViewerReadyMessage | ViewerResultMessage
+| {type:'default_layers_read'; revision?: string}
 | {type:'session_hydrated';revision:number}
 | {type:'session_commit';id:string;baseRevision:number;snapshot:unknown}
 | {type:'session_history';id:string;baseRevision:number;direction:'undo'|'redo'}
@@ -50,6 +52,10 @@ function decodeMessage(raw: RawData): ViewerMessage {
     throw new TypeError('Viewer message must be a JSON object')
   }
   const message = parsed as Record<string, unknown>
+  if (message.type === 'default_layers_read' && (message.revision === undefined ||
+    (typeof message.revision === 'string' && message.revision.length <= 128))) {
+    return message as unknown as ViewerMessage
+  }
   if (message.type === 'ready') {
     if (typeof message.sessionId !== 'string' || !isValidSessionId(message.sessionId)) {
       throw new TypeError('Viewer supplied an invalid sessionId')
@@ -98,6 +104,7 @@ export class MapCommandBroker {
   private readonly pending = new PendingAcks<WebSocket, unknown>(512)
   private readonly mutations = new Map<string,{socket:WebSocket; revision?:number}>()
   private readonly store: SessionStore | undefined
+  private readonly defaultLayers: DefaultLayerProvider | undefined
   private readonly managedAccess: ManagedViewerAccess | undefined
   private readonly timeoutMs: number
   private readonly requireViewerTicket: boolean
@@ -106,12 +113,14 @@ export class MapCommandBroker {
 
   constructor(options: {
     store?: SessionStore | undefined
+    defaultLayers?: DefaultLayerProvider
     managedAccess?: ManagedViewerAccess | undefined
     timeoutMs?: number
     requireViewerTicket?: boolean
     allowedOrigins?: string[]
   } = {}) {
     this.store = options.store
+    this.defaultLayers = options.defaultLayers
     this.managedAccess = options.managedAccess
     this.timeoutMs = options.timeoutMs ?? 10_000
     this.requireViewerTicket = options.requireViewerTicket ?? false
@@ -252,7 +261,8 @@ export class MapCommandBroker {
     try {
       const state = this.useStore(s => s.load(sessionId))
       viewer.awaitingHydration = state.revision
-      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,...state}))
+      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,...state,
+        ...(this.defaultLayers?{defaultLayers:true}:{})}))
     } catch {
       // The preceding commit may already be durable. Force fresh hydration on
       // reconnect rather than emitting a second, contradictory commit outcome.
@@ -295,6 +305,7 @@ export class MapCommandBroker {
         () => socket.close(1008, 'Viewer authorization ended')))
     }
     let sessionId: string | undefined
+    let defaultReadPending = false, nextDefaultRead = 0
     socket.on('message', raw => {
       if (socket.readyState !== WebSocket.OPEN) return
       try {
@@ -328,12 +339,30 @@ export class MapCommandBroker {
           }
           this.viewers.set(sessionId, viewer)
           if (this.store) this.sync(sessionId,viewer)
-          else if (message.persistence) socket.send(JSON.stringify({type:'session_sync',durable:false,revision:0,snapshot:null}))
+          else if (message.persistence) socket.send(JSON.stringify({type:'session_sync',durable:false,revision:0,snapshot:null,
+            ...(this.defaultLayers?{defaultLayers:true}:{})}))
           return
         }
 
         const viewer = this.viewers.get(expectedSessionId)
         if (!sessionId || !viewer || viewer.socket !== socket) throw new Error('Viewer is not the active session connection')
+        if (message.type === 'default_layers_read') {
+          if (defaultReadPending || Date.now() < nextDefaultRead) return
+          defaultReadPending = true
+          nextDefaultRead = Date.now() + 750
+          const active = () => this.viewers.get(expectedSessionId) === viewer && socket.readyState === WebSocket.OPEN
+          const read = this.defaultLayers?.read(expectedSessionId) ?? Promise.resolve({mode:'none',revision:null,tree:null})
+          void read.then(manifest => {
+            if (!active()) return  // a slow read must not reach a replaced/revoked viewer
+            const unchanged = manifest.revision !== null && manifest.revision === message.revision
+            socket.send(JSON.stringify(unchanged ? {type:'default_layers',mode:manifest.mode,revision:manifest.revision,unchanged:true} :
+              {type:'default_layers',...manifest}))
+          }).catch((e:unknown) => {
+            const discard = e instanceof ControlError && [401,403,404].includes(e.status)
+            if (active()) socket.send(JSON.stringify({type:'default_layers_error',discard,error:'Default layer configuration unavailable'}))
+          }).finally(() => { defaultReadPending = false })
+          return
+        }
         if (message.type === 'session_hydrated') {
           if (!this.store) throw new Error('Session persistence is disabled')
           // An earlier restore may finish after a newer sync was already sent.

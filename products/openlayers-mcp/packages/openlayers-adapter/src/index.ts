@@ -1,6 +1,7 @@
 import Collection from 'ol/Collection.js'
 import { MCP_EXPORT_BYTES, propertiesOf, readFeatureGeometry, replaceFeatureGeometry, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
 import {BusinessLayers} from './business-layer.js'
+import {DefaultMapLayers} from './default-layers.js'
 import {isSpatialAnalysisTool} from '@openlayers-mcp/contracts'
 import {runSpatialAnalysis} from '@openlayers-mcp/core'
 import {executeFeatureWorkflow, selectedGeoJson} from './feature-workflow.js'
@@ -88,6 +89,7 @@ function makeStyle(color: string, options: { width?: number; fillOpacity?: numbe
 }
 
 export class OpenLayersMapAdapter {
+  readonly defaultLayers: DefaultMapLayers
   private readonly map: OlMap
 
   private readonly business:BusinessLayers
@@ -115,6 +117,7 @@ export class OpenLayersMapAdapter {
 
     const vectorStyle=(color:string,summary:MapLayerSummary,style:ManagedLayer['style'])=>
       makeStyle(color,{...style,...(summary.type==='marker'?{name:summary.name}:{})})
+    this.defaultLayers = new DefaultMapLayers(this.map)
     this.business=new BusinessLayers(this.map,{
       getVector:id=>this.managedLayers.get(id),
       baseStyle:(summary,style)=>vectorStyle(style.color??'#2563eb',summary,style),
@@ -553,6 +556,7 @@ export class OpenLayersMapAdapter {
   }
 
   dispose(): void {
+    this.defaultLayers.dispose()
     this.clearInteractions()
     this.business.clearRasters()
     this.managedLayers.clear()

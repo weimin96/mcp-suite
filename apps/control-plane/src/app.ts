@@ -2,6 +2,7 @@ import express, {type RequestHandler, type ErrorRequestHandler} from 'express';
 import {fileURLToPath} from 'node:url';
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {Fault, nameOf, grantsOf, controlProducts, product, uuid, beatOf, type ControlProduct} from './model.js';
+import {mountCatalogs} from './default-layer-routes.js';
 import type {Store} from './db.js';
 
 export function config(env:NodeJS.ProcessEnv){
@@ -26,6 +27,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   app.get('/readyz',async(_req,res)=>{await store.ready();res.json({ok:true});});
   app.use('/api/admin',(req,_res,next)=>authenticated(req.get('authorization'),secrets.admin)?next():next(new Fault(401,'管理凭据无效')));
   app.use('/api/control/v1',(req,_res,next)=>req.get('origin')?next(new Fault(403,'仅支持服务端调用')):next());
+  mountCatalogs(app,store,secrets.tokens,authenticated);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   const adapter:RequestHandler=(req,res,next)=>{
     const p=req.body?.product;
@@ -53,7 +55,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   app.delete('/api/admin/keys/:id',async(req,res)=>res.json(await store.disable(req.params.id)));
   app.get('/api/admin/monitor',async(_req,res)=>res.json(await store.monitor(new Set(secrets.tokens.keys()))));
   const pub=fileURLToPath(new URL('../public/',import.meta.url));
-  app.get(['/','/admin','/admin/keys','/admin/monitor'],(_req,res)=>res.sendFile('index.html',{root:pub}));
+  app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers'],(_req,res)=>res.sendFile('index.html',{root:pub}));
   app.use('/assets',express.static(pub,{index:false,redirect:false,fallthrough:false}));
   app.use((_req,res)=>res.status(404).json({error:'未找到'}));
   const end:ErrorRequestHandler=(e,_req,res,_next)=>{

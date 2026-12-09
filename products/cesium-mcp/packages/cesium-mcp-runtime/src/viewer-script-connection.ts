@@ -238,11 +238,13 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
     socket.onopen = function () {
       setStatus('connected')
       log('info', 'WebSocket 已连接')
+      startDefaultCatalog()
     }
 
     socket.onmessage = function (event) {
       var msg
       try { msg = JSON.parse(event.data) } catch (err) { return }
+      if (msg && handleCatalogReply(socket, msg)) return
       if (settleSessionEventReply(socket, msg)) return
       if (!msg || !msg.method) return
       if (msg.method === 'session.restoreState') {
@@ -369,6 +371,8 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
       // 只有"当前活跃连接"自己断开才清引用：旧连接的 close 不能顶掉新连接。
       if (ws !== socket) return
       ws = null
+      resetCatalogRequest(socket)
+      if (event && (event.code === 1008 || event.code === ${VIEWER_REPLACED_CLOSE_CODE})) unavailableCatalog(true)
       setStatus('disconnected')
       var now = Date.now()
       recentCloses = recentCloses.filter(function (t) { return now - t < FLAP_WINDOW_MS })

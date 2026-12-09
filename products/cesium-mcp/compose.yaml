@@ -22,6 +22,9 @@ services:
       MCP_CONTROL_ADAPTER_TOKEN:
       CESIUM_TOOLSETS: deerflow
       CESIUM_LOCALE: zh-CN
+      # Standalone: point this at a JSON file mounted read-only into this container.
+      # Managed mode never reads this file.
+      CESIUM_DEFAULT_LAYER_TREE_FILE:
       CESIUM_STATE_DIR: /var/lib/cesium-mcp
       CESIUM_STATE_BACKEND: ${CESIUM_STATE_BACKEND:-file}
       REDIS_HOST: ${REDIS_HOST:-}

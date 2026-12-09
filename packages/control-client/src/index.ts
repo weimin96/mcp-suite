@@ -1,10 +1,13 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 
-import { controlProducts, type ControlProduct, type RuntimeCounters } from '@mcp-suite/control-contracts'
+import {
+  controlProducts, isMapProduct, MAX_DEFAULT_LAYER_BYTES, validateDefaultLayerTree,
+  type ControlProduct, type MapProduct, type PublishedDefaultLayerTree, type RuntimeCounters,
+} from '@mcp-suite/control-contracts'
 export interface ControlConfig { readonly url: string; readonly adapterToken: string }
 export class ControlError extends Error {
-  readonly status: 400 | 401 | 403 | 503
-  constructor(status: 400 | 401 | 403 | 503, message: string) { super(message); this.name = 'ControlError'; this.status = status }
+  readonly status: 400 | 401 | 403 | 404 | 503
+  constructor(status: 400 | 401 | 403 | 404 | 503, message: string) { super(message); this.name = 'ControlError'; this.status = status }
 }
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 const asciiToken = /^[\x21-\x7e]+$/
@@ -30,8 +33,7 @@ export function isAdapterAuthorized(config: ControlConfig | null, auth: unknown)
   const token = typeof auth === 'string' && /^Bearer /i.test(auth) ? auth.slice(7) : undefined
   return !!config && validToken(token) && equalSecret(token, config.adapterToken)
 }
-const maxResponse = 4096
-async function readSmallJson(response: Response): Promise<unknown> {
+async function readSmallJson(response: Response, maxResponse = 4096): Promise<unknown> {
   if (!response.body || Number(response.headers.get('content-length')) > maxResponse) {
     await response.body?.cancel()
     throw new Error('Invalid control reply')
@@ -131,3 +133,63 @@ export function createRuntimeHeartbeat(
   void tick()
   return () => { stopped = true; clearTimeout(timer) }
 }
+
+/** One reader per Runtime and product. Local files are deliberately outside this transport.
+ * Only transient connection failures / 5xx may use its last known publication.
+ * A successful withdrawal or rejection clears that snapshot, including for subsequent retries.
+ * Never follow redirects or expose the service bearer to the browser. */
+export function createDefaultLayerReader(config:ControlConfig, product:MapProduct):()=>Promise<PublishedDefaultLayerTree|null> {
+  if (!isMapProduct(product)) throw new ControlError(400,'Invalid map product')
+  const authority=readControlConfig({MCP_CONTROL_URL:config?.url,MCP_CONTROL_ADAPTER_TOKEN:config?.adapterToken})
+  if (!authority) throw new ControlError(503,'MCP control unavailable')
+  const endpoint=authority.url+'/api/control/v1/default-layers/'+product
+  const headers={authorization:'Bearer '+authority.adapterToken,accept:'application/json'}
+  let last:PublishedDefaultLayerTree|null=null
+  let loading:Promise<PublishedDefaultLayerTree|null>|undefined
+  const unavailable=()=>new ControlError(503,'MCP default layer publication unavailable')
+  const transient=():PublishedDefaultLayerTree=>{
+    if (!last) throw unavailable()
+    return last
+  }
+  async function refresh():Promise<PublishedDefaultLayerTree|null> {
+    let response:Response
+    try {
+      response=await fetch(endpoint,{method:'GET',headers,redirect:'manual',cache:'no-store',signal:AbortSignal.timeout(3000)})
+    } catch {return transient()}
+    if (response.status!==200) {
+      try {await response.body?.cancel()} catch { /* The HTTP status still applies. */ }
+      if (response.status===204) {last=null;return null}
+      if (response.status>=500 && response.status<=599) return transient()
+      last=null
+      if (response.status===404) throw new ControlError(404,'MCP default layer publication not configured')
+      if (response.status===401 || response.status===403) throw new ControlError(response.status,'MCP credential rejected')
+      throw unavailable()
+    }
+    let raw:unknown
+    try {
+      raw=await readSmallJson(response,MAX_DEFAULT_LAYER_BYTES+4096)
+    } catch (error) {
+      if (error instanceof TypeError || (error instanceof DOMException && /^(TimeoutError|AbortError)$/.test(error.name))) return transient()
+      throw unavailable()
+    }
+    let snapshot:PublishedDefaultLayerTree
+    try {
+      const body=record(raw)
+      if (Object.keys(body).length!==2 || !Object.hasOwn(body,'tree') || typeof body.revision!=='number' ||
+          !Number.isSafeInteger(body.revision) || body.revision<1) throw unavailable()
+      snapshot={revision:body.revision,tree:validateDefaultLayerTree(body.tree,product)}
+    } catch {throw unavailable()}
+    if (last && snapshot.revision<last.revision) throw unavailable()
+    if (!last || snapshot.revision!==last.revision) last=snapshot
+    return last
+  }
+  return async()=>{
+    loading??=refresh().finally(()=>{loading=undefined})
+    // Consumers cannot accidentally mutate another Viewer's copy, including on a cache hit.
+    return structuredClone(await loading)
+  }
+}
+
+// Runtime-facing re-exports; the browser must import the contracts, not this Node client.
+export {validateDefaultLayerTree, MAX_DEFAULT_LAYER_BYTES} from '@mcp-suite/control-contracts'
+export type {DefaultLayerTree, DefaultLayerNode, DefaultLayerSource, PublishedDefaultLayerTree} from '@mcp-suite/control-contracts'

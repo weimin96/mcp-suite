@@ -1,6 +1,7 @@
 import './style.css'
 import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
 import {loadBusinessLayerCatalog,mountBusinessLayerPanel} from './business-layer-panel'
+import {mountDefaultTree} from './default-layer-tree'
 import { localId, SessionChannel } from './session-channel'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
@@ -91,6 +92,10 @@ mountBusinessLayerPanel($('business-layer-panel'),{execute:async (action,params)
   return result
 }})
 function reportFailure(error: unknown) { showToast(error instanceof Error ? error.message : '地图操作失败') }
+const defaultTree=mountDefaultTree($('default-layer-tree'),adapter.defaultLayers,
+  JSON.stringify([runtimeOrigin,sessionId]),revision=>{
+    if(socket?.readyState===OPEN_SOCKET_STATE) socket.send(JSON.stringify({type:'default_layers_read',revision}))
+  })
 
 function showToast(message: string): void {
   mapToast.textContent = message
@@ -246,9 +251,14 @@ function connect(): void {
     }
     try {
       if (session.receive(payload)) {
-        if (payload.type === 'session_sync') setConnection(true, '已连接')
+        if (payload.type === 'session_sync') {
+          setConnection(true,'已连接')
+          // Older Runtimes close the socket on unknown messages.
+          if(payload.defaultLayers===true)defaultTree.start()
+        }
         return
       }
+      if (defaultTree.receive(payload)) return
     } catch (error) {
       reportFailure(error)
       connection.close(4000, 'Invalid session state')
@@ -278,6 +288,7 @@ function connect(): void {
   connection.addEventListener('close', event => {
     if (connection !== socket) return
     session.disconnect()
+    defaultTree.disconnect()
     setConnection(false, event.code === VIEWER_REPLACED_CLOSE_CODE ? '此会话已在其他窗口打开' : '连接断开')
     if (!shouldReconnectViewer(event.code)) return
     // Browsers intentionally hide failed-upgrade status codes. Don't keep
@@ -391,6 +402,7 @@ void renderLayers()
 void loadBusinessLayerCatalog().then(v=>adapter.configureBusinessSources(v)).catch(reportFailure).finally(connect)
 
 window.addEventListener('beforeunload', () => {
+  defaultTree.disconnect()
   if (reconnectTimer) window.clearTimeout(reconnectTimer)
   adapter.dispose()
   socket?.close(1000, 'Viewer closed')

@@ -1,8 +1,9 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MCP 管理中心</title><link rel="stylesheet" href="/assets/app.css"><script type="module" src="/assets/app.js"></script></head><body>
-<header><h1>MCP 管理中心</h1><nav aria-label="管理导航"><a href="/admin/keys">API Key</a><a href="/admin/monitor">运行监控</a></nav><button id="signout" hidden>退出</button></header>
+<header><h1>MCP 管理中心</h1><nav aria-label="管理导航"><a href="/admin/keys">API Key</a><a href="/admin/monitor">运行监控</a><a id="catalog-link" hidden href="/admin/default-layers">默认图层树</a></nav><button id="signout" hidden>退出</button></header>
 <main><p role="status" id="status" aria-live="polite"></p>
 <form id="login"><h2>管理登录</h2><label>管理密钥<input required type="password" id="token" autocomplete="off"></label><button>登录</button></form>
 <section hidden id="keys"><h2>API Key</h2><form id="create"><label>平台名称<input required id="name" maxlength="80"></label><fieldset><legend>产品授权</legend><div id="grants"></div></fieldset><button>创建 Key</button></form>
 <div id="issued" hidden><label>新密钥（仅显示一次）<input id="plain" readonly autocomplete="off"></label><button id="dismiss">已保存，隐藏</button></div><div id="records"></div></section>
 <section hidden id="monitor"><div class="row"><h2>运行监控</h2><button id="refresh">刷新</button></div><div id="runtimes"></div></section>
+<section id="catalog" hidden aria-label="默认图层树"></section>
 </main></body></html>

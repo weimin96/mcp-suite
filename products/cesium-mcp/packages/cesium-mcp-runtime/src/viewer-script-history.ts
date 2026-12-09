@@ -176,6 +176,7 @@ export const VIEWER_HISTORY_SCRIPT = `  // ---------- 会话场景版本历史 -
       .then(function () {
         setStatus('connected')
         setHint('历史版本 · 只读预览')
+        startDefaultCatalog()
       }).catch(function (error) {
         historyPreviewLoaded = false
         setStatus('disconnected')

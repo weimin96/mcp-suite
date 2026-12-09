@@ -21,6 +21,7 @@ assert.ok(existsSync(cli) && existsSync(join(source, 'index.html')), 'Build the 
 assert.ok(!existsSync(path('../.env')), 'Run in a clean checkout without product .env')
 const tmp = await mkdtemp(join(tmpdir(), 'ol-p123-')), dist = join(tmp, 'viewer')
 const exec = promisify(execFile), session = 'acceptance'
+const onlyDefaultTree = process.argv.includes('--default-layers-only')
 let processInfo, browserId, origin, fixture, rpcId = 0
 
 async function until(label, check, timeout = 15_000) {
@@ -48,6 +49,7 @@ async function startRuntime(durable=true) {
     PATH:process.env.PATH, HOME:tmp, NODE_ENV:'production', OPENLAYERS_HOST:localhost,
     OPENLAYERS_RUNTIME_PORT:new URL(origin).port, OPENLAYERS_VIEWER_ORIGIN:origin,
     OPENLAYERS_VIEWER_DIST:dist, ...(durable ? {OPENLAYERS_STATE_PATH:join(tmp,'state.sqlite')} : {}),
+    ...(onlyDefaultTree ? {OPENLAYERS_DEFAULT_LAYERS_PATH:join(tmp,'private-defaults.json')} : {}),
   } })
   processInfo = { proc, ended:once(proc, 'exit') }
   await until('compiled Runtime health', async () => (await (await fetch(origin+'/health')).json()).name === 'openlayers-mcp')
@@ -132,6 +134,11 @@ async function setupFixture() {
     res.writeHead(200,{'Content-Type':'image/png','Access-Control-Allow-Origin':'*'});res.end(images[kind])
   })
   const base=await listen(fixture)
+  if(onlyDefaultTree) await writeFile(join(tmp,'private-defaults.json'),JSON.stringify({
+    schemaVersion:1,product:'openlayers',nodes:[{kind:'group',id:'catalog',name:'地籍目录',children:[
+      {kind:'layer',id:'districts',name:'默认地块',visible:true,opacity:1,source:{kind:'xyz',url:base+'/xyz/{z}/{x}/{y}.png'}},
+    ]}],
+  }))
   await cp(source,dist,{recursive:true})
   await writeFile(join(dist,'business-layers.json'), JSON.stringify([
     {id:'fixture-xyz',name:'XYZ base',kind:'xyz',url:base+'/xyz/{z}/{x}/{y}.png'},
@@ -287,8 +294,44 @@ async function p2(layerId,dragged) {
   assert.deepEqual((await ok('get_feature',{layerId,featureId:0})).feature,dragged)
   console.log('PASS P2: real local XYZ, WMS and WMTS requests and rendered colors; WMS opacity compositing, layer order and classified vector color sampled from actual screenshots, including a fresh Runtime/Chromium restore.')
 }
+async function standaloneDefaultTree(){
+  const checkbox='[data-default-layer-id="districts"] input[type=checkbox]'
+  await browser('wait',checkbox)
+  assert.equal(await browser('get','text','[data-default-group-id="catalog"] > summary'),'地籍目录')
+  await until('rendered XYZ',()=>requests.has('xyz'))
+  const [x,y]=await bounds()
+  await expectPixel('rendered product default imagery',x,y,rasterRGB.xyz)
+  assert.deepEqual(await layers(),[],'system tree never enters a personal snapshot')
+  await ok('add_geojson_layer',{id:'districts',name:'个人图层',data:collection([feature(1,point(1,1),{})])})
+  const before=(await ok('get_runtime_status')).revision
+  await browser('uncheck',checkbox)
+  assert.equal((await ok('get_runtime_status')).revision,before,'system presentation is not an undo entry')
+  await browser('reload');await browser('wait',checkbox)
+  assert.equal(await browser('get','text','[data-default-layer-id="districts"] label span'),'默认地块')
+  assert.equal(await browser('is','checked',checkbox),'false','tab override survives reconnect')
+  await browser('wait','--fn','!document.querySelector("#undo-edit").disabled && !document.querySelector(".toolbar").inert')
+  await browser('click','#undo-edit')
+  await until('personal undo',async()=>(await layers()).length===0)
+  assert.equal(await browser('is','checked',checkbox),'false')
+  // Offline list_layers can observe the SQLite commit before the hydrated
+  // Viewer has re-enabled its toolbar; wait for visible UI readiness, not a sleep.
+  await browser('wait','--fn','!document.querySelector("#redo-edit").disabled && !document.querySelector(".toolbar").inert')
+  await browser('click','#redo-edit')
+  try {await until('personal redo',async()=>(await layers())[0]?.name==='个人图层')}
+  catch(error){throw new Error('Redo verification: '+JSON.stringify({state:await ok('get_runtime_status'),layers:await layers(),
+    ui:await browser('eval','[document.querySelector("#map-toast").textContent,document.querySelector("#redo-edit").disabled,document.querySelector(".toolbar").inert]')}),{cause:error})}
+  await writeFile(join(tmp,'private-defaults.json'),JSON.stringify({schemaVersion:1,product:'openlayers',nodes:[]}))
+  await until('published removal',async()=>{
+    await browser('click','#refresh-default-layers')
+    return (await browser('get','count',checkbox))==='0'
+  })
+  assert.deepEqual((await layers()).map(l=>[l.id,l.name]),[['districts','个人图层']],'same-ID personal layer survives withdrawal')
+  console.log('PASS independent OpenLayers: real default XYZ pixels, nested group, scoped tab override on reload, clean SQLite undo/redo, same-ID personal layer survives removal. No control plane or other map process.')
+}
 try {
   await setupFixture();await startRuntime();await connect()
+  if(onlyDefaultTree) await standaloneDefaultTree()
+  else {
   const {pointShapefileZip}=await tsImport('../apps/viewer/src/shapefile-import-fixture.ts',import.meta.url)
   const zip=join(tmp,'projected.zip')
   await writeFile(zip,pointShapefileZip());await browser('upload','#feature-file',zip)
@@ -313,6 +356,7 @@ try {
   await ok('add_geojson_layer',{id:'transient-observations',data:collection([dragged,...data.features.slice(1)])})
   await p3('transient-observations')
   console.log('PASS P3 transient: spatial results agree in the production browser bundle without SQLite.')
+  }
 } finally {
   try {await closeBrowser()} finally {
     try {await stopRuntime()} finally {

@@ -7,6 +7,7 @@ import ts from 'typescript'
 import { VIEWER_BINDINGS_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-bindings.ts'
 import { VIEWER_CONNECTION_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-connection.ts'
 import { VIEWER_CORE_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-core.ts'
+import { VIEWER_DEFAULT_LAYERS_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-default-layers.ts'
 import { VIEWER_LAYERS_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-layers.ts'
 import { VIEWER_SELECTION_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-selection.ts'
 import { VIEWER_IDENTIFY_CLUSTER_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-identify-cluster.ts'
@@ -26,6 +27,7 @@ const executable = [
   VIEWER_DRAWING_SCRIPT,
   VIEWER_DRAWING_EDIT_SCRIPT,
   VIEWER_HISTORY_SCRIPT,
+  VIEWER_DEFAULT_LAYERS_SCRIPT,
   VIEWER_LAYERS_SCRIPT,
   VIEWER_BINDINGS_SCRIPT,
 ].join('\n')

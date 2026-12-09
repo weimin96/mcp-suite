@@ -3,7 +3,7 @@ import { isIP } from 'node:net'
 import { once } from 'node:events'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 import { config as loadDotEnv } from 'dotenv'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +14,7 @@ import { createRuntimeHeartbeat, introspectControlKey } from '@mcp-suite/control
 import { ManagedViewerAccess, type ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import { MapCommandBroker } from './command-broker.js'
 import { createMapMcpServer } from './mcp-server.js'
+import { createDefaultLayerProvider } from './default-layers.js'
 import {
   authorizeControlKey, ControlError, isAdapterAuthorized, isControlKey,
   isControlSessionId, readControlConfig, scopedSessionId,
@@ -112,7 +113,17 @@ async function serveViewerAsset(request: IncomingMessage, response: ServerRespon
   }
 
   try {
-    const content = await readFile(filePath)
+    // A symlink in a static bundle must not turn a private runtime file
+    // (including the default-tree configuration) into a public endpoint.
+    const [canonicalRoot,canonicalFile]=await Promise.all([realpath(root),realpath(filePath)])
+    if(!canonicalFile.startsWith(canonicalRoot+sep)) {
+      sendJson(response,404,{error:'Viewer asset not found'});return
+    }
+    const configured=process.env.OPENLAYERS_DEFAULT_LAYERS_PATH
+    if(configured && (filePath===resolve(configured) || canonicalFile===resolve(configured))) {
+      sendJson(response,404,{error:'Viewer asset not found'});return
+    }
+    const content = await readFile(canonicalFile)
     const isHtml = filePath.endsWith('.html')
     response.writeHead(200, {
       'Content-Type': CONTENT_TYPES[extname(filePath)] ?? 'application/octet-stream',
@@ -158,11 +169,13 @@ export async function startRuntime(options: { port?: number; statePath?: string 
   }
 
   const statePath = options.statePath ?? process.env.OPENLAYERS_STATE_PATH
+  const defaultLayers = createDefaultLayerProvider(CONTROL, process.env.OPENLAYERS_DEFAULT_LAYERS_PATH)
   if (statePath !== undefined && !statePath.trim()) throw new Error('OPENLAYERS_STATE_PATH must be a non-empty SQLite file path')
   // No fallback if a configured database cannot open; ephemeral sessions
   // remain available only to installations that haven't opted into persistence.
   const store = statePath === undefined ? undefined : new (await import('./session-store.js')).SessionStore(statePath)
   const broker = new MapCommandBroker({
+    defaultLayers,
     store,
     managedAccess: CONTROL ? new ManagedViewerAccess((keyId,spaceId) =>
       introspectControlKey(CONTROL, 'openlayers', keyId, spaceId)) : undefined,

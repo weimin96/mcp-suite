@@ -1,5 +1,18 @@
 # Cesium MCP · DeerFlow
 
+## 默认图层（Cesium 专属）
+
+- **单独运行**：不需要控制面、OpenLayers 或 Modra。让 `CESIUM_DEFAULT_LAYER_TREE_FILE` 指向本机只读 JSON 文件（Docker 需挂载进容器）；不配置时默认为空。原子替换该文件即可更新，不用重启。
+- **集中管理**：已配置 `MCP_CONTROL_URL` 和本产品的 `MCP_CONTROL_ADAPTER_TOKEN` 时只读取 Cesium 已发布版本。草稿和另一款地图的配置不会展示；未发布不回退本地文件。仅已授权的管理模式 Viewer 可读，旧版独立会话不获得这项权限。暂时无法联系控制面且存在已授权缓存时保留最近版本，明确撤回或拒绝后清空。
+- **官方 Viewer**：在「图层树 → 默认图层」查看分组，复选框只影响当前标签页。发布变化会自动刷新（约 15 秒），也可以点「刷新图层」。默认影像在底图之上、会话图层之下，不进入 MCP 的 `listLayers`、撤销或历史数据；历史预览显示当前可用的默认图层。自建 Bridge 页面需要自行接入，单独引用 Bridge 不会自动加载目录。
+- **Cesium v1 支持**：无凭据的公开 XYZ URL；把 `{y}` 换成 `{-y}` 可使用 TMS 的行号方向。支持站点根相对路径；浏览器直接请求瓦片，上游需允许跨域。不要在 URL 中嵌入令牌。WMS/WMTS 不属于 Cesium 默认图层 v1。
+
+最小独立文件示例：
+
+```json
+{"schemaVersion":1,"product":"cesium","nodes":[{"kind":"group","id":"background","name":"基础影像","children":[{"kind":"layer","id":"districts","name":"行政区划","visible":true,"opacity":0.8,"source":{"kind":"xyz","url":"/tiles/districts/{z}/{x}/{y}.png","maxZoom":18}}]}]}
+```
+
 当前仓库只保留一条核心链路：
 
 ```
