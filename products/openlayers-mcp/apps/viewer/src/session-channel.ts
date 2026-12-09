@@ -27,6 +27,19 @@ export class SessionChannel {
   canUndo = false
   canRedo = false
   private revision = 0
+  get mapRevision(){return this.revision}
+  reviewEnabled=false
+  private reviews=new Map<string,{finish:(value:unknown,error?:Error)=>void}>()
+  requestReview(tool:string,params:unknown):Promise<unknown>{
+    if(!this.reviewEnabled||!this.ready||!this.endpoint) return Promise.reject(new Error('审核需要已连接的 SQLite 会话'))
+    if(this.reviews.size>=8)return Promise.reject(new Error('请等待当前审核请求完成'))
+    const id=localId(),endpoint=this.endpoint
+    return new Promise((resolve,reject)=>{
+      const finish=(value:unknown,error?:Error)=>{clearTimeout(timer);this.reviews.delete(id);error?reject(error):resolve(value)}
+      const timer=setTimeout(()=>finish(null,new Error('审核结果未确认，请重新读取审核单')),12000)
+      this.reviews.set(id,{finish});try{endpoint.send({type:'edit_review',id,tool,params})}catch{finish(null,stale())}
+    })
+  }
   private generation = 0
   private endpoint: Endpoint | undefined
   private canonical: MapSessionSnapshot | null = null
@@ -42,6 +55,8 @@ export class SessionChannel {
   }
 
   disconnect() {
+    this.reviewEnabled=false
+    for(const p of this.reviews.values())p.finish(null,stale())
     const hadOptimisticState = this.durable && this.busy
     this.generation++
     this.ready = this.busy = false
@@ -60,7 +75,12 @@ export class SessionChannel {
   }
 
   receive(packet: Packet): boolean {
+    if(packet.type==='edit_review_result'){
+      this.reviews.get(String(packet.id))?.finish(packet.data,packet.success===true?undefined:new Error(String(packet.error??'审核失败')));return true
+    }
     if (packet.type === 'session_sync') {
+      for(const p of this.reviews.values())p.finish(null,stale())
+      this.reviewEnabled=packet.review===true&&packet.durable===true
       this.generation++
       this.finish(stale())
       this.ready = this.busy = false

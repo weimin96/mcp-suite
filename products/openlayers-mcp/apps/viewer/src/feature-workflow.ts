@@ -19,6 +19,7 @@ export function downloadFeatures(value:unknown,name:string) {
 export function mountFeatureWorkflow(opts:{
   execute:(action:MapToolName,params:Record<string,unknown>)=>Promise<unknown>
   durable:()=>boolean;revisions:(layerId:string,ids:Id[])=>{featureId:Id;expectedRevision:string}[]
+  reviewRevision?:()=>number|undefined;draftReview?:(base:number,p:Record<string,unknown>)=>void
   exportSelection:(layer:string,ids:Id[])=>unknown; afterEdit:()=>Promise<void>; notify:(msg:string)=>void;startBox:()=>void
 }) {
   const dlg=$<HTMLDialogElement>('feature-table'), input=$<HTMLInputElement>('feature-file')

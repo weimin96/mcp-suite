@@ -37,13 +37,16 @@ export function mountBatchAttributes(opts:{
   revisions:(layerId:string,ids:Id[])=>Target[]
   execute:(action:MapToolName,params:Record<string,unknown>)=>Promise<unknown>
   afterEdit:()=>Promise<void>;notify:(message:string)=>void;setError:(error:unknown)=>void
+  reviewRevision?:()=>number|undefined;draftReview?:(base:number,p:Record<string,unknown>)=>void
 }) {
   const dlg=$<HTMLDialogElement>('feature-table'),panel=$('feature-batch'),open=$<HTMLButtonElement>('feature-batch-open'),
     apply=$<HTMLButtonElement>('feature-batch-apply'),preview=$<HTMLButtonElement>('feature-batch-preview'),
     set=$<HTMLTextAreaElement>('feature-batch-set'),unset=$<HTMLTextAreaElement>('feature-batch-unset'),output=$('feature-batch-output')
-  let generation=0,reviewed:Record<string,unknown>|undefined
+  const draft=$<HTMLButtonElement>('feature-batch-draft')
+  let generation=0,reviewed:Record<string,unknown>|undefined,reviewBase:number|undefined
+  draft.onclick=()=>{if(reviewed&&reviewBase!==undefined)opts.draftReview?.(reviewBase,reviewed)}
   function invalidate(){
-    generation++;reviewed=undefined;output.replaceChildren();apply.disabled=true;apply.hidden=true;preview.disabled=false
+    generation++;reviewed=undefined;draft.hidden=true;reviewBase=undefined;output.replaceChildren();apply.disabled=true;apply.hidden=true;preview.disabled=false
   }
   function close(){invalidate();panel.hidden=true;delete dlg.dataset.batching}
   function selectionCount(n:number){
@@ -67,9 +70,11 @@ export function mountBatchAttributes(opts:{
       if(!Array.isArray(remove)||!remove.every(v=>typeof v==='string'))throw new Error('删除字段必须是字段名数组')
       if(!Object.keys(fields).length&&!remove.length)throw new Error('请至少设置或删除一个字段')
       const params={layerId,targets:opts.revisions(layerId,ids),...(Object.keys(fields).length?{set:fields}:{}),...(remove.length?{unset:remove}:{})}
+      const base=opts.reviewRevision?.()
       const result=await opts.execute('preview_batch_attributes',params) as Preview
       if(gen!==generation)return
       showPreview(result,output)
+      if(result.changed&&base!==undefined&&opts.draftReview){reviewBase=base;draft.hidden=false}
       if(result.changed){reviewed=params;apply.hidden=false;apply.disabled=false;apply.textContent='确认修改 '+result.changed+' 个要素'}
     }catch(e){
       if(gen===generation)opts.setError(e instanceof SyntaxError?'JSON 格式有误，请检查字段名和引号。':e)

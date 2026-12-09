@@ -7,6 +7,7 @@ import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseSessionSnapshot, MAX_SESSION_SNAPSHOT_BYTES } from '@openlayers-mcp/core'
 import { SessionQueryReader } from './session-query.js'
+import {runReview,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
 
 export type SessionStoreCode = 'INVALID_SNAPSHOT' | 'INVALID_COMMIT' | 'REVISION_CONFLICT' | 'COMMIT_ID_REUSE' | 'NO_HISTORY'
 export class SessionStoreError extends Error {
@@ -105,12 +106,18 @@ export class SessionStore {
   close() {
     if (!this.closed) { this.closed=true; this.db.close() }
   }
-  private tx<T>(op:()=>T, readOnly=false): T {
+  private tx<T>(op:()=>T, readOnly=false, joinWrite=false): T {
+    // A review transition owns the outer IMMEDIATE transaction; its map commit and audit must be indivisible.
+    if(joinWrite&&this.db.isTransaction)return op()
     this.db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE')
     try { const result=op(); this.db.exec('COMMIT'); return result } catch(e) {
       try { this.db.exec('ROLLBACK') } catch { this.close() }
       throw e
     }
+  }
+  review(sid:string,tool:ReviewTool,params:unknown,via:'viewer'|'mcp'){
+    checkSession(sid)
+    return this.tx(()=>runReview(this.db,{load:()=>this.load(sid),commit:(base,id,snapshot)=>this.commit(sid,base,id,snapshot)},sid,tool,params,via))
   }
   status(sid: string): SessionStatus {
     checkSession(sid)
@@ -201,6 +208,6 @@ export class SessionStore {
       // A retry outside this window cannot overwrite anything: its old base fails CAS.
       this.db.prepare('DELETE FROM ol_commit WHERE sid=? AND revision<=?').run(sid,next-RECENT_COMMITS)
       return {...this.status(sid),replayed:false}
-    })
+    },false,true)
   }
 }

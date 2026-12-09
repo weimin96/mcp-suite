@@ -13,6 +13,7 @@
         <div class="brand"><span class="brand-mark">O</span><span>OpenLayers MCP</span></div>
         <div class="toolbar" role="toolbar" aria-label="地图工具">
           <button id="undo-edit" class="tool-button" type="button" title="撤销上一次图层修改" hidden disabled>撤销</button>
+          <button id="review-open" class="tool-button" type="button" hidden>编辑审核</button>
           <button id="redo-edit" class="tool-button" type="button" title="重做上一次图层修改" hidden disabled>重做</button>
           <button class="tool-button active" data-mode="none" type="button">浏览</button>
           <button class="tool-button" data-mode="select" type="button">点选</button>
@@ -80,9 +81,22 @@
         </form>
         <div id="feature-batch-output" aria-live="polite"></div>
         <button id="feature-batch-apply" type="button" hidden disabled>确认应用</button>
+        <button id="feature-batch-draft" type="button" hidden>保存为审核草稿</button>
       </section>
       <form id="feature-record" hidden><label id="feature-edit-label" for="feature-edit-json">属性 JSON</label><textarea id="feature-edit-json" rows="5" spellcheck="false"></textarea><div class="feature-controls"><button type="submit" id="feature-record-save">保存</button><button type="button" id="feature-record-close">取消编辑</button></div></form>
       <p id="feature-error" role="alert"></p>
+    </dialog>
+    <dialog id="review-dialog" aria-labelledby="review-title" style="width:min(46rem,90vw);max-height:85dvh;overflow:auto">
+      <header class="feature-controls"><h2 id="review-title">编辑审核</h2><button type="button" id="review-refresh">刷新</button><button type="button" id="review-close">关闭</button></header>
+      <p>当前会话内复核，不区分独立审核人。</p>
+      <div class="feature-controls"><select aria-label="审核单" id="review-list"></select><button type="button" id="review-more" hidden>更多</button><button type="button" id="review-new">新草稿</button></div>
+      <form id="review-form" hidden><label>标题 <input id="review-name" maxlength="120" required></label>
+        <label>本地图层 ID <input id="review-layer" maxlength="128" required></label>
+        <p><label for="review-json">修改项（JSON 数组）</label></p><textarea id="review-json" rows="6" required style="box-sizing:border-box;width:100%" spellcheck="false" placeholder='[{"op":"patch","featureId":7,"set":{"状态":"已核实"}}]'></textarea>
+        <button type="submit">保存草稿</button></form>
+      <section id="review-record" hidden><h3 id="review-label"></h3><div id="review-diff"></div><ol id="review-audit"></ol>
+      <label>审核备注 <input id="review-note" maxlength="300"></label><div class="feature-controls" id="review-actions"></div></section>
+      <p id="review-error" role="alert"></p>
     </dialog>
     <dialog id="viewport-inspect" aria-labelledby="viewport-title">
       <h2 id="viewport-title">视窗要素 · 只读</h2><p id="viewport-target"></p><p id="viewport-scope"></p>

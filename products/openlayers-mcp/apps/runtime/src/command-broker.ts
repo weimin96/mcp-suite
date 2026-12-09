@@ -9,6 +9,7 @@ import { ControlError, isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CO
 
 import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
 import type { SessionStore } from './session-store.js'
+import {reviewSchemas,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
 import type { DefaultLayerProvider } from './default-layers.js'
 
 interface ViewerConnection {
@@ -33,6 +34,7 @@ interface ViewerResultMessage {
 
 type ViewerMessage = ViewerReadyMessage | ViewerResultMessage
 | {type:'default_layers_read'; revision?: string}
+| {type:'edit_review';id:string;tool:ReviewTool;params:unknown}
 | {type:'session_hydrated';revision:number}
 | {type:'session_commit';id:string;baseRevision:number;snapshot:unknown}
 | {type:'session_history';id:string;baseRevision:number;direction:'undo'|'redo'}
@@ -57,6 +59,7 @@ function decodeMessage(raw: RawData): ViewerMessage {
     (typeof message.revision === 'string' && message.revision.length <= 128))) {
     return message as unknown as ViewerMessage
   }
+  if(message.type==='edit_review'&&typeof message.tool==='string'&&Object.hasOwn(reviewSchemas,message.tool)&&typeof message.id==='string'&&/^[a-zA-Z0-9_-]{1,96}$/.test(message.id))return message as unknown as ViewerMessage
   if (message.type === 'ready') {
     if (typeof message.sessionId !== 'string' || !isValidSessionId(message.sessionId)) {
       throw new TypeError('Viewer supplied an invalid sessionId')
@@ -95,7 +98,7 @@ function publicStoreError(error:unknown): Error {
   // Keep product validation/CAS errors actionable, never send SQL, filesystem
   // paths or SQLite driver messages over MCP / WebSocket.
   if (error instanceof Error && 'code' in error &&
-    ['INVALID_SNAPSHOT','INVALID_COMMIT','INVALID_QUERY','REVISION_CONFLICT','COMMIT_ID_REUSE','NO_HISTORY'].includes(String(error.code))) return error
+    ['INVALID_REVIEW','INVALID_SNAPSHOT','INVALID_COMMIT','INVALID_QUERY','REVISION_CONFLICT','COMMIT_ID_REUSE','NO_HISTORY'].includes(String(error.code))) return error
   return new Error('Session storage unavailable')
 }
 
@@ -243,6 +246,15 @@ export class MapCommandBroker {
     } finally { this.mutations.delete(id) }
   }
 
+  review(sid:string,tool:ReviewTool,params:unknown,via:'viewer'|'mcp'){
+    const data=this.useStore(s=>s.review(sid,tool,params,via)) as Record<string,unknown>
+    if(tool==='transition_edit_review'&&data.replayed!==true&&(data.status==='approved'||data.status==='reverted')){
+      const v=this.viewers.get(sid)
+      // Queue the new snapshot after the response when this was a Viewer review RPC.
+      if(v)queueMicrotask(()=>{if(this.viewers.get(sid)===v&&v.socket.readyState===WebSocket.OPEN)this.sync(sid,v)})
+    }
+    return data
+  }
   getViewerStatuses(): MapViewerStatus[] {
     return [...this.viewers.values()].filter(v => v.awaitingHydration === undefined).map(({ status }) => ({ ...status }))
   }
@@ -286,7 +298,7 @@ export class MapCommandBroker {
     try {
       const state = this.useStore(s => s.load(sessionId))
       viewer.awaitingHydration = state.revision
-      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,...state,
+      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,review:true,...state,
         ...(this.defaultLayers?{defaultLayers:true}:{})}))
     } catch {
       // The preceding commit may already be durable. Force fresh hydration on
@@ -371,6 +383,14 @@ export class MapCommandBroker {
 
         const viewer = this.viewers.get(expectedSessionId)
         if (!sessionId || !viewer || viewer.socket !== socket) throw new Error('Viewer is not the active session connection')
+        if(message.type==='edit_review'){
+          try{
+            if(!this.store||viewer.awaitingHydration!==undefined)throw new Error('审核需要完成会话同步')
+            const data=this.review(sessionId,message.tool,message.params,'viewer')
+            socket.send(JSON.stringify({type:'edit_review_result',id:message.id,success:true,data}))
+          }catch(error){socket.send(JSON.stringify({type:'edit_review_result',id:message.id,success:false,error:error instanceof Error?error.message:'审核失败'}))}
+          return
+        }
         if (message.type === 'default_layers_read') {
           if (defaultReadPending || Date.now() < nextDefaultRead) return
           defaultReadPending = true

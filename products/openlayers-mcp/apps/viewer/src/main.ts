@@ -1,4 +1,5 @@
 import './style.css'
+import {mountEditReview} from './edit-review'
 import {mountViewportInspector,viewportLabel} from './viewport-inspector'
 import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
 import {editingMessage,topologyIssue} from './topology-message'
@@ -87,6 +88,7 @@ const session = new SessionChannel({
     document.querySelector<HTMLElement>('.toolbar')!.inert = locked
     $<HTMLButtonElement>('geometry-save').disabled = locked
     $<HTMLButtonElement>('feature-record-save').disabled = locked
+    review.availability()
     undoButton.hidden = redoButton.hidden = !session.durable
     undoButton.disabled = locked || !session.canUndo
     redoButton.disabled = locked || !session.canRedo
@@ -101,7 +103,9 @@ function execute(action: MapToolName, params: Record<string,unknown>, id = local
     return data
   })
 }
+const review=mountEditReview(session)
 const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,
+  reviewRevision:()=>session.reviewEnabled?session.mapRevision:undefined,draftReview:review.draft,
   durable:()=>session.durable, revisions:(layer,ids)=>adapter.selectionRevisions(layer,ids),
   startBox:()=>document.querySelector<HTMLButtonElement>('[data-mode="box-select"]')?.click()})
 const sourcePanel=mountBusinessLayerPanel($('business-layer-panel'),{reload:refreshCatalog,catalogIssue:()=>catalogIssue,
