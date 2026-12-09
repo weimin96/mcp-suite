@@ -2,24 +2,21 @@
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { randomUUID, randomBytes, createHash } from 'node:crypto'
-import { mkdtemp, writeFile, rm, access, realpath } from 'node:fs/promises'
+import { mkdtemp, writeFile, rm, access, open } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import pg from 'pg'
 import { WebSocket } from 'ws'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const binary = name => process.env.PGBIN ? join(resolve(process.env.PGBIN), name) : name
 const entry = {
   control: 'apps/control-plane/dist/main.js', migrate: 'apps/control-plane/dist/migrate.js', exporter:'apps/control-plane/dist/export.js',
   modra: 'products/modra/apps/server/dist/index.js', cesium: 'products/cesium-mcp/packages/cesium-mcp-runtime/dist/cli.js',
   openlayers: 'products/openlayers-mcp/apps/runtime/dist/cli.js', kernel: 'products/modra/crates/modra-kernel/target/release/modra-kernel'
 }
 for (const f of Object.values(entry)) await access(join(root, f)).catch(() => { throw Error('Build required before smoke: ' + f) })
-for (const f of ['postgres','initdb']) execFileSync(binary(f), ['--version'], {stdio:'pipe'})
 const dir = await mkdtemp(join(tmpdir(),'mcp-control-e2e-'))
 const processEnv = {PATH:process.env.PATH, LANG:'C', LC_ALL:'C', HOME:dir, TMPDIR:dir}
 const children = new Map(), active = new Set()
@@ -71,11 +68,11 @@ const fetchLocal=(url,options={})=>fetch(url,{...options,redirect:'error',signal
 const get=(url,bearer)=>fetchLocal(url,{headers:bearer?{authorization:'Bearer '+bearer}:{}})
 function request(url,method,body,key){return fetchLocal(url,{method,headers:{...(key?{authorization:'Bearer '+key}:{}),'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})})}
 async function body(r,code,label){assert.equal(r.status,code,label+' status '+r.status);return r.json()}
-const [pgPort,controlPort,modraPort,cesiumPort,cesiumWs,olPort] = await ports(6)
+const [controlPort,modraPort,cesiumPort,cesiumWs,olPort] = await ports(5)
 const base=p=>'http://'+host+':'+p
 const cp=base(controlPort),address={modra:base(modraPort),cesium:base(cesiumPort),openlayers:base(olPort)}
-const pwd=secret(),pgUrl='postgresql://mcp_e2e:'+pwd+'@'+host+':'+pgPort+'/postgres'
-const controlEnv={MCP_CONTROL_DATABASE_URL:pgUrl,MCP_CONTROL_HOST:host,MCP_CONTROL_PORT:String(controlPort),...Object.fromEntries(Object.entries(token).map(([k,v])=>['MCP_CONTROL_'+k.toUpperCase()+'_TOKEN',v]))}
+const storage = {MCP_CONTROL_SQLITE_PATH:join(dir,'control.sqlite')}
+const controlEnv={...storage,MCP_CONTROL_HOST:host,MCP_CONTROL_PORT:String(controlPort),...Object.fromEntries(Object.entries(token).map(([k,v])=>['MCP_CONTROL_'+k.toUpperCase()+'_TOKEN',v]))}
 const runtimeCfg=product=>({MCP_CONTROL_URL:cp,MCP_CONTROL_ADAPTER_TOKEN:token[product]})
 const auth=(product,key)=>request(cp+'/api/control/v1/authorize','POST',{product,apiKey:key},token[product])
 const admin=(suffix,method='GET',data)=>request(cp+'/api/admin/'+suffix,method,data,token.admin)
@@ -140,21 +137,13 @@ const checkProducts=async(key,expected,subset=products)=>{
   }
 }
 try{
-  const cluster=join(dir,'db'),pwfile=join(dir,'pw')
-  await writeFile(pwfile,pwd+'\n',{mode:0o600})
-  execFileSync(binary('initdb'),['-D',cluster,'-U','mcp_e2e','--pwfile='+pwfile,'--auth-host=scram-sha-256','--auth-local=reject','--encoding=UTF8','--no-locale'],{env:processEnv,stdio:'pipe',timeout:60000})
-  await rm(pwfile)
-  const postgres=start('postgres',binary('postgres'),['-D',cluster,'-p',String(pgPort),'-h',host,'-c','unix_socket_directories='],{})
-  await wait('disposable PostgreSQL',async()=>{
-    const db=new pg.Client({connectionString:pgUrl,connectionTimeoutMillis:600})
-    try{await db.connect();return await realpath((await db.query('SHOW data_directory')).rows[0].data_directory)===await realpath(cluster)}
-    finally{await db.end().catch(()=>{})}
-  },20000,postgres)
   const oldKey='modra_sk_'+secret(),oldId=randomUUID(),oldSpace=randomUUID(),snapshot=join(dir,'v1.json')
   await writeFile(snapshot,JSON.stringify({version:1,keys:[{id:oldId,name:'Synthetic migration',keyHash:createHash('sha256').update(oldKey).digest('hex'),keyHint:'modra_sk_••••'+oldKey.slice(-4),spaceId:oldSpace,enabled:true,createdAt:new Date().toISOString()}]}),{mode:0o600})
-  execFileSync(process.execPath,[entry.migrate,snapshot,'--apply'],{cwd:root,env:{...processEnv,MCP_CONTROL_DATABASE_URL:pgUrl},stdio:'pipe',timeout:12000})
+  execFileSync(process.execPath,[entry.migrate,snapshot,'--apply'],{cwd:root,env:{...processEnv,...storage},stdio:'pipe',timeout:12000})
   await bootControl()
   await safe('standalone UI, DB readiness and admin gate',async()=>{
+    const disk=await open(storage.MCP_CONTROL_SQLITE_PATH,'r')
+    try{const header=Buffer.alloc(16);await disk.read(header,0,16,0);assert.equal(header.toString('ascii'),'SQLite format 3\0')}finally{await disk.close()}
     const page=await get(cp+'/admin');assert.equal(page.status,200);assert.match(await page.text(),/<script[^>]+src=/i)
     assert.equal((await get(cp+'/api/admin/keys')).status,401)
     const keys=await body(await admin('keys'),200,'admin keys');assert.ok(keys.some(row=>row.id===oldId))
@@ -226,7 +215,7 @@ try{
   })
   await safe('frozen export opens in standalone Modra without losing model or reviving keys',async()=>{
     const snapshot=join(dir,'rollback.json')
-    execFileSync(process.execPath,[entry.exporter,'--freeze-and-export',snapshot],{env:{...processEnv,MCP_CONTROL_DATABASE_URL:pgUrl},cwd:root,stdio:'pipe',timeout:12000})
+    execFileSync(process.execPath,[entry.exporter,'--freeze-and-export',snapshot],{env:{...processEnv,...storage},cwd:root,stdio:'pipe',timeout:12000})
     assert.equal((await admin('keys','POST',{name:'frozen',grants:['modra']})).status,409,'unexpected writable registry after freeze')
     for(const name of ['modra','cesium','openlayers','control'])await stop(children.get(name))
     const standalone=start('modra',process.execPath,[entry.modra],{PORT:String(modraPort),HOST:host,
@@ -236,6 +225,6 @@ try{
     assert.ok([401,403].includes((await get(address.modra+'/api/projects',rotated.key)).status),'disabled key must stay disabled after rollback')
   })
 } finally {
-  for(const p of ['modra','cesium','openlayers','control','postgres']) await stop(children.get(p))
+  for(const p of ['modra','cesium','openlayers','control']) await stop(children.get(p))
   await rm(dir,{recursive:true,force:true})
 }

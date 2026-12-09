@@ -1,10 +1,10 @@
 import {link,open,unlink} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
-import {Store} from './db.js';
+import {Store,sqlitePath} from './db.js';
 async function main(){
   const [op,file,...rest]=process.argv.slice(2);
   if(rest.length||!(op==='--freeze-and-export'&&file||op==='--resume-writes'&&!file))throw new Error('用法：export --freeze-and-export <新快照文件> | --resume-writes');
-  const store=new Store(process.env.MCP_CONTROL_DATABASE_URL??'');
+  const store=new Store(sqlitePath(process.env),{mustExist:true});
   try{
     await store.init();
     if(op==='--resume-writes'){await store.thaw();console.log('控制面写入已启用。');return;}

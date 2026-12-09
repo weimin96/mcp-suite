@@ -14,7 +14,10 @@ COPY --from=build /suite/apps/control-plane/package.json ./
 COPY --from=build /suite/apps/control-plane/dist ./dist
 COPY --from=build /suite/apps/control-plane/public ./public
 COPY --from=build /suite/apps/control-plane/sql ./sql
+RUN install -d -o node -g node -m 0700 /var/lib/mcp-control
+VOLUME ["/var/lib/mcp-control"]
 USER node
+ENV MCP_CONTROL_SQLITE_PATH=/var/lib/mcp-control/control.sqlite
 ENV MCP_CONTROL_HOST=0.0.0.0 MCP_CONTROL_PORT=9120
 EXPOSE 9120
 CMD ["node","dist/main.js"]
