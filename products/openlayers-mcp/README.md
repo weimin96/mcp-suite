@@ -2,6 +2,8 @@
 
 An AI-agent-facing 2D GIS MCP service backed by OpenLayers.
 
+第一次体验可从[合成街区：打开地图、统计需求、审核修改和恢复备份](docs/synthetic-scenario.md)开始。只运行本机 OpenLayers，不需要账号、业务数据或其他产品。
+
 ## Development
 
 ```bash
