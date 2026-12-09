@@ -32,3 +32,5 @@
 | OpenLayers MCP | `npm run dev:openlayers` | `npm run build:openlayers` | `npm run test:openlayers` | `npm run typecheck:openlayers` |
 
 根目录统一维护唯一 `package-lock.json`。产品构建脚本只构建自身及其公共包依赖，不触发其他产品构建。
+
+系统边界、状态归属、兼容策略和迁移验收见[架构决策与迁移](docs/architecture.md)。
