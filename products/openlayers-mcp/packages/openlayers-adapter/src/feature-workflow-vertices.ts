@@ -17,7 +17,7 @@ export function installVertexEditor(map:OlMap,style:Style,snap:FeatureSnap,onEdi
   const drafts=new Collection<Feature<Geometry>>()
   const overlay=new VectorLayer({source:new VectorSource({features:drafts,wrapX:false}),style})
   overlay.setZIndex(10000)
-  const select=new Select({layers:layer=>layer.get('managed')===true,style:null,hitTolerance:6})
+  const select=new Select({layers:layer=>layer.get('managed')===true&&!layer.get('readOnlyViewport'),style:null,hitTolerance:6})
   const modify=new Modify({features:drafts,pixelTolerance:10})
   let editing:(Ref & {expectedRevision:string})|undefined
   let originals:ReturnType<typeof originalVertices>|undefined

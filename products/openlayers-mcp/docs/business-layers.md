@@ -2,6 +2,8 @@
 
 ## 登记图源
 
+本文介绍栅格图源和图层样式。同一目录也能登记只读 WFS 2.0 矢量服务，见[按视口查看 WFS 矢量数据](remote-viewport.md)。
+
 开发模式编辑 `apps/viewer/public/business-layers.json`；已构建的 Viewer 从同源固定路径 `/business-layers.json` 读取，亦可在静态资源目录放置同名文件，不必把 URL 写入 Runtime 或 SQLite。默认为空数组，不会自动联系任何业务图源。修改后刷新 Viewer。
 
 下面的路径仅演示配置格式，需要替换为你有权访问的真实服务。这些地址由**每个使用者的浏览器**访问，相对路径相对于 Viewer 的站点根目录；不是由 Runtime 代理请求。

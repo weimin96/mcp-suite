@@ -1,5 +1,7 @@
 import Collection from 'ol/Collection.js'
 import { geometryVersion, MCP_EXPORT_BYTES, propertiesOf, readFeatureGeometry, replaceFeatureGeometry, readLayerFeatures, writeLayerFeatures } from './geojson-layer.js'
+import {ViewportVectors,remoteReadOnlyError} from './viewport-vectors.js'
+import {mapToolSchemas} from '@openlayers-mcp/contracts'
 import {BusinessLayers} from './business-layer.js'
 import {DefaultMapLayers} from './default-layers.js'
 import {isSpatialAnalysisTool} from '@openlayers-mcp/contracts'
@@ -34,7 +36,7 @@ export interface OpenLayersAdapterOptions {
 }
 
 export interface MapViewerEvent {
-  type: 'map:ready' | 'map:state' | 'map:pointer' | 'feature:edit' | 'feature:vertices' | 'feature:hint' | 'feature:snap' | 'feature:box' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
+  type: 'viewport:changed' | 'viewport:selected' | 'map:ready' | 'map:state' | 'map:pointer' | 'feature:edit' | 'feature:vertices' | 'feature:hint' | 'feature:snap' | 'feature:box' | 'feature:selected' | 'drawing:created' | 'measurement:completed'
   data?: unknown
 }
 
@@ -94,6 +96,7 @@ export class OpenLayersMapAdapter {
   readonly defaultLayers: DefaultMapLayers
   private readonly map: OlMap
 
+  private readonly remote:ViewportVectors
   private readonly business:BusinessLayers
   private readonly managedLayers = new Map<string, ManagedLayer>()
   private readonly onEvent: ((event: MapViewerEvent) => void) | undefined
@@ -122,11 +125,18 @@ export class OpenLayersMapAdapter {
     const vectorStyle=(color:string,summary:MapLayerSummary,style:ManagedLayer['style'])=>
       makeStyle(color,{...style,...(summary.type==='marker'?{name:summary.name}:{})})
     this.defaultLayers = new DefaultMapLayers(this.map)
+    this.remote=new ViewportVectors({
+      map:this.map,camera:()=>this.getMapState(),lookup:id=>this.business.wfs(id),
+      style:s=>makeStyle(s.color??'#2563eb',s),changed:id=>this.onEvent?.({type:'viewport:changed',data:id}),
+    })
     this.business=new BusinessLayers(this.map,{
-      getVector:id=>this.managedLayers.get(id),
+      getVector:id=>this.managedLayers.get(id)??this.remote.get(id),
+      addViewport:doc=>this.remote.add(doc),
       baseStyle:(summary,style)=>vectorStyle(style.color??'#2563eb',summary,style),
       colorStyle:vectorStyle,
     })
+    this.map.getView().on(['change:center','change:resolution','change:rotation'],()=>this.remote.update())
+    this.map.on('change:size',()=>this.remote.update())
     this.map.on('moveend', () => {
       this.onEvent?.({ type: 'map:state', data: this.getMapState() })
     })
@@ -138,7 +148,9 @@ export class OpenLayersMapAdapter {
     this.onEvent?.({ type: 'map:ready', data: this.getMapState() })
   }
 
-  configureBusinessSources(value:unknown):void { this.business.configure(value) }
+  configureBusinessSources(value:unknown):void { this.business.configure(value);this.remote.update(true) }
+  setViewportSessionActive(active:boolean){this.remote.setActive(active)}
+  refreshViewport(id:string){this.remote.retry(id)}
 
   setVertexSnapping(enabled:boolean):void {
     this.snapEnabled=enabled
@@ -176,12 +188,18 @@ export class OpenLayersMapAdapter {
       return
     }
     if (mode === 'select' || mode === 'edit-geometry') {
-      const interaction = new Select({ layers: layer => layer.get('managed') === true })
+      const interaction = new Select({ layers: layer => layer.get('managed') === true && (mode==='select'||!layer.get('readOnlyViewport')) })
       interaction.on('select', event => {
         const feature = event.selected[0]
         if (!feature) return
         const layer = interaction.getLayer(feature)
         const layerId = layer?.get('id') as string | undefined
+        if(mode==='select' && layerId && this.remote.get(layerId)){
+          const picked=feature as Feature<Geometry>
+          interaction.getFeatures().clear()
+          this.onEvent?.({type:'viewport:selected',data:{...this.remote.identify(layerId,picked),properties:propertiesOf(picked)}})
+          return
+        }
         const managed = layerId === undefined ? undefined : this.managedLayers.get(layerId)
         if (!managed || layerId === undefined) return
         if (mode === 'edit-geometry') {
@@ -258,6 +276,19 @@ export class OpenLayersMapAdapter {
   }
 
   async execute(action: MapToolName, params: CommandParams, animate = true): Promise<unknown> {
+    const ref=String(params.layerId??params.id??'')
+    if(action==='query_viewport_features')return this.remote.query(mapToolSchemas[action].parse(params))
+    const remote=this.remote.get(ref)
+    if(remote){
+      if(action==='get_feature'){const p=mapToolSchemas[action].parse(params);return this.remote.readOne(ref,p.featureId)}
+      if(action==='export_selected_geojson'){const p=mapToolSchemas[action].parse(params);return this.remote.selected(ref,p.featureIds,MCP_EXPORT_BYTES-4096)}
+      if(action==='set_layer_visibility'){
+        const {visible}=mapToolSchemas[action].parse(params);remote.layer.setVisible(visible);this.remote.update();return {id:ref,visible}
+      }
+      if(action==='remove_layer'){this.remote.remove(ref);return {id:ref,removed:true}}
+      if(action==='set_layer_opacity'){const result=this.business.execute(action,params);this.remote.update();return result}
+      if(!['move_layer','set_layer_field_style'].includes(action))throw remoteReadOnlyError()
+    }
     if(isSpatialAnalysisTool(action)) return runSpatialAnalysis(action,params,id=>this.exportLayer(id))
     switch (action) {
       case 'query_saved_features': case 'aggregate_saved_features': case 'save_analysis_layer':
@@ -406,7 +437,7 @@ export class OpenLayersMapAdapter {
   }
 
   private registerLayer(summary: MapLayerSummary, layer: VectorLayer<VectorSource<Feature<Geometry>>>, style: ManagedLayer['style']): void {
-    if (this.managedLayers.has(summary.id) || this.business.hasRaster(summary.id)) throw new Error(`Layer already exists: ${summary.id}`)
+    if (this.managedLayers.has(summary.id) || this.business.hasRaster(summary.id) || this.remote.get(summary.id)) throw new Error(`Layer already exists: ${summary.id}`)
     layer.set('id', summary.id)
     layer.set('name', summary.name)
     layer.set('managed', true)
@@ -455,12 +486,14 @@ export class OpenLayersMapAdapter {
   }
 
   exportSelection(id:string,featureIds:(string|number)[]) {
+    if(this.remote.get(id))return this.remote.selected(id,featureIds)
     const source=this.managedLayers.get(id)?.layer.getSource()
     if(!source) throw new Error('Vector layer not found: '+id)
     return selectedGeoJson(source,featureIds)
   }
 
   exportLayer(id: string, maxBytes?: number) {
+    if(this.remote.get(id))throw remoteReadOnlyError()
     if(this.business.hasRaster(id)) throw new Error('Raster layers have no vector features to export: '+id)
     const managed = this.managedLayers.get(id)
     if (!managed) throw new Error('Layer not found: ' + id)
@@ -470,11 +503,11 @@ export class OpenLayersMapAdapter {
   }
 
   private listLayers(): MapLayerSummary[] {
-    return this.business.joinSummaries([...this.managedLayers.values()].map(({ summary, layer }) => ({
+    return this.business.joinSummaries([...this.remote.summaries(),...[...this.managedLayers.values()].map(({ summary, layer }) => ({
       ...summary,
       visible: layer.getVisible(),
       featureCount: layer.getSource()?.getFeatures().length ?? 0,
-    })))
+    }))])
   }
 
   private setLayerVisibility(params: CommandParams): { id: string; visible: boolean } {
@@ -515,7 +548,8 @@ export class OpenLayersMapAdapter {
       })
     }
 
-    return { bbox, matches, count: matches.length }
+    const excludedViewportLayerIds=this.remote.summaries().map(r=>r.id)
+    return { bbox, matches, count: matches.length, ...(excludedViewportLayerIds.length?{scope:'local-layers',excludedViewportLayerIds}:{}) }
   }
 
   private measure(params: CommandParams): { geometryType: string; value: number; unit: 'm' | 'km' | 'm²' | 'km²' } {
@@ -564,16 +598,17 @@ export class OpenLayersMapAdapter {
 
   snapshot(): MapSessionSnapshot {
     const {center,zoom,rotation} = this.getMapState()
-    return {version:1,view:{center,zoom,rotation},layers:this.business.joinSnapshots([...this.managedLayers.values()].map(({summary,layer,style}) => ({
+    return {version:1,view:{center,zoom,rotation},layers:this.business.joinSnapshots([...this.remote.documents(),...[...this.managedLayers.values()].map(({summary,layer,style}) => ({
       id:summary.id,name:summary.name,type:summary.type,visible:layer.getVisible(),style:structuredClone(style),
       data:this.exportLayer(summary.id),
-    })))}
+    }))])}
   }
 
   /** Prepare layers first; hydration never partially clears the current map, animates or auto-fits. */
   restore(snapshot: MapSessionSnapshot | null): void {
     if (snapshot) parseSessionSnapshot(snapshot)
     const layers = (snapshot?.layers ?? []).map(doc => {
+      if(doc.type==='remote-vector')return {remote:doc}
       if(doc.type==='raster') return {raster:this.business.prepareRaster(doc)}
       const {id,name,type,visible,data,opacity}=doc, style=structuredClone(doc.style)
       const layer=this.makeVectorLayer(data,id,name,type,style)
@@ -581,10 +616,12 @@ export class OpenLayersMapAdapter {
       return {vector:{summary:{id,name,type,visible,featureCount:data.features.length},style,layer}}
     })
     this.clearInteractions()
+    this.remote.clear()
     this.business.clearRasters()
     for (const {layer} of this.managedLayers.values()) this.map.removeLayer(layer)
     this.managedLayers.clear()
     for (const record of layers) {
+      if(record.remote){this.remote.add(record.remote);if(record.remote.style.fieldStyle)this.business.applyVectorStyle(record.remote.id);continue}
       if(record.raster){this.business.attachRaster(record.raster);continue}
       const {summary,style,layer}=record.vector!
       this.registerLayer(summary,layer,style)
@@ -600,6 +637,7 @@ export class OpenLayersMapAdapter {
   dispose(): void {
     this.defaultLayers.dispose()
     this.clearInteractions()
+    this.remote.clear()
     this.business.clearRasters()
     this.managedLayers.clear()
     this.map.setTarget(undefined)

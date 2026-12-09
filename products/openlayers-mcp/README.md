@@ -63,6 +63,8 @@ Choose **顶点**, click a 2D feature, then drag a vertex (or a line segment to 
 
 For a full operator example and supported grids, see [业务图源与专题样式](docs/business-layers.md).
 
+**Read-only WFS vector catalog:** the Viewer can fetch features from an approved WFS 2.0 source for just the visible area. Inspect an original typed feature ID and its attributes, or export explicitly selected, currently loaded features. A partial result is not a complete survey of the layer. SQLite stores the source ID, not remote rows. See [按视口查看 WFS 大图层：配置、边界与本地验收](docs/remote-viewport.md).
+
 **Raster catalog:** put a public, operator-controlled `business-layers.json` beside the served Viewer `index.html` (`apps/viewer/public/` before a build). The bundled default is empty. Entries can use approved HTTP(S) endpoints or same-origin paths; example paths below are illustrative, not built-in tile services:
 
 ```json

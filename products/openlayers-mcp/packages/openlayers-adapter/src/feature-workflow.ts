@@ -24,7 +24,8 @@ export function selectedGeoJson(source:Source, ids:Id[], maxBytes?:number) {
   return writeLayerFeatures(ids.map(id=>featureAt(source,id)),maxBytes)
 }
 function resultSize(value:unknown) {return new TextEncoder().encode(JSON.stringify(value)).length}
-export function executeFeatureWorkflow(action:FeatureWorkflowTool, raw:Record<string,unknown>, source:Source, fixedType?:string) {
+export function executeFeatureWorkflow(action:FeatureWorkflowTool, raw:Record<string,unknown>, source:Source, fixedType?:string,
+  queryOptions:{idOf?:(feature:Feature<Geometry>)=>Id;readOnly?:boolean;responseBudget?:number}={}) {
   switch (action) {
     case 'get_feature': {
       const p=featureWorkflowSchemas[action].parse(raw),feature=featureAt(source,p.featureId)
@@ -80,15 +81,16 @@ export function executeFeatureWorkflow(action:FeatureWorkflowTool, raw:Record<st
       }
       if (bbox) source.forEachFeatureIntersectingExtent(transformExtent(bbox,'EPSG:4326','EPSG:3857'),visit)
       else (source.getFeaturesCollection()?.getArray()??source.getFeatures()).forEach(visit)
-      features.sort((a,b)=>compareId(a.getId()!,b.getId()!))
+      const idOf=queryOptions.idOf??((f:Feature<Geometry>)=>f.getId()!)
+      features.sort((a,b)=>compareId(idOf(a),idOf(b)))
       const rows=[]
       let bytes=resultSize({layerId,offset,total:features.length,nextOffset:Number.MAX_SAFE_INTEGER,rows:[]})
       for (const f of features.slice(offset, offset+limit)) {
         const attr=propertiesOf(f)
         const properties = fields ? Object.fromEntries(fields.filter(k=>attr && Object.hasOwn(attr,k)).map(k=>[k,attr![k]])) : attr
-        const row={featureId:f.getId()!,geometryType:f.getGeometry()?.getType()??null,revision:geometryVersion(f),properties:structuredClone(properties)}
+        const row={featureId:idOf(f),geometryType:f.getGeometry()?.getType()??null,...(queryOptions.readOnly?{}:{revision:geometryVersion(f)}),properties:structuredClone(properties)}
         const size=resultSize(row)+1
-        if (bytes+size>MCP_EXPORT_BYTES) {
+        if (bytes+size>(queryOptions.responseBudget??MCP_EXPORT_BYTES)) {
           if (!rows.length) throw new RangeError('Feature attributes exceed result limit; select fewer fields or use fields:[]')
           break
         }

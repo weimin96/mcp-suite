@@ -31,6 +31,7 @@ export function summarizeLayer(layer: MapLayerSummary): MapLayerSummary {
     type: layer.type,
     visible: layer.visible,
     featureCount: layer.featureCount,
+    ...(layer.viewport === undefined ? {} : {viewport:{...layer.viewport}}),
     ...(layer.opacity === undefined ? {} : { opacity: layer.opacity }),
     ...(layer.sourceId === undefined ? {} : { sourceId: layer.sourceId }),
     ...(layer.fieldStyle === undefined ? {} : { fieldStyle: layer.fieldStyle }),

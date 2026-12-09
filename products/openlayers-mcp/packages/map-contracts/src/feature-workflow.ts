@@ -28,8 +28,8 @@ export const featureWorkflowSchemas = {
 export type FeatureWorkflowTool = keyof typeof featureWorkflowSchemas
 export const featureWorkflowWrites = {get_feature:false,query_features:false,insert_feature:true,update_feature_properties:true,delete_feature:true,export_selected_geojson:false} satisfies Record<FeatureWorkflowTool,boolean>
 export const featureWorkflowDescriptions = {
-  get_feature:'Read a single WGS84 GeoJSON feature and its current edit revision by layerId and typed featureId.',
-  query_features:'Page one vector layer in stable numeric-then-string feature ID order (50 by default, maximum 200). Optional exact geometry intersection bbox (W,S,E,N) and one literal attribute filter; use fields:[] for IDs/types only. Returns rows without geometry, total and nextOffset. Pages reflect the current layer.',
+  get_feature:'Read a WGS84 GeoJSON feature by layerId and typed featureId. Local features include the current edit revision. On a WFS layer only currently loaded features can be read: the result is viewport-scoped, read-only, and has no edit revision.',
+  query_features:'Page one local vector layer in stable numeric-then-string feature ID order (50 by default, maximum 200). Optional exact geometry intersection bbox (W,S,E,N) and one literal attribute filter; use fields:[] for IDs/types only. Returns rows without geometry, total and nextOffset. For a read-only WFS layer, use query_viewport_features instead.',
   insert_feature:'Insert one WGS84 GeoJSON Feature in an existing vector layer. Optional ID retains its original type; duplicates, including string/numeric aliases, are rejected.',
   update_feature_properties:'Replace the entire properties object (or null), preserving geometry and ID. Supply expectedRevision from get_feature/query_features. Omitted properties are removed.',
   delete_feature:'Delete a single feature only if the typed ID and expectedRevision still match.',

@@ -84,6 +84,11 @@
       <form id="feature-record" hidden><label id="feature-edit-label" for="feature-edit-json">属性 JSON</label><textarea id="feature-edit-json" rows="5" spellcheck="false"></textarea><div class="feature-controls"><button type="submit" id="feature-record-save">保存</button><button type="button" id="feature-record-close">取消编辑</button></div></form>
       <p id="feature-error" role="alert"></p>
     </dialog>
+    <dialog id="viewport-inspect" aria-labelledby="viewport-title">
+      <h2 id="viewport-title">视窗要素 · 只读</h2><p id="viewport-target"></p><p id="viewport-scope"></p>
+      <dl id="viewport-fields"></dl><footer><button id="viewport-export" type="button">仅导出此要素</button>
+      <button id="viewport-close" type="button">关闭</button></footer>
+    </dialog>
     <dialog id="geometry-editor" aria-labelledby="geometry-title">
       <form id="geometry-form">
         <h2 id="geometry-title">编辑要素几何</h2>

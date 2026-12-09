@@ -10,7 +10,8 @@ import {get as getProjection} from 'ol/proj.js'
 import {Style,Fill} from 'ol/style.js'
 import type {BusinessSourceDefinition,MapLayerSummary,MapSessionSnapshot} from '@openlayers-mcp/contracts'
 import {businessLayerToolSchemas,fieldStyleSchema} from '@openlayers-mcp/contracts'
-import {parseFeatureCollection} from '@openlayers-mcp/core'
+import {parseFeatureCollection,parseSessionSnapshot} from '@openlayers-mcp/core'
+import {ViewportVectors} from './viewport-vectors.js'
 import {BusinessLayers,makeBusinessTileLayer} from './business-layer.js'
 import {readLayerFeatures} from './geojson-layer.js'
 
@@ -123,5 +124,50 @@ describe('trusted business sources',()=>{
     expect(businessLayerToolSchemas.set_layer_opacity.safeParse({id:'v',opacity:1.01}).success).toBe(false)
     expect(fieldStyleSchema.safeParse({field:'a',categories:[{value:1,color:'#123456'},{value:1,color:'#123457'}],fallback:'#aaaaaa'}).success).toBe(false)
     expect(fieldStyleSchema.safeParse({field:'a',categories:[{value:1,color:'#123456'}],fallback:'#aaaaaa',url:xyz.url}).success).toBe(false)
+  })
+})
+describe('business-layer stack with remote vectors',()=>{
+  it('retains exactly one configured WFS reference and its style/order/visibility/opacity after hydration',()=>{
+    const {map,layers,doc,record}=setup()
+    const style=(color:string)=>new Style({fill:new Fill({color})})
+    let stack:BusinessLayers
+    const remote=new ViewportVectors({map,camera:()=>({bounds:[112,20,114,24],zoom:10}),lookup:id=>stack.wfs(id),
+      style:s=>style(s.color??'#2563eb'),changed:()=>{}})
+    stack=new BusinessLayers(map,{getVector:id=>id==='v'?record:remote.get(id),addViewport:d=>remote.add(d),
+      baseStyle:(_r,s)=>style(s.color??'#2563eb'),colorStyle:color=>style(color)})
+    const wfs={kind:'wfs',id:'w',name:'Parcels',url:'/private-wfs',typeName:'ns:parcels'}
+    stack.configure([xyz,wfs])
+    stack.execute('add_business_layer',{sourceId:'imagery',id:'tile'})
+    stack.execute('add_business_layer',{sourceId:'w',id:'remote'})
+    expect(()=>stack.execute('add_business_layer',{sourceId:'w',id:'tile'})).toThrow(/exists/)
+    expect(()=>stack.execute('add_business_layer',{sourceId:'imagery',id:'remote'})).toThrow(/exists/)
+    expect(stack.hasRaster('remote')).toBe(false)
+    stack.execute('move_layer',{id:'remote',index:1})
+    stack.execute('set_layer_opacity',{id:'remote',opacity:0.4})
+    const fieldStyle={field:'kind',categories:[{value:'park',color:'#00aa22'}],fallback:'#808080'}
+    stack.execute('set_layer_field_style',{id:'remote',fieldStyle})
+    remote.get('remote')!.layer.setVisible(false)
+    const save=()=>parseSessionSnapshot({version:1,view:{center:[113,22],zoom:10,rotation:0},layers:stack.joinSnapshots([doc(),...remote.documents()])})
+    const saved=save()
+    expect(saved.layers.map(r=>r.id)).toEqual(['v','remote','tile'])
+    expect(saved.layers[1]).toEqual({id:'remote',name:'Parcels',type:'remote-vector',sourceId:'w',visible:false,opacity:.4,
+      style:{fieldStyle},data:{type:'FeatureCollection',features:[]}})
+    expect(JSON.stringify(saved)).not.toMatch(/private-wfs|ns:parcels|viewport/)
+    const live=stack.joinSummaries([record.summary,...remote.summaries()])
+    expect(live.map(r=>r.id)).toEqual(['v','remote','tile'])
+    expect(live[1]).toMatchObject({opacity:.4,sourceId:'w',fieldStyle,featureCount:null,visible:false})
+    remote.clear();stack.clearRasters();stack.configure([xyz])
+    // A catalog missing the WFS still restores the display settings and allows future reconfiguration.
+    for(const d of saved.layers){
+      if(d.type==='remote-vector'){remote.add(d);stack.applyVectorStyle(d.id)}
+      if(d.type==='raster')stack.attachRaster(stack.prepareRaster(d))
+    }
+    expect(layers.getArray().map(l=>l.get('id'))).toEqual(['base','v','remote','tile'])
+    expect(save()).toEqual(saved)
+    stack.configure([xyz,wfs])
+    remote.get('remote')!.layer.setVisible(true)
+    stack.execute('set_layer_opacity',{id:'remote',opacity:1})
+    expect(save().layers[1]).not.toHaveProperty('opacity')
+    remote.clear();stack.clearRasters()
   })
 })
