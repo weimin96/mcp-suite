@@ -19,10 +19,13 @@ function streamLeases(config:ControlConfig){
       const fresh:Lease={responses:new Set()};
       const check=async()=>{
         let active=false;
+        let failure:unknown;
         try{active=await introspectControlKey(config,'modra',keyId,spaceId);}
-        catch{/* Fail closed if the authority is unavailable. */}
+        catch(error){failure=error;/* Fail closed if the authority is unavailable. */}
         if(leases.get(name)!==fresh)return;
         if(active){fresh.timer=setTimeout(()=>void check(),recheckMs).unref();return;}
+        if(failure instanceof ControlError&&failure.kind!=='user-credential')
+          console.warn('Modra control recheck failed:',failure.message);
         leases.delete(name);
         for(const response of fresh.responses)response.end();
       };

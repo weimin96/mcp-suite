@@ -9,6 +9,8 @@ const spaceId = '4bdb74b0-2864-409b-a18d-3568e3bb73ba'
 const adapterToken = 'test-only-runtime-adapter'
 const counters = { mcpSessions: 2, viewerConnected: null, viewerReady: null, inFlightRequests: 19 }
 const matches = (status) => (error) => error instanceof ControlError && error.status === status
+const kindOf = (status, kind) => (error) =>
+  error instanceof ControlError && error.status === status && error.kind === kind
 
 async function api(t, handle) {
   const server = createServer(async (request, response) => {
@@ -45,23 +47,61 @@ test('Modra accepts imported keys and receives a distinct generation ID; maps re
   assert.equal(attempts, 1)
 })
 
-test('active-session introspection distinguishes revoke from an unavailable control plane', async (t) => {
+test('a rejected user Key, a rejected Runtime identity and an unavailable authority stay distinguishable', async (t) => {
+  let status = 200
+  let body = { spaceId, keyId }
+  const config = await api(t, (path, bearer, input) => {
+    assert.equal(path, '/api/control/v1/authorize')
+    assert.equal(bearer, 'Bearer ' + adapterToken)
+    assert.deepEqual(input, { product: 'modra', apiKey: 'modra_sk_imported' })
+    return { status, body }
+  })
+  assert.deepEqual(await authorizeControlKey(config, 'modra', 'modra_sk_imported'), { spaceId, keyId })
+  status = 403
+  await assert.rejects(authorizeControlKey(config, 'modra', 'modra_sk_imported'), kindOf(403, 'user-credential'))
+  status = 401
+  await assert.rejects(authorizeControlKey(config, 'modra', 'modra_sk_imported'), kindOf(503, 'runtime-credential'))
+  status = 503
+  await assert.rejects(authorizeControlKey(config, 'modra', 'modra_sk_imported'), kindOf(503, 'unavailable'))
+  status = 200
+  body = {}
+  await assert.rejects(authorizeControlKey(config, 'modra', 'modra_sk_imported'), kindOf(503, 'unavailable'))
+  await assert.rejects(authorizeControlKey(config, 'modra', 'cesium_sk_imported'), kindOf(401, 'user-credential'))
+  await assert.rejects(authorizeControlKey(null, 'modra', 'modra_sk_imported'), kindOf(503, 'unavailable'))
+})
+
+test('introspection reports revocation, a rejected Runtime identity and an unavailable authority separately', async (t) => {
   let status = 200
   let body = { active: true }
   const config = await api(t, (path, bearer, input) => {
     assert.equal(path, '/api/control/v1/introspect')
     assert.equal(bearer, 'Bearer ' + adapterToken)
     assert.deepEqual(input, { product: 'openlayers', keyId, spaceId })
-    return {status, body}
+    return { status, body }
   })
   assert.equal(await introspectControlKey(config, 'openlayers', keyId, spaceId), true)
   status = 403
-  assert.equal(await introspectControlKey(config, 'openlayers', keyId, spaceId), false)
+  assert.equal(await introspectControlKey(config, 'openlayers', keyId, spaceId), false,
+    'a rejected user Key is a definitive revocation, not an error')
+  status = 401
+  await assert.rejects(introspectControlKey(config, 'openlayers', keyId, spaceId), kindOf(503, 'runtime-credential'))
   status = 500
-  await assert.rejects(introspectControlKey(config, 'openlayers', keyId, spaceId), matches(503))
+  await assert.rejects(introspectControlKey(config, 'openlayers', keyId, spaceId), kindOf(503, 'unavailable'))
+  status = 404
+  await assert.rejects(introspectControlKey(config, 'openlayers', keyId, spaceId), kindOf(503, 'unavailable'))
   status = 200
   body = {}
-  await assert.rejects(introspectControlKey(config, 'openlayers', keyId, spaceId), matches(503))
+  await assert.rejects(introspectControlKey(config, 'openlayers', keyId, spaceId), kindOf(503, 'unavailable'))
+})
+
+test('a refused connection is an authority outage, never a credential verdict', async () => {
+  const server = createServer(() => {})
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const config = { url: 'http://127.0.0.1:' + server.address().port, adapterToken }
+  server.closeAllConnections()
+  await new Promise((resolve) => server.close(resolve))
+  await assert.rejects(introspectControlKey(config, 'openlayers', keyId, spaceId), kindOf(503, 'unavailable'))
+  await assert.rejects(authorizeControlKey(config, 'modra', 'modra_sk_imported'), kindOf(503, 'unavailable'))
 })
 
 test('heartbeat reports only known counters, uses a stable instance ID and retries without overlapping', async (t) => {

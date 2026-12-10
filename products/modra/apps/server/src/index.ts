@@ -386,8 +386,13 @@ if(existsSync(webDist)){
 
 const errorHandler:ErrorRequestHandler=(err,req,res,_next)=>{
   if(res.headersSent)return;
-  if(err instanceof ControlError){res.set('Cache-Control','no-store').status(err.status)
-    .json({error:err.status===503?'统一管理中心不可用':'访问密钥无效或无产品授权'});return;}
+  if(err instanceof ControlError){
+    res.set('Cache-Control','no-store');
+    // A rejected Runtime adapter identity is an operator fault, never the user's Key being wrong.
+    if(err.kind==='runtime-credential'){res.status(503).json({error:'统一管理中心服务凭据无效'});return;}
+    if(err.kind==='user-credential'){res.status(401).json({error:'访问密钥无效或无产品授权'});return;}
+    res.status(err.status).json({error:err.status===503?'统一管理中心不可用':'访问密钥无效或无产品授权'});return;
+  }
   if(req.path===authorizePath){res.status(err?.type==='entity.too.large'?413:err instanceof SyntaxError?400:500)
     .json({error:'授权请求失败'});return;}
   const status=err instanceof ConflictError?409:err instanceof ZodError?400:
