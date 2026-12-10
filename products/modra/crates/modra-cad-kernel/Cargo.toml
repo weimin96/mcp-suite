@@ -1,0 +1,12 @@
+[package]
+name = "modra-cad-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Reusable exact B-rep CAD operations for Modra"
+
+[dependencies]
+occt = { package = "occt-rs", git = "https://github.com/bherbruck/occt-rs", rev = "12630eea69d569409229556ab95efba048f29bdf" }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -26,6 +26,8 @@
     "test:map-connection": "npm run build:map-connection && npm run test -w @mcp-suite/map-connection",
     "typecheck:map-connection": "npm run build:control-client && npm run typecheck -w @mcp-suite/map-connection",
     "build:kernel:modra": "cargo build --manifest-path products/modra/crates/modra-kernel/Cargo.toml --release",
+    "build:cad-kernel:modra": "bash products/modra/scripts/build-cad-kernel.sh build",
+    "test:cad-kernel:modra": "bash products/modra/scripts/build-cad-kernel.sh test",
     "build:modra": "npm run build:control-client && npm run build:kernel:modra && npm run build -w @modra/server && npm run build -w @modra/web",
     "test:modra": "npm run build:control-client && npm run build:kernel:modra && npm run test -w @modra/server && cargo test --manifest-path products/modra/crates/modra-kernel/Cargo.toml",
     "typecheck:modra": "npm run build:control-client && npm run typecheck -w @modra/server && npm run typecheck -w @modra/web",
