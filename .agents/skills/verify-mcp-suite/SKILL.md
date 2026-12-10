@@ -36,7 +36,7 @@ node products/modra/scripts/smoke-commit-feedback.mjs
 
 脚本使用临时 SQLite、临时工作目录、随机本机端口和独立测试进程；执行前阅读对应脚本，确认当前版本仍保持 loopback/临时数据/自动清理约束。不要同时复用同一浏览器 profile 或测试数据库。后两个脚本依赖已构建的产品与 `agent-browser`，会创建独立命名 session。
 
-`smoke-default-layer-trees.mjs` 使用原始 CDP 驱动 Chromium。若在首次 `Runtime.evaluate` 处超时，先确认页面用 `agent-browser` 能正常加载，再用 `CHROME_PATH` 指向可用的 Chromium（本机可用 Playwright 的 `chrome-headless-shell`）重跑；不要把这类超时直接记为产品失败，也不要在未重跑前记为通过。
+`smoke-default-layer-trees.mjs` 使用原始 CDP 驱动 Chromium。若在首次 `Runtime.evaluate` 处超时，先用 `CHROME_PATH` 指向一个包装脚本，在真实 Chrome 后附加 `--use-mock-keychain` 重跑：脚本使用临时目录下的 profile，macOS 上 Chrome 会因钥匙串访问阻塞而表现为 CDP 调用超时。只有包装后仍失败，才考虑换用其他 Chromium 构建。不要把这类超时直接记为产品失败，也不要在未重跑前记为通过。
 
 ### Cesium 专项运行
 
