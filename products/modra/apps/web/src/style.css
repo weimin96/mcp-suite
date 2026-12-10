@@ -200,6 +200,10 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{ou
 .native-prompt button{display:flex;align-items:center;gap:8px;border:1px solid #4984af;border-radius:8px;background:#376d9a;padding:10px 16px;color:#fff}
 .native-error{padding:9px 15px;background:#422b35;color:#ffdae0;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:12px}
 .native-error button{border:0;background:transparent;color:#ffdae0}
+.projection-status{flex:none;padding:8px 15px;font-size:13px}
+.projection-status.native-error{flex-wrap:wrap;gap:4px 12px}
+.projection-status span{min-width:0;overflow-wrap:anywhere}
+.projection-status.native-error button{text-decoration:underline;text-underline-offset:3px;white-space:nowrap;padding:4px 0}
 @media(max-width:760px){
   .native-overlay{inset:4px}
   .native-overlay.native-integrated{inset:auto}

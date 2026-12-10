@@ -66,16 +66,17 @@ function VectorFields({title,prefix,value,revision,disabled,step,min,max,onChang
  * model. Both states use the same persistent branch and history.
  */
 export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
-  onBusyChange,presentation='modal'}:{
-  projectId:string;onClose?:()=>void;onPrimaryChanged:()=>void;
+  onBusyChange,onCommitted,presentation='modal'}:{
+  projectId:string;onClose?:()=>void;onPrimaryChanged:(head:{format:'v1'|'v2';revision:number})=>void;
   onBusyChange?:(value:boolean)=>void;
+  onCommitted?:(revision:number,name:string)=>void;
   /** A primary v2 project owns the workspace; legacy v1 projects can open
    * the exact same editor as a temporary branch dialog. */
   presentation?:'modal'|'workspace';
 }){
   const [branch,setBranch]=useState<InstanceBranch|null>(null);
   const [checked,setChecked]=useState(false);
-  const [primaryFormat,setPrimaryFormat]=useState<'v1'|'v2'>('v1');
+  const [primaryFormat,setPrimaryFormat]=useState<'v1'|'v2'>(presentation==='workspace'?'v2':'v1');
   const [objects,setObjects]=useState<ModelObject[]>([]);
   const [hierarchy,setHierarchy]=useState<SceneHierarchy|null>(null);
   const [mesh,setMesh]=useState<MeshResult|null>(null);
@@ -86,7 +87,11 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   const [groupName,setGroupName]=useState('');
   const [groupMembers,setGroupMembers]=useState<string[]>([]);
   const [history,setHistory]=useState<HistoryItem[]>([]);
-  const [busy,setBusy]=useState(false);
+  const [saving,setSaving]=useState(false);
+  const [reading,setReading]=useState(true);
+  const [readError,setReadError]=useState('');
+  const [savedRevision,setSavedRevision]=useState<number|null>(null);
+  const busy=saving||reading||Boolean(readError);
   const [error,setError]=useState('');
   const [mode,setMode]=useState<'translate'|'rotate'|'scale'|null>(null);
   const [fitToken,setFitToken]=useState(0);
@@ -100,62 +105,70 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   const generation=useRef(0);
   const revisionRef=useRef(0);
   const busyRef=useRef(false);
-  useEffect(()=>{onBusyChange?.(busy);},[busy,onBusyChange]);
+  const projectionPending=useRef(true);
+  const mounted=useRef(false);
+  useEffect(()=>{onBusyChange?.(saving);},[saving,onBusyChange]);
   useEffect(()=>()=>onBusyChange?.(false),[onBusyChange]);
 
   const refresh=useCallback(async()=>{
     const token=++generation.current;
-    for(let attempt=0;attempt<3;attempt++){
-      let current:InstanceBranch;
-      try{current=await api.native.get(projectId);}
-      catch(cause){
-        if(token!==generation.current)return;
-        if((cause as Error).message.includes('原生实例分支不存在')){
-          setBranch(null);setMesh(null);setRenderPlan(null);
-          setHierarchy(null);
-          revisionRef.current=0;
-          setObjects([]);setChecked(true);
+    const isCurrent=()=>mounted.current&&token===generation.current;
+    projectionPending.current=true;
+    setReading(true);setReadError('');
+    try{
+      for(let attempt=0;attempt<3;attempt++){
+        let current:InstanceBranch;
+        try{current=await api.native.get(projectId);}
+        catch(cause){
+          if(!isCurrent())return;
+          if(!(cause as Error).message.includes('原生实例分支不存在')||revisionRef.current!==0)
+            throw cause;
+          setBranch(null);setMesh(null);setRenderPlan(null);setHierarchy(null);
+          setObjects([]);setHistory([]);setChecked(true);
+          setSavedRevision(null);
+          projectionPending.current=false;
           return;
         }
-        throw cause;
-      }
-      if(token!==generation.current)return;
-      try{
+        if(!isCurrent())return;
         const revision=current.document.metadata.revision;
-        const [scene,geometry,versions,primary,tree]=await Promise.all([
-          api.native.objects(projectId,revision),
-          api.native.renderPlan(projectId,revision),
-          api.native.history(projectId,0,12),api.primary.status(projectId),
-          api.native.hierarchy(projectId,revision)
-        ]);
-        if(token!==generation.current)return;
-        if(versions.items[0]?.revision!==revision||scene.revision!==revision||geometry.revision!==revision||
-          tree.revision!==revision||
-          (primary.format==='v2'&&primary.revision!==revision))continue;
-        setBranch(current);setObjects(scene.objects);
-        setHierarchy(tree);
-        setPrimaryFormat(primary.format);
+        if(revision<revisionRef.current)continue;
         revisionRef.current=revision;
-        setRenderPlan(geometry);
-        setMesh(geometry.mode==='legacy'?geometry.mesh:null);
-        setHistory(versions.items);setChecked(true);
-        if(!busyRef.current)setError('');
-        setSelectedId(previous=>scene.objects.some(o=>o.id===previous)?
-          previous:(scene.objects[0]?.id??null));
-        setSelectedGroupId(previous=>current.document.groups?.some(g=>g.id===previous)?
-          previous:null);
-        setGroupMembers(previous=>previous.filter(id=>
-          current.document.scene.some(node=>node.id===id)));
-        return;
-      }catch(cause){
-        if(!(cause instanceof RevisionChangedError))throw cause;
+        try{
+          const [scene,geometry,versions,primary,tree]=await Promise.all([
+            api.native.objects(projectId,revision),
+            api.native.renderPlan(projectId,revision),
+            api.native.history(projectId,0,12),api.primary.status(projectId),
+            api.native.hierarchy(projectId,revision)
+          ]);
+          if(!isCurrent())return;
+          if(versions.items[0]?.revision!==revision||scene.revision!==revision||geometry.revision!==revision||
+            tree.revision!==revision||(primary.format==='v2'&&primary.revision!==revision))continue;
+          setBranch(current);setObjects(scene.objects);setHierarchy(tree);
+          setPrimaryFormat(primary.format);
+          setRenderPlan(geometry);setMesh(geometry.mode==='legacy'?geometry.mesh:null);
+          setHistory(versions.items);setChecked(true);
+          setSavedRevision(null);
+          projectionPending.current=false;
+          setSelectedId(previous=>scene.objects.some(o=>o.id===previous)?previous:(scene.objects[0]?.id??null));
+          setSelectedGroupId(previous=>current.document.groups?.some(g=>g.id===previous)?previous:null);
+          setGroupMembers(previous=>previous.filter(id=>current.document.scene.some(node=>node.id===id)));
+          return;
+        }catch(cause){
+          if(!isCurrent())return;
+          if(!(cause instanceof RevisionChangedError))throw cause;
+        }
       }
+      throw new Error('实例分支连续变化，无法获得一致的快照');
+    }catch(cause){
+      if(isCurrent())setReadError((cause as Error).message);
+    }finally{
+      if(isCurrent())setReading(false);
     }
-    throw new Error('实例分支连续变化，无法获得一致的快照');
   },[projectId]);
   useEffect(()=>{
-    void refresh().catch(cause=>{setError((cause as Error).message);setChecked(true);});
-    return()=>{generation.current++;};
+    mounted.current=true;
+    void refresh();
+    return()=>{mounted.current=false;generation.current++;};
   },[refresh]);
   useEffect(()=>{
     const events=new EventSource('/api/projects/'+projectId+'/native-instances/events');
@@ -166,10 +179,12 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
         // only the first SSE connection avoids a duplicate Rust render plan;
         // a later reconnect still refreshes if its revision is newer.
         if(change.source==='connect'&&revisionRef.current===0)return;
-        if(change.removed||change.source?.startsWith('primary-')||
+        const removed=change.removed||change.source==='connect'&&change.revision===0;
+        if(removed)revisionRef.current=0;
+        if(removed||change.source?.startsWith('primary-')||
           (Number.isSafeInteger(change.revision)&&
           change.revision>revisionRef.current))
-          void refresh().catch(error=>setError((error as Error).message));
+          void refresh();
       }catch{/* Ignore unrelated or malformed event data; refresh remains available. */}
     };
     events.addEventListener('revision',listener);
@@ -178,42 +193,48 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
       events.close();
     };
   },[projectId,refresh]);
-  const submit=async(action:()=>Promise<unknown>)=>{
-    // Synchronous guard closes the gap between a click and React's next
-    // render. Never silently discard a second edit against a stale revision.
+  const submit=async(action:()=>Promise<InstanceBranch|{format:'v1'|'v2';revision:number}>)=>{
+    if(projectionPending.current)return false;
+    // A second action can arrive before React commits the disabled controls.
     if(busyRef.current){
       setError('上一项编辑仍在保存，请完成后重试');
       return false;
     }
     busyRef.current=true;
-    setBusy(true);setError('');
-    try{await action();await refresh();return true;}
-    catch(cause){
-      setError((cause as Error).message);
-      if(cause instanceof RevisionChangedError)void refresh().catch(()=>{});
+    setSaving(true);setError('');
+    try{
+      const next=await action();
+      if(!mounted.current)return true;
+      if('document' in next){
+        const revision=next.document.metadata.revision;
+        revisionRef.current=Math.max(revision,revisionRef.current);
+        setSavedRevision(revision);
+        onCommitted?.(revision,next.document.metadata.name);
+        void refresh();
+      }else{
+        onPrimaryChanged(next);
+      }
+      return true;
+    }catch(cause){
+      if(mounted.current){
+        setError((cause as Error).message);
+        if(cause instanceof RevisionChangedError)void refresh();
+      }
       return false;
-    }finally{busyRef.current=false;setBusy(false);}
+    }finally{busyRef.current=false;if(mounted.current)setSaving(false);}
   };
   const commit=(commands:InstanceCommand[])=>{
     if(!branch)return Promise.resolve(false);
-    return submit(()=>api.native.commit(projectId,
-      branch.document.metadata.revision,commands));
+    return submit(()=>api.native.commit(projectId,revisionRef.current,commands));
   };
   const switchPrimary=()=>{
     if(!branch)return;
     if(primaryFormat==='v2'){
       if(!window.confirm('切回 v1 会显示激活前的旧模型，v2 中的所有修改和历史仍会保留。确定切回吗？'))return;
-      void submit(async()=>{
-        await api.primary.rollback(projectId,branch.document.metadata.revision);
-        onPrimaryChanged();
-      });
+      void submit(()=>api.primary.rollback(projectId,revisionRef.current));
     }else{
       if(!window.confirm('切换后将以 v2 为主模型，旧版编辑命令将禁用；原 v1 项目及历史保持不变。确定设为主模型吗？'))return;
-      void submit(async()=>{
-        await api.primary.activate(projectId,branch.sourceRevision,
-          branch.document.metadata.revision);
-        onPrimaryChanged();
-      });
+      void submit(()=>api.primary.activate(projectId,branch.sourceRevision,revisionRef.current));
     }
   };
   const selected=objects.find(obj=>obj.id===selectedId)??null;
@@ -249,9 +270,9 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   const duplicateIndependent=()=>{
     if(!selected)return;
     const id=crypto.randomUUID();
-    setSelectedId(id);
     void commit([{op:'duplicate_independent',sourceId:selected.id,id,
-      position:[selected.position[0]+60,selected.position[1],selected.position[2]]}]);
+      position:[selected.position[0]+60,selected.position[1],selected.position[2]]}])
+      .then(ok=>{if(ok)setSelectedId(id);});
   };
   const arrayInstances=()=>{
     if(!selected||!branch||!Number.isInteger(arrayCount)||arrayCount<1||
@@ -269,8 +290,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   const addGeometry=()=>{
     if(!branch)return;
     const object=placeNewObject(createObject(newKind),branch.document.scene.length);
-    setSelectedId(object.id);
-    void commit([{op:'add',object}]);
+    void commit([{op:'add',object}]).then(ok=>{if(ok)setSelectedId(object.id);});
   };
   const addBoolean=()=>{
     if(!selected||!booleanToolId||selected.id===booleanToolId)return;
@@ -281,11 +301,9 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   const createGroup=()=>{
     if(!branch||groupMembers.length<2||!groupName.trim())return;
     const id=crypto.randomUUID();
-    setSelectedGroupId(id);
-    setGroupMembers([]);
-    void commit([{op:'group_create',id,
-      name:groupName.trim(),objectIds:groupMembers}]);
-    setGroupName('');
+    void commit([{op:'group_create',id,name:groupName.trim(),objectIds:groupMembers}]).then(ok=>{
+      if(ok){setSelectedGroupId(id);setGroupMembers([]);setGroupName('');}
+    });
   };
   const updateGroup=(patch:Partial<GroupTransform>)=>{
     if(!selectedGroupId)return;
@@ -312,7 +330,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
           'input,textarea,select,[contenteditable="true"]'))return;
       const key=event.key.toLowerCase();
       if((event.metaKey||event.ctrlKey)&&key==='z'){
-        if(!branch||busyRef.current)return;
+        if(!branch||busyRef.current||projectionPending.current)return;
         const direction=event.shiftKey?'redo':'undo';
         const enabled=direction==='undo'?
           (branch.history?.undoStack?.length??(
@@ -337,7 +355,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     };
     window.addEventListener('keydown',keydown);
     return()=>window.removeEventListener('keydown',keydown);
-  },[branch,projectId,selectedId,booleanSteps.length,refresh]);
+  },[branch,projectId,selectedId,booleanSteps.length,refresh,onPrimaryChanged,onCommitted]);
 
   return <div className={`native-overlay ${presentation==='workspace'?'native-integrated':''}`}
     role={presentation==='workspace'?'region':'dialog'}
@@ -345,15 +363,16 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     aria-label={presentation==='workspace'?'原生 v2 建模工作区':'共享几何实例工作台'}>
     <div className="native-top">
       <div><strong><Link2 size={18}/>{presentation==='workspace'?'原生建模':'共享几何实例'}</strong>
-        <small>{busy?'正在保存…':primaryFormat==='v2'?'当前权威模型 · v2':'独立 v2 实例分支'}</small>
+        <small>{saving?'正在保存…':savedRevision!==null?`已保存 · v${savedRevision}`:
+          primaryFormat==='v2'?'当前权威模型 · v2':'独立 v2 实例分支'}</small>
       </div>
       <div className="native-actions">
         {branch&&<button type="button" disabled={busy} onClick={()=>setShellOpen(true)}>
           B-rep 壳体</button>}
         {branch&&<button type="button" onClick={switchPrimary} disabled={busy}>
           {primaryFormat==='v2'?'切回 v1':'设为主模型'}</button>}
-        <button type="button" onClick={()=>void refresh().catch(e=>setError((e as Error).message))}
-          disabled={busy}><RefreshCcw size={15}/>刷新</button>
+        <button type="button" onClick={()=>void refresh()}
+          disabled={saving||reading}><RefreshCcw size={15}/>刷新</button>
         {presentation==='modal'&&branch&&<a href={api.native.exportUrl(projectId,branch.document.metadata.revision,'glb')}
           download><Download size={15}/>导出 GLB</a>}
         {presentation==='modal'&&<button type="button" aria-label="关闭实例工作台"
@@ -363,7 +382,13 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     {error&&<div className="native-error" role="alert">{error}
       <button type="button" onClick={()=>setError('')} aria-label="关闭错误"><X size={14}/></button>
     </div>}
-    {!checked?<div className="native-prompt">正在读取原生实例分支…</div>:
+    {readError&&<div className="projection-status native-error" role="alert">
+      <span>{savedRevision!==null?`v${savedRevision} 已保存，`:''}实例工作台刷新失败：{readError}
+        {branch?`（当前显示 v${branch.document.metadata.revision}）`:''}</span>
+      <button type="button" onClick={()=>void refresh()}>重试实例刷新</button>
+    </div>}
+    {reading&&savedRevision!==null&&<div className="projection-status" role="status">正在更新实例工作台…</div>}
+    {(!checked||!branch&&(reading||readError))?<div className="native-prompt">{reading?'正在读取原生实例分支…':'实例工作台暂不可用'}</div>:
     !branch?<div className="native-prompt">
       <Box size={32}/>
       <strong>尚未创建原生实例分支</strong>

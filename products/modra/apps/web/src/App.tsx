@@ -407,6 +407,9 @@ export function App(){
   const [nativeBusy,setNativeBusy]=useState(false);
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
+  const [modelRead,setModelRead]=useState<{pending:boolean;saved:boolean;error?:string}|null>(null);
+  const [meshError,setMeshError]=useState<{message:string;revisionChanged:boolean}|null>(null);
+  const [listError,setListError]=useState('');
   const [inspectorOpen,setInspectorOpen]=useState(window.innerWidth>900);
   const [authRequired,setAuthRequired]=useState(false);
   const [authToken,setAuthToken]=useState('');
@@ -416,8 +419,13 @@ export function App(){
   const openGeneration=useRef(0);
   const current=useRef<Project|null>(null);
   const primaryRef=useRef<'v1'|'v2'>('v1');
-  current.current=project;
-  const displayProject=pendingPreview?.project??project;
+  const modelPending=useRef(false);
+  const writing=useRef(false);
+  const listGeneration=useRef(0);
+  const meshGeneration=useRef(0);
+  const headRevision=useRef(0);
+  const editDisabled=busy||modelRead!==null;
+  const displayProject=pendingPreview?.project??(primaryFormat==='v1'&&modelRead&&!current.current?null:project);
   const displayMesh=pendingPreview?.mesh??mesh;
   const selected=displayProject?.objects.find(o=>o.id===selectedId)??null;
   const usedTools=new Set(displayProject?.objects.flatMap(o=>o.modifiers?.map(m=>m.toolId)??[])??[]);
@@ -452,7 +460,17 @@ export function App(){
     return()=>window.removeEventListener('resize',resize);
   },[]);
 
-  const reloadList=useCallback(async()=>setProjects(await api.list()),[]);
+  const reloadList=useCallback(async()=>{
+    const generation=++listGeneration.current;
+    try{
+      const items=await api.list();
+      if(listGeneration.current!==generation)return;
+      setProjects(items);setListError('');
+      return items;
+    }catch(error){
+      if(listGeneration.current===generation)setListError((error as Error).message);
+    }
+  },[]);
   // One revision-bound snapshot replaces the previous multi-endpoint assembly.
   // A 409 means the caller's revision is stale, so the read is retried on the
   // authoritative head instead of stitching another endpoint's version.
@@ -471,29 +489,28 @@ export function App(){
   // snapshot revision are all still the same.
   const meshRevision=useRef<number|null>(null);
   const loadMesh=useCallback((id:string,revision:number,generation:number)=>{
+    const request=++meshGeneration.current;
+    const isCurrent=()=>active.current===id&&openGeneration.current===generation&&
+      meshGeneration.current===request&&primaryRef.current==='v1'&&current.current?.revision===revision;
     void api.mesh(id,revision).then(result=>{
-      if(active.current!==id||openGeneration.current!==generation)return;
-      if(current.current?.id!==id||current.current.revision!==revision)return;
+      if(!isCurrent())return;
       meshRevision.current=revision;
-      setMesh(result);
+      setMesh(result);setMeshError(null);
     }).catch(error=>{
-      if(active.current!==id||openGeneration.current!==generation)return;
-      // A concurrent write moved the head. `meshRevision` stays where it was,
-      // so the workbench never treats a mesh from another revision as current;
-      // the SSE stream or the next read binds the workbench to the new one.
-      if(current.current?.id!==id||current.current.revision!==revision)return;
-      if(!(error instanceof RevisionChangedError))setError((error as Error).message);
+      if(isCurrent())setMeshError({message:(error as Error).message,revisionChanged:error instanceof RevisionChangedError});
     });
   },[]);
   const applyWorkbench=useCallback((snapshot:WorkbenchSnapshot,generation:number,resetSelection:boolean)=>{
     const id=snapshot.projectId;
     if(active.current!==id||openGeneration.current!==generation)return false;
     const previousFormat=primaryRef.current;
+    if(previousFormat===snapshot.format&&snapshot.revision<headRevision.current)return false;
+    headRevision.current=snapshot.revision;
     setPrimaryFormat(snapshot.format);primaryRef.current=snapshot.format;
     if(resetSelection||previousFormat!==snapshot.format)setNativeWorkbenchOpen(false);
     setProject(snapshot.project);current.current=snapshot.project;
     rememberOpenedProject(id);
-    setError('');
+    setMeshError(null);
     if(snapshot.format==='v2'){
       // The native workbench owns its own revision-bound reads (render plan,
       // scene hierarchy, history); no legacy projection is read or reused.
@@ -519,29 +536,64 @@ export function App(){
     }
     return true;
   },[loadMesh]);
-  const openProject=useCallback(async(id:string,resetSelection=true)=>{
+  const openProject=useCallback(async(id:string,resetSelection=true,revision?:number,saved=false)=>{
     const switching=active.current!==id;
     active.current=id;
     const generation=++openGeneration.current;
+    const isCurrent=()=>active.current===id&&openGeneration.current===generation;
+    modelPending.current=true;
+    setModelRead(previous=>({pending:true,saved:saved||(!switching&&Boolean(previous?.saved))}));
     if(switching){
-      // Do not leave the previous project's editor editable while the next
-      // project's snapshot is still being resolved.
+      headRevision.current=saved?revision??0:0;
       setLoading(true);
       setProject(null);current.current=null;
-      setMesh(null);meshRevision.current=null;setNativeWorkbenchOpen(false);
+      setMesh(null);meshRevision.current=null;setMeshError(null);setNativeWorkbenchOpen(false);
+      setPendingPreview(null);setGhostMesh(null);
     }
-    setQualityOpen(false);setGeometryStatus(null);
-    setPendingPreview(null);
-    setGhostMesh(null);
-    if(resetSelection){setProjectMenuOpen(false);setExportOpen(false);}
+    if(resetSelection){setProjectMenuOpen(false);setExportOpen(false);setQualityOpen(false);}
     try{
-      const snapshot=await readSnapshot(id);
-      // A superseded open (newer generation or another project) is not an error.
-      applyWorkbench(snapshot,generation,resetSelection);
+      const snapshot=await readSnapshot(id,revision);
+      if(!isCurrent())return;
+      if(!applyWorkbench(snapshot,generation,resetSelection))
+        throw new Error('读取的模型版本早于已确认的版本');
+      modelPending.current=false;
+      setModelRead(null);
+      setPendingPreview(previous=>previous&&(snapshot.format!=='v1'||
+        previous.baseRevision!==snapshot.revision)?null:previous);
+    }catch(error){
+      if(!isCurrent())return;
+      if((error as Error).message==='需要认证')setAuthRequired(true);
+      else setModelRead(previous=>({pending:false,saved:Boolean(previous?.saved),error:(error as Error).message}));
     }finally{
-      if(active.current===id&&openGeneration.current===generation)setLoading(false);
+      if(isCurrent())setLoading(false);
     }
   },[applyWorkbench,readSnapshot]);
+  const refreshProject=useCallback((id:string,resetSelection=false,revision?:number,saved=false)=>{
+    void openProject(id,resetSelection,revision,saved);
+    void reloadList();
+  },[openProject,reloadList]);
+  const primaryChanged=(id:string,head:{format:'v1'|'v2';revision:number})=>{
+    if(active.current!==id)return;
+    const changed=primaryRef.current!==head.format;
+    headRevision.current=changed?head.revision:Math.max(head.revision,headRevision.current);
+    primaryRef.current=head.format;setPrimaryFormat(head.format);
+    setPendingPreview(null);setNativeWorkbenchOpen(false);
+    if(changed){
+      current.current=null;
+      setMesh(null);meshRevision.current=null;setMeshError(null);
+      setVersions([]);setFeatureGraph(null);setGeometryStatus(null);setQualityOpen(false);
+    }
+    refreshProject(id,changed,headRevision.current,true);
+  };
+  const nativeCommitted=(id:string,revision:number,name:string)=>{
+    if(active.current!==id||primaryRef.current!=='v2'||revision<headRevision.current)return;
+    headRevision.current=revision;
+    if(current.current){
+      const next={...current.current,revision,name};
+      current.current=next;setProject(next);
+    }
+    void reloadList();
+  };
   useEffect(()=>{
     let cancelled=false;
     (async()=>{
@@ -558,7 +610,7 @@ export function App(){
       }}
       finally{if(!cancelled)setLoading(false);}
     })();
-    return()=>{cancelled=true;active.current=null;openGeneration.current++;};
+    return()=>{cancelled=true;active.current=null;openGeneration.current++;listGeneration.current++;};
   },[openProject]);
 
   useEffect(()=>{
@@ -568,12 +620,12 @@ export function App(){
     events.addEventListener('revision',(event)=>{
       const data=JSON.parse((event as MessageEvent).data) as {revision:number;format?:'v1'|'v2'};
       if((data.format&&data.format!==primaryRef.current||
-        data.revision>(current.current?.revision??0))&&active.current===id){
-        void openProject(id,false).then(reloadList).catch(e=>setError((e as Error).message));
+        data.revision>headRevision.current)&&active.current===id){
+        refreshProject(id);
       }
     });
     return()=>events.close();
-  },[project?.id,openProject,reloadList]);
+  },[project?.id,refreshProject]);
   useEffect(()=>{
     if(!displayProject||!selectedId||!usedTools.has(selectedId)){
       setGhostMesh(null);return;
@@ -592,61 +644,57 @@ export function App(){
     return()=>{valid=false;};
   },[project?.id,project?.revision,selectedId,pendingPreview?.previewId]);
 
-  const command=useCallback(async(commands:ModelCommand[])=>{
-    const item=current.current;
-    if(!item||busy||pendingPreview)return false;
-    if(primaryRef.current==='v2'){
-      setError('当前项目已启用 v2 主格式，请在共享实例工作台编辑');return false;
-    }
-    const generation=openGeneration.current;
+  const writeLegacy=useCallback(async(item:Project,write:()=>Promise<Project>,{
+    resetSelection=false,previewId
+  }:{resetSelection?:boolean;previewId?:string}={})=>{
+    writing.current=true;
     setBusy(true);setError('');
     try{
-      const next=await api.commit(item.id,item.revision,commands);
-      // The commit advances the authoritative revision; the same snapshot
-      // boundary refreshes every projection for that single revision.
-      const snapshot=await readSnapshot(item.id,next.revision);
-      if(active.current===item.id)applyWorkbench(snapshot,generation,false);
-      await reloadList();
+      const next=await write();
+      if(active.current!==item.id||primaryRef.current!=='v1')return false;
+      if(previewId)setPendingPreview(previous=>previous?.previewId===previewId?null:previous);
+      if(next.revision>=headRevision.current){
+        headRevision.current=next.revision;
+        current.current=next;setProject(next);
+        if(resetSelection){
+          setSelectedId(next.objects[0]?.id??null);setSelectedComponent(null);setSelectedFloor(null);
+        }
+      }
+      refreshProject(item.id,resetSelection,headRevision.current,true);
       return true;
-    }catch(e){
-      setError((e as Error).message);
-      if(e instanceof RevisionChangedError||(e as Error).message.includes('版本'))
-        void openProject(item.id,false);
+    }catch(error){
+      if(active.current!==item.id)return false;
+      setError((error as Error).message);
+      if(error instanceof RevisionChangedError||(error as Error).message.includes('版本')){
+        if(previewId)setPendingPreview(previous=>previous?.previewId===previewId?null:previous);
+        refreshProject(item.id);
+      }
       return false;
-    }finally{setBusy(false);}
-  },[applyWorkbench,busy,openProject,readSnapshot,reloadList,pendingPreview]);
+    }finally{writing.current=false;setBusy(false);}
+  },[refreshProject]);
+  const command=useCallback(async(commands:ModelCommand[])=>{
+    const item=current.current;
+    if(!item||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return false;
+    return writeLegacy(item,()=>api.commit(item.id,item.revision,commands));
+  },[pendingPreview,writeLegacy]);
   const previewBoolean=async(commands:ModelCommand[])=>{
-    if(!project||busy||pendingPreview||primaryRef.current==='v2')return;
+    if(!project||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return;
+    writing.current=true;
     setBusy(true);setError('');
     try{
       const preview=await api.preview(project.id,project.revision,commands);
+      if(active.current!==project.id||current.current?.revision!==preview.baseRevision||primaryRef.current!=='v1')return;
       setPendingPreview(preview);
       setBooleanOpen(false);
       const target=commands.find(c=>c.op==='add_boolean');
       if(target&&target.op==='add_boolean')chooseObject(target.targetId);
     }catch(error){setError((error as Error).message);}
-    finally{setBusy(false);}
+    finally{writing.current=false;setBusy(false);}
   };
   const confirmPreview=async()=>{
-    if(!project||!pendingPreview||busy||primaryRef.current==='v2')return;
-    const generation=openGeneration.current;
-    setBusy(true);setError('');
-    try{
-      const next=await api.commitPreview(project.id,pendingPreview.baseRevision,pendingPreview.previewId);
-      // Confirming the preview is a commit: refresh through the same one
-      // revision-bound snapshot used everywhere else.
-      const snapshot=await readSnapshot(next.id,next.revision);
-      if(active.current===next.id){
-        setPendingPreview(null);
-        applyWorkbench(snapshot,generation,false);
-      }
-      await reloadList();
-    }catch(error){
-      setError((error as Error).message);
-      void api.cancelPreview(project.id,pendingPreview.previewId).catch(()=>{});
-      setPendingPreview(null);
-      await openProject(project.id,false).catch(()=>{});
-    }finally{setBusy(false);}
+    if(!project||!pendingPreview||writing.current||modelPending.current||primaryRef.current!=='v1')return;
+    await writeLegacy(project,()=>api.commitPreview(project.id,pendingPreview.baseRevision,pendingPreview.previewId),
+      {previewId:pendingPreview.previewId});
   };
   const cancelPreview=()=>{
     if(pendingPreview&&project){
@@ -691,48 +739,46 @@ export function App(){
       if(ok)chooseObject(null);
     });
   };
-  const create=async()=>{
-    setBusy(true);
+  const create=async(name='未命名项目')=>{
+    if(writing.current)return;
+    writing.current=true;
+    setBusy(true);setError('');
     try{
-      const next=await api.create('未命名项目');
-      await reloadList();await openProject(next.id);setPanel('objects');
+      const next=await api.create(name);
+      setProjects(previous=>[...previous,next]);
+      refreshProject(next.id,true,next.revision,true);
+      primaryRef.current='v1';setPrimaryFormat('v1');
+      current.current=next;setProject(next);setPanel('objects');
     }catch(e){setError((e as Error).message);}
-    finally{setBusy(false);}
+    finally{writing.current=false;setBusy(false);}
   };
   const removeProject=async()=>{
-    if(!project||busy||!window.confirm(`确定删除“${project.name}”及其全部历史版本？此操作无法撤销。`))return;
-    setBusy(true);
+    if(!project||writing.current||nativeBusy||!window.confirm(`确定删除“${project.name}”及其全部历史版本？此操作无法撤销。`))return;
+    writing.current=true;
+    setBusy(true);setError('');
     try{
       await api.remove(project.id);
-      let items=await api.list();
-      if(!items.length){await api.create('我的第一个模型');items=await api.list();}
-      setProjects(items);
-      await openProject(items[0].id);
-      setProjectMenuOpen(false);
+      active.current=null;openGeneration.current++;
+      current.current=null;setProject(null);setProjectMenuOpen(false);setNativeWorkbenchOpen(false);
+      setModelRead(null);setMesh(null);setMeshError(null);meshRevision.current=null;
+      setPendingPreview(null);setGhostMesh(null);setFeatureGraph(null);setVersions([]);setGeometryStatus(null);
+      setProjects(previous=>previous.filter(item=>item.id!==project.id));
+      const items=await reloadList();
+      if(items?.length)void openProject(items[0].id);
+      else if(items){writing.current=false;await create('我的第一个模型');}
     }catch(e){setError((e as Error).message);}
-    finally{setBusy(false);}
+    finally{writing.current=false;setBusy(false);}
   };
   const restore=async(targetRevision:number)=>{
-    if(!project||busy||primaryRef.current==='v2'||targetRevision===project.revision)return;
-    setBusy(true);
-    try{
-      await api.restore(project.id,project.revision,targetRevision);
-      await openProject(project.id);await reloadList();
-    }catch(e){setError((e as Error).message);}
-    finally{setBusy(false);}
+    const item=current.current;
+    if(!item||writing.current||modelPending.current||primaryRef.current!=='v1'||targetRevision===item.revision)return;
+    await writeLegacy(item,()=>api.restore(item.id,item.revision,targetRevision),{resetSelection:true});
   };
   const travel=useCallback(async(direction:'undo'|'redo')=>{
     const item=current.current;
-    if(!item||busy||pendingPreview||primaryRef.current==='v2')return;
-    setBusy(true);setError('');
-    try{
-      const next=await api[direction](item.id,item.revision);
-      current.current=next;
-      await openProject(item.id,false);
-      await reloadList();
-    }catch(e){setError((e as Error).message);}
-    finally{setBusy(false);}
-  },[busy,pendingPreview,openProject,reloadList]);
+    if(!item||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return;
+    await writeLegacy(item,()=>api[direction](item.id,item.revision));
+  },[pendingPreview,writeLegacy]);
   useEffect(()=>{
     const keydown=(event:KeyboardEvent)=>{
       if(primaryRef.current==='v2'||nativeWorkbenchOpen)return;
@@ -772,9 +818,9 @@ export function App(){
             onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();if(e.key==='Escape'){setEditingName(false);}}}
             onBlur={e=>{const name=e.currentTarget.value.trim();setEditingName(false);
               if(name&&name!==project.name)void command([{op:'rename_project',name}]);}}/>
-          :<button className="project-name-button" title="重命名项目"
+          :<button className="project-name-button" title="重命名项目" disabled={editDisabled||!project}
             onClick={()=>setEditingName(true)}>
-            <span className="crumb-truncate">{project?.name??'项目'}</span><Pencil size={12}/>
+            <span className="crumb-truncate">{displayProject?.name??'项目'}</span><Pencil size={12}/>
           </button>}
         <ChevronRight size={14} className="subtle"/>
         <span className="breadcrumb-current">{primaryFormat==='v2'?'原生建模':'编辑器'}</span>
@@ -829,7 +875,7 @@ export function App(){
           </div>
         </>:<>
         <span className="save-state"><span className={`status-dot ${busy?'processing':''}`}/>
-          {busy?'正在计算':pendingPreview?'待确认预览':'已保存'}
+          {busy?'正在计算':pendingPreview?'待确认预览':project?'已保存':'未打开项目'}
         </span>
         <div className="menu-anchor">
           <button type="button" className="quality-trigger" aria-expanded={qualityOpen}
@@ -875,17 +921,17 @@ export function App(){
           </div>}
         </div>
         <IconButton label="撤销 (⌘Z)" onClick={()=>void travel('undo')}
-          disabled={busy||Boolean(pendingPreview)||!project||(
+          disabled={editDisabled||Boolean(pendingPreview)||!project||(
             project.undoStack?project.undoStack.length===0:project.revision<=1)}>
           <RotateCcw size={16}/>
         </IconButton>
         <IconButton label="重做 (⌘⇧Z)" onClick={()=>void travel('redo')}
-          disabled={busy||Boolean(pendingPreview)||!project?.redoStack?.length}>
+          disabled={editDisabled||Boolean(pendingPreview)||!project?.redoStack?.length}>
           <RefreshCcw size={16}/>
         </IconButton>
         <div className="header-divider"/>
         <button type="button" className="quality-trigger"
-          onClick={()=>setNativeWorkbenchOpen(true)} disabled={!project||busy||Boolean(pendingPreview)}>
+          onClick={()=>setNativeWorkbenchOpen(true)} disabled={!project||editDisabled||Boolean(pendingPreview)}>
           <Link2 size={16}/>共享实例
         </button>
         <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}><Code2 size={18}/></IconButton>
@@ -902,13 +948,35 @@ export function App(){
         </>}
       </div>
     </header>
+    {modelRead?.saved&&modelRead.pending&&<div className="projection-status" role="status">已保存 · 正在更新模型…</div>}
+    {modelRead?.error&&<div className="projection-status native-error" role="alert">
+      <span>{modelRead.saved?'已保存，':''}模型刷新失败：{modelRead.error}</span>
+      <button type="button" onClick={()=>active.current&&void openProject(active.current,!current.current)}>重试模型刷新</button>
+    </div>}
+    {meshError&&<div className="projection-status native-error" role="alert">
+      <span>视口网格刷新失败：{meshError.message}{meshRevision.current!==null?`（当前显示 v${meshRevision.current}）`:''}</span>
+      <button type="button" disabled={modelRead!==null} onClick={()=>{
+        if(!project)return;
+        if(meshError.revisionChanged)void openProject(project.id,false);
+        else loadMesh(project.id,project.revision,openGeneration.current);
+      }}>重试网格刷新</button>
+    </div>}
+    {listError&&<div className="projection-status native-error" role="alert">
+      <span>项目列表刷新失败：{listError}</span>
+      <button type="button" onClick={()=>void reloadList().then(items=>{
+        if(active.current===null&&items){
+          if(items.length)void openProject(items[0].id);
+          else void create('我的第一个模型');
+        }
+      })}>重试列表刷新</button>
+    </div>}
     {loading?<div className="workspace-loading" role="status" aria-live="polite">
       正在打开建模项目…
     </div>:primaryFormat==='v2'&&project?
       <NativeInstancesWorkbench key={project.id} projectId={project.id}
         presentation="workspace" onBusyChange={setNativeBusy}
-        onPrimaryChanged={()=>void openProject(project.id,false).then(reloadList)
-          .catch(e=>setError((e as Error).message))}/>:
+        onCommitted={(revision,name)=>nativeCommitted(project.id,revision,name)}
+        onPrimaryChanged={head=>primaryChanged(project.id,head)}/>:
     <div className="workspace">
       <aside className="left-panel">
         <div className="project-switcher">
@@ -920,7 +988,7 @@ export function App(){
           <IconButton label="新建项目" onClick={()=>void create()} disabled={busy||Boolean(pendingPreview)}><Plus size={17}/></IconButton>
           <IconButton label="项目操作" onClick={()=>setProjectMenuOpen(v=>!v)}><MoreHorizontal size={17}/></IconButton>
           {projectMenuOpen&&<div className="project-menu">
-            <button onClick={()=>{setProjectMenuOpen(false);setEditingName(true);}}>
+            <button disabled={editDisabled||!project} onClick={()=>{setProjectMenuOpen(false);setEditingName(true);}}>
               <Pencil size={15}/>重命名</button>
             <button className="destructive" onClick={()=>void removeProject()}><Trash2 size={15}/>删除项目</button>
           </div>}
@@ -932,13 +1000,13 @@ export function App(){
         </div>
         {panel==='objects'?<div className="tree-content">
           <div className="tree-heading"><span>场景集合</span>
-            <button className="tree-group-action" type="button" disabled={busy||Boolean(pendingPreview)}
+            <button className="tree-group-action" type="button" disabled={editDisabled||Boolean(pendingPreview)}
               onClick={()=>setGroupOpen(true)}><Layers3 size={14}/>分组 ({displayProject?.groups?.length??0})</button>
             <span>{displayProject?.objects.length??0}</span>
           </div>
           {displayProject&&<div className="brep-shell-sidebar">
             <button type="button" onClick={()=>setShellOpen(true)}
-              disabled={busy||Boolean(pendingPreview)}>
+              disabled={editDisabled||Boolean(pendingPreview)}>
               <Layers3 size={14}/>B-rep 壳体
               <span>{displayProject.brepShells?.length??0}</span>
               <Plus size={13}/>
@@ -953,7 +1021,7 @@ export function App(){
                 </button>
                 <IconButton label={object.visible?'隐藏对象':'显示对象'} onClick={()=>
                   void command([{op:'update',id:object.id,patch:{visible:!object.visible}}])}
-                  disabled={busy||Boolean(pendingPreview)}>
+                  disabled={editDisabled||Boolean(pendingPreview)}>
                   {object.visible?<Eye size={14}/>:<EyeOff size={14}/>}
                 </IconButton>
               </div>
@@ -986,7 +1054,7 @@ export function App(){
                       <span>{towerLayerNames[key]}{key==='floors'?` (${object.tower?.floorCount??72})`:''}</span>
                     </button>
                     <IconButton label={`${style.visible?'隐藏':'显示'}${towerLayerNames[key]}`}
-                      disabled={busy||Boolean(pendingPreview)}
+                      disabled={editDisabled||Boolean(pendingPreview)}
                       onClick={()=>void command([{op:'update',id:object.id,patch:{
                         towerLayers:{...object.towerLayers,[key]:{...style,visible:!style.visible}}
                       }}])}>
@@ -1005,7 +1073,7 @@ export function App(){
                           <span className="tower-floor-mark">F{floor}</span>
                           <span>{Object.keys(override).length?'自定义楼层':'楼层板'}</span>
                         </button>
-                        <IconButton label={`${visible?'隐藏':'显示'} F${floor} 楼层`} disabled={busy||Boolean(pendingPreview)}
+                        <IconButton label={`${visible?'隐藏':'显示'} F${floor} 楼层`} disabled={editDisabled||Boolean(pendingPreview)}
                           onClick={()=>void command([{op:'update',id:object.id,patch:{
                             towerFloorOverrides:{...object.towerFloorOverrides,
                               [String(floor)]:{...override,visible:!visible}}
@@ -1042,20 +1110,20 @@ export function App(){
             {project&&<a className="icon-button" download title={`导出 v${v.revision} GLB`} aria-label={`导出 v${v.revision} GLB`}
               href={versionExportPath(project.id,v.revision,'glb',{source:'v1'})}><Download size={15}/></a>}
             {project&&<VersionReviewButton key={project.id} projectId={project.id} store={{source:'v1'}} revision={v.revision} head={project.revision}/>}
-            {v.revision!==project?.revision&&<IconButton label={`恢复到 v${v.revision}`} onClick={()=>void restore(v.revision)} disabled={busy}><RotateCcw size={15}/></IconButton>}
+            {v.revision!==project?.revision&&<IconButton label={`恢复到 v${v.revision}`} onClick={()=>void restore(v.revision)} disabled={editDisabled}><RotateCcw size={15}/></IconButton>}
           </div>)}
         </div>}
         <div className="sidebar-bottom">
-          <button className="add-main" onClick={()=>setAddOpen(!addOpen)} disabled={busy||Boolean(pendingPreview)}>
+          <button className="add-main" onClick={()=>setAddOpen(!addOpen)} disabled={editDisabled||Boolean(pendingPreview)}>
             <Plus size={17}/>添加几何体<ChevronDown size={15}/>
           </button>
           {addOpen&&<div className="add-menu">
             <div className="add-menu-title">基础几何</div>
             {kinds.filter(([kind])=>['box','cylinder','cone','sphere','tube','torus'].includes(kind)).map(([kind,label])=>
-              <button key={kind} onClick={()=>add(kind)}><Box size={16}/>{label}</button>)}
+              <button key={kind} disabled={editDisabled} onClick={()=>add(kind)}><Box size={16}/>{label}</button>)}
             <div className="add-menu-title add-menu-divider">曲线与成型</div>
             {kinds.filter(([kind])=>['polyline','spline','nurbsCurve','nurbsSurface','profile','extrusion','revolve','loft','sweep'].includes(kind)).map(([kind,label])=>
-              <button key={kind} onClick={()=>add(kind)}><Shapes size={16}/>{label}</button>)}
+              <button key={kind} disabled={editDisabled} onClick={()=>add(kind)}><Shapes size={16}/>{label}</button>)}
             <div className="add-menu-title add-menu-divider">建筑模板</div>
             {towerTemplates.map(template=><button type="button" className="tower-template-option"
               key={template.id} onClick={()=>addTemplate(template.id)}>
@@ -1071,16 +1139,16 @@ export function App(){
           <span className="toolbar-separator"/>
           <IconButton label="重新加载模型" onClick={()=>project&&void openProject(project.id,false)}><RefreshCcw size={16}/></IconButton>
           <IconButton label="布尔运算" onClick={()=>setBooleanOpen(true)}
-            disabled={!booleanTarget||['latticeTower','nurbsCurve','nurbsSurface'].includes(booleanTarget.kind)||busy||Boolean(pendingPreview)}><Scissors size={17}/></IconButton>
+            disabled={!booleanTarget||['latticeTower','nurbsCurve','nurbsSurface'].includes(booleanTarget.kind)||editDisabled||Boolean(pendingPreview)}><Scissors size={17}/></IconButton>
           <IconButton label="阵列复制" onClick={()=>setArrayOpen(true)}
-            disabled={!selected||busy||Boolean(pendingPreview)}><Layers3 size={17}/></IconButton>
+            disabled={!selected||editDisabled||Boolean(pendingPreview)}><Layers3 size={17}/></IconButton>
           <IconButton label="聚焦整个模型 (F)" onClick={()=>setFitToken(n=>n+1)}><Scan size={17}/></IconButton>
           <IconButton label="移动选中对象 (G)" onClick={()=>setGizmoMode(v=>v==='translate'?null:'translate')}
-            className={gizmoMode==='translate'?'tool-active':''} disabled={!selectedId||busy||Boolean(pendingPreview)}><Move3D size={17}/></IconButton>
+            className={gizmoMode==='translate'?'tool-active':''} disabled={!selectedId||editDisabled||Boolean(pendingPreview)}><Move3D size={17}/></IconButton>
           <IconButton label="旋转选中对象 (R)" onClick={()=>setGizmoMode(v=>v==='rotate'?null:'rotate')}
-            className={gizmoMode==='rotate'?'tool-active':''} disabled={!selectedId||busy||Boolean(pendingPreview)||Boolean(selected?.modifiers?.length)}><Rotate3D size={17}/></IconButton>
+            className={gizmoMode==='rotate'?'tool-active':''} disabled={!selectedId||editDisabled||Boolean(pendingPreview)||Boolean(selected?.modifiers?.length)}><Rotate3D size={17}/></IconButton>
           <IconButton label="缩放选中对象 (S)" onClick={()=>setGizmoMode(v=>v==='scale'?null:'scale')}
-            className={gizmoMode==='scale'?'tool-active':''} disabled={!selectedId||busy||Boolean(pendingPreview)||Boolean(selected?.modifiers?.length)}><Scaling size={17}/></IconButton>
+            className={gizmoMode==='scale'?'tool-active':''} disabled={!selectedId||editDisabled||Boolean(pendingPreview)||Boolean(selected?.modifiers?.length)}><Scaling size={17}/></IconButton>
           <div className="mobile-inspector-toggle"><IconButton label={inspectorOpen?'收起属性':'打开属性'} onClick={()=>setInspectorOpen(v=>!v)}><Settings2 size={17}/></IconButton></div>
           <div className="toolbar-spacer"/>
           <span className="toolbar-hint">左键选择 · 拖拽旋转 · 滚轮缩放</span>
@@ -1089,20 +1157,20 @@ export function App(){
           <Suspense fallback={<div className="overlay-message">正在加载三维视口…</div>}>
             <Viewport mesh={displayMesh} ghostMesh={ghostMesh} objects={displayProject?.objects??[]}
               selectedId={selectedId} selectedComponent={selectedComponent} selectedFloor={selectedFloor}
-              mode={!busy&&!pendingPreview?gizmoMode:null}
+              mode={!editDisabled&&!pendingPreview?gizmoMode:null}
               projectId={displayProject?.id??''} fitToken={fitToken}
               onSelect={chooseObject} onTransform={(id,patch)=>void command([{op:'update',id,patch}])}/>
           </Suspense>
           {pendingPreview&&<div className="preview-actions">
             <div className="preview-label">预览变更 · 未保存</div>
             <button type="button" className="secondary-action" onClick={cancelPreview} disabled={busy}>取消</button>
-            <button type="button" className="primary-button" onClick={()=>void confirmPreview()} disabled={busy}>
+            <button type="button" className="primary-button" onClick={()=>void confirmPreview()} disabled={editDisabled}>
               <Check size={16}/>{busy?'提交中…':'应用变更'}
             </button>
           </div>}
           {!loading&&!project&&<div className="overlay-message"><strong>无法加载工作空间</strong><button onClick={()=>window.location.reload()}>重新连接</button></div>}
           {loading&&<div className="overlay-message">正在加载项目…</div>}
-          {!loading&&project?.objects.length===0&&<div className="empty-model"><FileBox size={34}/><strong>空场景</strong><button onClick={()=>add('box')}>添加立方体</button></div>}
+          {!loading&&displayProject?.objects.length===0&&<div className="empty-model"><FileBox size={34}/><strong>空场景</strong><button disabled={editDisabled} onClick={()=>add('box')}>添加立方体</button></div>}
           <div className="viewport-badge">WORLD · mm</div>
         </div>
         <div className="stage-status">
@@ -1116,7 +1184,7 @@ export function App(){
         <div className="inspector-close"><IconButton label="收起属性面板" onClick={()=>setInspectorOpen(false)}><X size={17}/></IconButton></div>
         <Inspector project={displayProject} object={selected} revision={project?.revision??0}
           selectedComponent={selectedComponent} selectedFloor={selectedFloor}
-          disabled={busy||Boolean(pendingPreview)}
+          disabled={editDisabled||Boolean(pendingPreview)}
           onUpdate={update} onDuplicate={duplicate} onRemove={remove}
           onSelectObject={chooseObject} onSelectComponent={key=>selected&&chooseObject(selected.id,key)}
           onSelectFloor={floor=>selected&&chooseObject(selected.id,'floors',floor)}
@@ -1128,14 +1196,13 @@ export function App(){
       <IconButton label="关闭错误" onClick={()=>setError('')}><X size={16}/></IconButton></div>}
     {nativeWorkbenchOpen&&primaryFormat==='v1'&&project&&<NativeInstancesWorkbench key={project.id}
       projectId={project.id} onClose={()=>setNativeWorkbenchOpen(false)}
-      onPrimaryChanged={()=>void openProject(project.id,false).then(reloadList)
-        .catch(e=>setError((e as Error).message))}/>}
+      onPrimaryChanged={head=>primaryChanged(project.id,head)}/>}
     {booleanOpen&&project&&booleanTarget&&<BooleanDialog project={project} target={booleanTarget}
-      onClose={()=>setBooleanOpen(false)} onPreview={previewBoolean} loading={busy}/>}
-    {arrayOpen&&selected&&<ArrayDialog object={selected} loading={busy} onClose={()=>setArrayOpen(false)}
+      onClose={()=>setBooleanOpen(false)} onPreview={previewBoolean} loading={editDisabled}/>}
+    {arrayOpen&&selected&&<ArrayDialog object={selected} loading={editDisabled} onClose={()=>setArrayOpen(false)}
       onApply={(count,offset)=>void command([{op:'array',id:selected.id,count,offset}])
         .then(ok=>{if(ok)setArrayOpen(false);})}/>}
-    {groupOpen&&project&&<GroupDialog project={project} loading={busy}
+    {groupOpen&&project&&<GroupDialog project={project} loading={editDisabled}
       onClose={()=>setGroupOpen(false)}
       onCreate={(name,objectIds)=>void command([{op:'group_create',id:crypto.randomUUID(),name,objectIds}])
         .then(ok=>{if(ok)setGroupOpen(false);})}
@@ -1144,7 +1211,7 @@ export function App(){
       onRemove={id=>void command([{op:'group_remove',id}])
         .then(ok=>{if(ok)setGroupOpen(false);})}/>}
     {shellOpen&&project&&<BrepShellDialog project={project}
-      busy={busy} onClose={()=>setShellOpen(false)} onCommands={command}
+      busy={editDisabled} onClose={()=>setShellOpen(false)} onCommands={command}
       onSelectObject={id=>{chooseObject(id);setShellOpen(false);}}/>}
     {mcpOpen&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setMcpOpen(false);}}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="MCP 连接">
