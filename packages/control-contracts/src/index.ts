@@ -1,6 +1,32 @@
 export const controlProducts=['modra','cesium','openlayers'] as const;
 export type ControlProduct=typeof controlProducts[number];
 export type MapProduct=Exclude<ControlProduct,'modra'>;
+export const isControlProduct = (value:unknown):value is ControlProduct => controlProducts.some(product => product === value)
+export const isMapProduct = (value:unknown):value is MapProduct => isControlProduct(value) && value !== 'modra'
+export const isControlUuid = (value:unknown):value is string => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value)
+export const isControlKey = (value:unknown):boolean => typeof value === 'string' && value.startsWith('mcpctl_')
+export const hasControlKeyPrefix = (value:unknown,product:ControlProduct):value is string =>
+  typeof value === 'string' && (isControlKey(value) || (product === 'modra' && value.startsWith('modra_sk_')))
+
+/** The current control plane always returns the credential generation as well as its space. */
+export type ControlGrant = {spaceId:string;keyId:string}
+/** Original map authorities only returned spaceId. Absence is distinct from a malformed ID. */
+export type ControlGrantReply = {spaceId:string;keyId?:string}
+export type ControlIntrospection = {active:boolean}
+export type HeartbeatAcknowledgement = {ok:true}
+
+export function controlRecord(value:unknown):Record<string,unknown>|undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string,unknown> : undefined
+}
+
+export function readControlGrantReply(value:unknown):ControlGrantReply|undefined {
+  const reply=controlRecord(value)
+  if (!reply || !isControlUuid(reply.spaceId) || (reply.keyId !== undefined && !isControlUuid(reply.keyId))) return undefined
+  const spaceId=reply.spaceId.toLowerCase()
+  return reply.keyId === undefined ? {spaceId} : {spaceId,keyId:reply.keyId.toLowerCase()}
+}
+
+/** Compatibility contract of the standalone Modra monitor. */
 export type RuntimeSummary={
   product:ControlProduct;
   state:'reachable'|'unavailable'|'unconfigured';
@@ -9,12 +35,34 @@ export type RuntimeSummary={
   viewerReady:number|null;
 };
 
+export const runtimeCounterNames=['mcpSessions','viewerConnected','viewerReady','inFlightRequests'] as const
 /** null means the adapter does not observe this counter; zero is a real measurement. */
-export type RuntimeCounters = {
-  mcpSessions: number | null
-  viewerConnected: number | null
-  viewerReady: number | null
-  inFlightRequests: number | null
+export type RuntimeCounters = Record<typeof runtimeCounterNames[number], number|null>
+export type RuntimeHeartbeat = RuntimeCounters & {instanceId:string}
+export type RuntimeHeartbeatRequest = RuntimeHeartbeat & {product:ControlProduct}
+export type RuntimeInstanceObservation = RuntimeHeartbeat & {lastHeartbeatAt:string}
+export type RuntimeObservation = RuntimeCounters & {
+  product:ControlProduct
+  state:'reachable'|'unavailable'|'unconfigured'
+  lastHeartbeatAt:string|null
+  instances:RuntimeInstanceObservation[]
+}
+export type RuntimeMonitorOverview = {runtimes:RuntimeObservation[]}
+
+type HeartbeatValidation = {heartbeat:RuntimeHeartbeat} | {error:'instance'|'counter'|'readiness'}
+const heartbeatFields = new Set<string>(['product','instanceId',...runtimeCounterNames])
+export function readRuntimeHeartbeat(value:unknown):HeartbeatValidation {
+  const record=controlRecord(value)
+  if (!record || typeof record.instanceId !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(record.instanceId) ||
+    Object.keys(record).some(key => !heartbeatFields.has(key))) return {error:'instance'}
+  const counts={} as RuntimeCounters
+  for (const key of runtimeCounterNames) {
+    const count=record[key]
+    if (count !== null && !(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 && count <= 2_147_483_647)) return {error:'counter'}
+    counts[key]=count
+  }
+  if (counts.viewerConnected !== null && counts.viewerReady !== null && counts.viewerReady > counts.viewerConnected) return {error:'readiness'}
+  return {heartbeat:{instanceId:record.instanceId,...counts}}
 }
 
 /** Public, versioned configuration; node IDs are stable within one product only.
@@ -32,7 +80,6 @@ export type PublishedDefaultLayerTree = {revision:number;tree:DefaultLayerTree}
 export const MAX_DEFAULT_LAYER_BYTES = 128 * 1024
 export const MAX_DEFAULT_LAYER_NODES = 256
 export const MAX_DEFAULT_LAYER_DEPTH = 8
-export const isMapProduct = (v:unknown):v is MapProduct => v === 'openlayers' || v === 'cesium'
 
 function invalid(field:string):never { throw new Error('Invalid default layer tree: ' + field) }
 function object(x:unknown):Record<string,unknown> {

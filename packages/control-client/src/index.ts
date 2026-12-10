@@ -1,20 +1,20 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 
 import {
-  controlProducts, isMapProduct, MAX_DEFAULT_LAYER_BYTES, validateDefaultLayerTree,
-  type ControlProduct, type MapProduct, type PublishedDefaultLayerTree, type RuntimeCounters,
+  controlRecord, hasControlKeyPrefix, isControlProduct, isControlUuid, isMapProduct,
+  MAX_DEFAULT_LAYER_BYTES, readControlGrantReply, readRuntimeHeartbeat, runtimeCounterNames, validateDefaultLayerTree,
+  type ControlGrantReply, type ControlProduct, type MapProduct, type PublishedDefaultLayerTree, type RuntimeCounters,
+  type RuntimeHeartbeatRequest,
 } from '@mcp-suite/control-contracts'
+export { isControlKey } from '@mcp-suite/control-contracts'
 export interface ControlConfig { readonly url: string; readonly adapterToken: string }
 export class ControlError extends Error {
   readonly status: 400 | 401 | 403 | 404 | 503
   constructor(status: 400 | 401 | 403 | 404 | 503, message: string) { super(message); this.name = 'ControlError'; this.status = status }
 }
-const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 const asciiToken = /^[\x21-\x7e]+$/
 const validToken = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 4096 && asciiToken.test(value)
-const productOk = (p: string): p is ControlProduct => controlProducts.some(product => product === p)
-export const isControlKey = (token: unknown): boolean => typeof token === 'string' && token.startsWith('mcpctl_')
 // Read only the two configured values; no ambient credentials or default authority.
 export function readControlConfig(env: Readonly<Record<string,string | undefined>>): ControlConfig | null {
   const url = env.MCP_CONTROL_URL
@@ -54,7 +54,7 @@ async function readSmallJson(response: Response, maxResponse = 4096): Promise<un
 }
 
 async function post(config: ControlConfig | null, product: ControlProduct, operation: string, payload: object): Promise<unknown> {
-  if (!config || !productOk(product)) throw new ControlError(503, 'MCP control unavailable')
+  if (!config || !isControlProduct(product)) throw new ControlError(503, 'MCP control unavailable')
   try {
     const response = await fetch(config.url + '/api/control/v1/' + operation, {
       method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3000),
@@ -74,24 +74,22 @@ async function post(config: ControlConfig | null, product: ControlProduct, opera
 }
 
 function record(body: unknown): Record<string, unknown> {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new ControlError(503, 'Invalid control reply')
-  return body as Record<string, unknown>
+  const value = controlRecord(body)
+  if (!value) throw new ControlError(503, 'Invalid control reply')
+  return value
 }
 
-export async function authorizeControlKey(config: ControlConfig | null, product: ControlProduct, apiKey: string): Promise<{spaceId: string; keyId?: string}> {
-  if (!config || !productOk(product)) throw new ControlError(503, 'MCP control unavailable')
-  if (!validToken(apiKey) || (!isControlKey(apiKey) && !(product === 'modra' && apiKey.startsWith('modra_sk_'))))
+export async function authorizeControlKey(config: ControlConfig | null, product: ControlProduct, apiKey: string): Promise<ControlGrantReply> {
+  if (!config || !isControlProduct(product)) throw new ControlError(503, 'MCP control unavailable')
+  if (!validToken(apiKey) || !hasControlKeyPrefix(apiKey, product))
     throw new ControlError(401, 'Invalid MCP credential')
-  const body = record(await post(config, product, 'authorize', {apiKey}))
-  if (typeof body.spaceId !== 'string' || !UUID.test(body.spaceId) ||
-    (body.keyId !== undefined && (typeof body.keyId !== 'string' || !UUID.test(body.keyId))))
-    throw new ControlError(503, 'Invalid control reply')
-  const spaceId = body.spaceId.toLowerCase()
-  return typeof body.keyId === 'string' ? {spaceId, keyId: body.keyId.toLowerCase()} : {spaceId}
+  const grant = readControlGrantReply(await post(config, product, 'authorize', {apiKey}))
+  if (!grant) throw new ControlError(503, 'Invalid control reply')
+  return grant
 }
 
 export async function introspectControlKey(config: ControlConfig | null, product: ControlProduct, keyId: string, spaceId: string): Promise<boolean> {
-  if (!UUID.test(keyId) || !UUID.test(spaceId)) return false
+  if (!isControlUuid(keyId) || !isControlUuid(spaceId)) return false
   try {
     const reply = record(await post(config, product, 'introspect', {keyId, spaceId}))
     if (typeof reply.active !== 'boolean') throw new ControlError(503, 'Invalid control reply')
@@ -116,8 +114,11 @@ export function createRuntimeHeartbeat(
   let timer: ReturnType<typeof setTimeout> | undefined
   const tick = async () => {
     try {
-      const {mcpSessions, viewerConnected, viewerReady, inFlightRequests} = snapshot()
-      const reply = record(await post(config, product, 'heartbeat', {instanceId, mcpSessions, viewerConnected, viewerReady, inFlightRequests}))
+      const counters = snapshot()
+      const validated = readRuntimeHeartbeat({instanceId, ...Object.fromEntries(runtimeCounterNames.map(key => [key, counters[key]]))})
+      if ('error' in validated) throw new ControlError(503, 'Invalid heartbeat report')
+      const body: RuntimeHeartbeatRequest = {product, ...validated.heartbeat}
+      const reply = record(await post(config, product, 'heartbeat', body))
       if (reply.ok !== true) throw new ControlError(503, 'Invalid heartbeat reply')
     } catch (error) {
       if (!stopped && options.onError) {

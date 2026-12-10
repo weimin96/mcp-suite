@@ -4,16 +4,14 @@ export { VIEWER_REPLACED_CLOSE_CODE, shouldReconnectViewer } from './map-connect
 export { ControlError, readControlConfig, isAdapterAuthorized, isControlKey, authorizeControlKey } from '@mcp-suite/control-client'
 export type { ControlConfig } from '@mcp-suite/control-client'
 import { ControlError } from '@mcp-suite/control-client'
-import type { MapProduct } from '@mcp-suite/control-contracts'
+import { isControlUuid, isMapProduct, type MapProduct } from '@mcp-suite/control-contracts'
 export type { MapProduct } from '@mcp-suite/control-contracts'
-const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
-const productOk = (p: string) => p === 'cesium' || p === 'openlayers'
 export const isControlSessionId = (id: unknown): boolean => typeof id === 'string' && /^ctl-[0-9a-f]{40}$/.test(id)
 function equalSecret(a: string, b: string): boolean {
   return timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest())
 }
 export function scopedSessionId(product: MapProduct, spaceId: string, externalSession: string): string {
-  if (!productOk(product) || typeof spaceId !== 'string' || !UUID.test(spaceId)) throw new ControlError(503, 'Invalid authorized space')
+  if (!isMapProduct(product) || !isControlUuid(spaceId)) throw new ControlError(503, 'Invalid authorized space')
   if (typeof externalSession !== 'string' || !/^[A-Za-z0-9._:-]{1,256}$/.test(externalSession))
     throw new ControlError(400, 'Explicit valid session ID required')
   return 'ctl-' + createHash('sha256').update(JSON.stringify([product, spaceId.toLowerCase(), externalSession])).digest('hex').slice(0,40)
