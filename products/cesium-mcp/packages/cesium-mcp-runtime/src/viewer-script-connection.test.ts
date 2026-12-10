@@ -36,6 +36,7 @@ function evaluateConnection(origin: string, session: string, Socket: typeof WebS
     setStatus: vi.fn(),
     startDefaultCatalog: vi.fn(),
     resetCatalogRequest: vi.fn(),
+    unavailableCatalog: vi.fn(),
     handleCatalogReply: vi.fn(),
     actionLabel: (action: string) => action,
     isLayerMutationCommand: () => false,
@@ -82,6 +83,7 @@ function evaluateConnection(origin: string, session: string, Socket: typeof WebS
 class TestSocket {
   readyState = 1
   readonly sent: { id: string; method?: string; params?: { eventId: string }; result?: unknown }[] = []
+  onopen?: () => void
   onmessage?: (event: { data: string }) => void
   onclose?: (event: { code: number }) => void
 
@@ -111,6 +113,98 @@ function receiveSetView(socket: TestSocket, id: string) {
   socket.receive({ id, method: 'setView', params: { longitude: 114, latitude: 22 } })
   return drainMessages()
 }
+
+describe('embedded Viewer readiness', () => {
+  it('leaves an old Runtime unconfirmed after its restore ACK and ignores a stale readiness notification', async () => {
+    const { viewer, socket } = connectedFixture()
+    socket.onopen?.()
+    socket.receive({ id: 'legacy-restore', method: 'session.restoreState' })
+    await drainMessages()
+    expect(socket.sent).toEqual([{ id: 'legacy-restore', result: { success: true } }])
+    expect(viewer.setStatus).toHaveBeenLastCalledWith('socket-open')
+
+    socket.close()
+    socket.onclose?.({ code: 1006 })
+    expect(viewer.setStatus).toHaveBeenLastCalledWith('disconnected')
+    viewer.reconnect.addEventListener.mock.calls[0]![1]()
+    const replacement = viewer.ws as TestSocket
+    replacement.onopen?.()
+    const ready = { jsonrpc: '2.0', method: 'session.readiness', params: { phase: 'ready' } }
+    socket.receive(ready)
+    replacement.receive({ ...ready, id: 'unexpected-request' })
+    expect(viewer.setStatus).toHaveBeenLastCalledWith('socket-open')
+    replacement.receive(ready)
+    expect(viewer.setStatus).toHaveBeenLastCalledWith('ready')
+  })
+
+  it.each([[4001, 'replaced'], [1008, 'restricted']])('interprets close code %i without auto-reconnecting', (code, state) => {
+    const { viewer, socket } = connectedFixture()
+    socket.close()
+    socket.onclose?.({ code })
+    expect(viewer.setStatus).toHaveBeenLastCalledWith(state)
+    expect(viewer.unavailableCatalog).toHaveBeenCalledWith(true)
+    expect(viewer.reconnectTimer).toBeNull()
+  })
+
+  it('reports failed restore, reconnects, and waits for the final convergence ACK before ready', async () => {
+    const session = 'viewer-readiness'
+    const app = createRuntimeApp({ env: {} })
+    const listener = app.createHttpServer().listen(0, '127.0.0.1')
+    let viewer: ReturnType<typeof evaluateConnection> | undefined
+    let oldViewer: WebSocket | undefined
+    try {
+      await once(listener, 'listening')
+      const origin = 'http://127.0.0.1:' + (listener.address() as { port: number }).port
+      viewer = evaluateConnection(origin, session, WebSocket)
+      viewer.restoreMapSessionState.mockRejectedValueOnce(new Error('restore failed'))
+      viewer.connect()
+      await vi.waitFor(() => expect(viewer?.setStatus).toHaveBeenLastCalledWith('failed'))
+      expect(viewer.setStatus.mock.calls.map(([state]) => state)).toEqual(['connecting', 'socket-open', 'restoring', 'failed'])
+
+      let ackFirstRestore!: () => void
+      let ackReplay!: () => void
+      viewer.restoreMapSessionState.mockImplementationOnce(() => new Promise(resolve => {
+        ackFirstRestore = () => resolve({ success: true })
+      })).mockImplementationOnce(() => new Promise(resolve => {
+        ackReplay = () => resolve({ success: true })
+      }))
+      viewer.reconnect.addEventListener.mock.calls[0]![1]()
+      await vi.waitFor(() => expect(viewer?.restoreMapSessionState).toHaveBeenCalledTimes(2))
+      const socket = viewer.ws as WebSocket
+      const acknowledgment = once(socket, 'message')
+      socket.send(JSON.stringify({
+        jsonrpc: '2.0', id: 'during-restore', method: 'session.event',
+        params: { eventId: 'note-during-restore', type: 'note.submitted', payload: { text: 'while restoring' } },
+      }))
+      const [rawAck] = await acknowledgment
+      expect(JSON.parse(rawAck.toString())).toMatchObject({ id: 'during-restore', result: { accepted: true } })
+      ackFirstRestore()
+      await vi.waitFor(() => expect(viewer?.restoreMapSessionState).toHaveBeenCalledTimes(3))
+      expect(viewer.setStatus).toHaveBeenLastCalledWith('restoring')
+      expect(viewer.setStatus).not.toHaveBeenCalledWith('ready')
+      ackReplay()
+      await vi.waitFor(() => expect(viewer?.setStatus).toHaveBeenLastCalledWith('ready'))
+
+      const oldSession = 'viewer-without-readiness-opt-in'
+      oldViewer = new WebSocket(origin.replace('http:', 'ws:') + '/?session=' + oldSession + '&client=runtime-viewer-v1', ['cesium-mcp'])
+      const oldMethods: string[] = []
+      oldViewer.on('message', raw => {
+        const command = JSON.parse(raw.toString())
+        oldMethods.push(command.method)
+        if (command.method === 'session.restoreState') oldViewer!.send(JSON.stringify({ id: command.id, result: { success: true } }))
+      })
+      await vi.waitFor(async () => {
+        const status = await (await fetch(origin + '/api/status')).json()
+        expect(status.readiness[oldSession]).toBe('ready')
+      })
+      expect(oldMethods).toEqual(['session.restoreState'])
+    } finally {
+      (viewer?.ws as WebSocket | undefined)?.terminate()
+      oldViewer?.terminate()
+      await app.stop()
+    }
+  })
+})
 
 describe('embedded Viewer camera save confirmation', () => {
   it('waits for a matching view event ACK and reports timeout or invalid acknowledgment', async () => {

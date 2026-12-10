@@ -480,7 +480,9 @@ describe('getViewerHtml', () => {
 
   it('stops reconnecting once another viewer keeps taking the session', () => {
     expect(html).toContain('FLAP_LIMIT')
-    expect(html).toContain('正被另一个地图查看器占用')
+    // A replacement and a refused grant are reported separately, without auto-retrying either.
+    expect(html).toContain('会话已被其他查看器接管')
+    expect(html).toContain('连接受限')
   })
 
   it('opens on a Shenzhen city view that fits the whole municipality', () => {
