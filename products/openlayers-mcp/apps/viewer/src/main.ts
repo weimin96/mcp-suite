@@ -8,7 +8,7 @@ import {mountDefaultTree} from './default-layer-tree'
 import { localId, SessionChannel } from './session-channel'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
-import { isMapToolName, mapToolWrites, type MapLayerSummary, type MapToolName } from '@openlayers-mcp/contracts'
+import { isMapToolName, mapToolWrites, type LayerMetadataPatch, type MapLayerSummary, type MapToolName } from '@openlayers-mcp/contracts'
 import { shouldReconnectViewer, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/browser'
 
 declare const __OPENLAYERS_RUNTIME_ORIGIN__: string
@@ -94,13 +94,37 @@ const session = new SessionChannel({
     redoButton.disabled = locked || !session.canRedo
   },
 })
+// Layer metadata edits are expressible as a patch. Content, identity and stack
+// changes (add/remove) deliberately stay on the full-snapshot path.
+function layerMetadataPatchFor(action: MapToolName, params: Record<string,unknown>): LayerMetadataPatch | undefined {
+  const layerId = typeof params.id === 'string' ? params.id : undefined
+  if (!layerId) return undefined
+  switch (action) {
+    case 'set_layer_visibility':
+      return typeof params.visible === 'boolean' ? {layerId, visible: params.visible} : undefined
+    case 'set_layer_opacity':
+      return typeof params.opacity === 'number' ? {layerId, opacity: params.opacity} : undefined
+    case 'move_layer':
+      return typeof params.index === 'number' ? {layerId, index: params.index} : undefined
+    case 'set_layer_field_style':
+      return Object.hasOwn(params, 'fieldStyle')
+        ? {layerId, fieldStyle: params.fieldStyle as LayerMetadataPatch['fieldStyle']}
+        : undefined
+    default:
+      return undefined
+  }
+}
 function execute(action: MapToolName, params: Record<string,unknown>, id = localId(), includeCommandResult = false) {
   const apply = () => {
     if(action==='apply_batch_attributes'&&!session.durable)throw new Error('批量修改需要开启 SQLite 会话，以便整体撤销。')
     // Durable mutations commit the final camera, not an intermediate animation frame.
     return adapter.execute(action, params, !session.durable)
   }
-  return mapToolWrites[action] ? session.mutate(id, apply, includeCommandResult) : session.run(apply)
+  if (!mapToolWrites[action]) return session.run(apply)
+  const patch = layerMetadataPatchFor(action, params)
+  return patch
+    ? session.mutateLayerMetadata(id, patch, apply, includeCommandResult)
+    : session.mutate(id, apply, includeCommandResult)
 }
 const review=mountEditReview(session)
 const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,

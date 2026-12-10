@@ -3,13 +3,18 @@ import type {AnalysisWorkflowTool} from '@openlayers-mcp/contracts'
 import { constants, closeSync, fstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
-import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import {
+  summarizeLayerMetadata, type LayerMetadataPatch, type MapLayerMetadata, type MapSessionSnapshot,
+} from '@openlayers-mcp/contracts'
 import { canonical, operationIdPattern, sha, type MutationOperation } from './mutation-operation.js'
-import { isValidSessionId, parseSessionSnapshot, parseSessionView, MAX_SESSION_SNAPSHOT_BYTES } from '@openlayers-mcp/core'
+import {
+  applyLayerMetadataPatch, isValidSessionId, LayerPatchError, parseLayerMetadataPatch,
+  parseSessionSnapshot, parseSessionView, MAX_SESSION_SNAPSHOT_BYTES,
+} from '@openlayers-mcp/core'
 import { SessionQueryReader } from './session-query.js'
 import {runReview,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
 
-export type SessionStoreCode = 'INVALID_SNAPSHOT' | 'INVALID_COMMIT' | 'REVISION_CONFLICT' | 'COMMIT_ID_REUSE' | 'NO_HISTORY'
+export type SessionStoreCode = 'INVALID_SNAPSHOT' | 'INVALID_COMMIT' | 'INVALID_PATCH' | 'REVISION_CONFLICT' | 'COMMIT_ID_REUSE' | 'NO_HISTORY'
 export class SessionStoreError extends Error {
   constructor(readonly code: SessionStoreCode, message: string, readonly currentRevision?: number) { super(message) }
 }
@@ -214,6 +219,32 @@ export class SessionStore {
     })
   }
 
+  /** The receipt-bearing variant of a metadata patch. It shares the operation
+   * fingerprint, replay detection and receipt transaction with full snapshots. */
+  commitLayerPatchOperation(sid: string, viewerBase: number, input: unknown, operation: MutationOperation, result: unknown) {
+    checkMutation(sid, operation.expectedMapRevision, operation.operationId)
+    const patch = this.parsePatch(input)
+    return this.tx(() => {
+      const replay = this.checkOperationAtHead(sid, operation)
+      if (replay) return { ...this.status(sid), revision: replay.revision, replayed: true, receipt: replay,
+        layers: this.layerMetadata(sid) }
+      if (viewerBase !== operation.expectedMapRevision)
+        throw new SessionStoreError('REVISION_CONFLICT', 'Viewer map revision does not match expectedMapRevision')
+      const resultJson = JSON.stringify(result ?? null)
+      if (Buffer.byteLength(resultJson) > MAX_RECEIPT_RESULT_BYTES)
+        throw new SessionStoreError('INVALID_COMMIT', 'Map mutation result exceeds the 1 MiB receipt limit')
+      const id = operationCommitId(operation.operationId)
+      let layers: MapLayerMetadata[] = []
+      const outcome = this.mutate(sid, viewerBase, id, operation.fingerprint,
+        revision => { layers = this.applyLayerPatch(sid, revision, patch) })
+      this.db.prepare('INSERT INTO ol_mutation_receipt(sid,commit_id,action,result_json) VALUES(?,?,?,?)')
+        .run(sid, id, operation.action, resultJson)
+      return { ...outcome, receipt: receiptOf(operation.operationId, {
+        revision: outcome.revision, action: operation.action, result_json: resultJson,
+      }), layers }
+    })
+  }
+
   commit(sid: string, baseRevision: number, commitId: string, input: unknown) {
     checkMutation(sid,baseRevision,commitId)
     const { hash, view, apply } = this.snapshotChange(sid, input)
@@ -242,18 +273,71 @@ export class SessionStore {
       throw new SessionStoreError('INVALID_SNAPSHOT',e instanceof Error ? e.message : 'Invalid map snapshot')
     }
     const layers=canonical(snapshot.layers), hash=sha(layers), view=canonical(snapshot.view)
-    const apply = (revision: number) => {
-      const old = this.db.prepare('SELECT layers_json,layers_hash FROM ol_session WHERE sid=?').get(sid)
+    const apply = (revision: number) => this.writeLayers(sid, revision, view, layers, hash)
+    return { hash, view, apply }
+  }
+
+  /** Shared persistence and history semantics for full snapshots and metadata patches.
+   * A view-only edit leaves layers/hash untouched; every layer edit pushes the previous
+   * document onto the undo stack and invalidates a branched redo. */
+  private writeLayers(sid: string, revision: number, view: string | undefined, layers: string, hash: string) {
+    const old = this.db.prepare('SELECT layers_json,layers_hash FROM ol_session WHERE sid=?').get(sid)
+    if (view === undefined) {
+      this.db.prepare('UPDATE ol_session SET revision=?,layers_json=?,layers_hash=? WHERE sid=?')
+        .run(revision,layers,hash,sid)
+    } else {
       this.db.prepare(`INSERT INTO ol_session(sid,revision,view_json,layers_json,layers_hash) VALUES(?,?,?,?,?)
         ON CONFLICT(sid) DO UPDATE SET revision=excluded.revision,view_json=excluded.view_json,layers_json=excluded.layers_json,layers_hash=excluded.layers_hash`)
         .run(sid,revision,view,layers,hash)
-      const previousHash=String(old?.layers_hash ?? sha('[]'))
-      if (previousHash !== hash) {
-        this.db.prepare("DELETE FROM ol_history WHERE sid=? AND direction='redo'").run(sid)
-        this.pushHistory(sid,revision,'undo',String(old?.layers_json ?? '[]'),previousHash)
-      }
     }
-    return { hash, view, apply }
+    const previousHash=String(old?.layers_hash ?? EMPTY_LAYERS_HASH)
+    if (previousHash !== hash) {
+      this.db.prepare("DELETE FROM ol_history WHERE sid=? AND direction='redo'").run(sid)
+      this.pushHistory(sid,revision,'undo',String(old?.layers_json ?? EMPTY_LAYERS),previousHash)
+    }
+  }
+
+  private parsePatch(input: unknown): LayerMetadataPatch {
+    try { return parseLayerMetadataPatch(input) } catch(e) {
+      if (e instanceof LayerPatchError) throw new SessionStoreError('INVALID_PATCH', e.message)
+      throw e
+    }
+  }
+
+  /** Apply a validated patch to the document that the CAS transaction just observed.
+   * Only the target layer is replaced; other layers keep their exact persisted bytes. */
+  private applyLayerPatch(sid: string, revision: number, patch: LayerMetadataPatch): MapLayerMetadata[] {
+    const row = this.db.prepare('SELECT layers_json FROM ol_session WHERE sid=?').get(sid)
+    if (!row) throw new SessionStoreError('INVALID_PATCH', 'Session has no committed layers to patch')
+    let layers: MapSessionSnapshot['layers']
+    try { layers=JSON.parse(String(row.layers_json)) } catch {
+      throw new SessionStoreError('INVALID_PATCH', 'Stored layer document is unavailable')
+    }
+    let next: MapSessionSnapshot['layers']
+    try { next=applyLayerMetadataPatch(layers, patch) } catch(e) {
+      if (e instanceof LayerPatchError) throw new SessionStoreError('INVALID_PATCH', e.message)
+      throw e
+    }
+    const json=canonical(next)
+    this.writeLayers(sid, revision, undefined, json, sha(json))
+    return summarizeLayerMetadata(next)
+  }
+
+  private layerMetadata(sid: string): MapLayerMetadata[] {
+    const row = this.db.prepare('SELECT layers_json FROM ol_session WHERE sid=?').get(sid)
+    return row ? summarizeLayerMetadata(JSON.parse(String(row.layers_json))) : []
+  }
+
+  /** Metadata-only commits reuse the same CAS, commit window and history machinery as
+   * full snapshots. The camera is never part of this operation. */
+  commitLayerPatch(sid: string, baseRevision: number, commitId: string, input: unknown) {
+    checkMutation(sid,baseRevision,commitId)
+    const patch=this.parsePatch(input)
+    let layers: MapLayerMetadata[] = []
+    const outcome=this.mutate(sid,baseRevision,commitId,
+      sha('layer-patch:'+baseRevision+':'+canonical(patch)),
+      revision => { layers=this.applyLayerPatch(sid,revision,patch) })
+    return {...outcome, layers}
   }
   moveHistory(sid: string, baseRevision: number, commitId: string, direction:'undo'|'redo') {
     checkMutation(sid,baseRevision,commitId)

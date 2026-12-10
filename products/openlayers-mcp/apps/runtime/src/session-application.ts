@@ -11,6 +11,7 @@ import type { SessionStore } from './session-store.js'
 export type ViewerEdit = { id: string; baseRevision: number } & (
   | { type: 'session_commit'; snapshot: unknown }
   | { type: 'session_view_commit'; view: unknown }
+  | { type: 'session_layer_patch'; patch: unknown }
   | { type: 'session_history'; direction: 'undo' | 'redo' }
 )
 type CommandOutcome = { handled: true; data: unknown } | { handled: false }
@@ -20,7 +21,7 @@ function useStore<T>(store: SessionStore | undefined, call: (store: SessionStore
   try { return call(store) } catch (error) {
     // Preserve actionable domain errors without returning driver messages or paths.
     if (error instanceof Error && 'code' in error &&
-      ['INVALID_REVIEW', 'INVALID_SNAPSHOT', 'INVALID_COMMIT', 'INVALID_QUERY', 'REVISION_CONFLICT', 'COMMIT_ID_REUSE', 'NO_HISTORY'].includes(String(error.code))) throw error
+      ['INVALID_REVIEW', 'INVALID_SNAPSHOT', 'INVALID_COMMIT', 'INVALID_PATCH', 'INVALID_QUERY', 'REVISION_CONFLICT', 'COMMIT_ID_REUSE', 'NO_HISTORY'].includes(String(error.code))) throw error
     throw new Error('Session storage unavailable')
   }
 }
@@ -97,7 +98,9 @@ export class SessionApplication {
         ? store.commit(sessionId, edit.baseRevision, edit.id, edit.snapshot)
         : edit.type === 'session_view_commit'
           ? store.commitView(sessionId, edit.baseRevision, edit.id, edit.view)
-          : store.moveHistory(sessionId, edit.baseRevision, edit.id, edit.direction)
+          : edit.type === 'session_layer_patch'
+            ? store.commitLayerPatch(sessionId, edit.baseRevision, edit.id, edit.patch)
+            : store.moveHistory(sessionId, edit.baseRevision, edit.id, edit.direction)
       // An ordinary local commit is already displayed. History and stale replays
       // still need the current projection, after the Viewer receives its receipt.
       const syncRequired = edit.type === 'session_history' || (outcome.replayed && store.status(sessionId).revision !== outcome.revision)
@@ -109,6 +112,11 @@ export class SessionApplication {
     const outcome = useStore(this.store, store => store.commitOperation(sessionId, edit.baseRevision, edit.snapshot, operation, data))
     // A different Runtime may have committed the operation with different generated IDs.
     // Discard this Viewer’s speculative snapshot even if the revision still matches.
+    return { ...outcome, syncRequired: outcome.replayed }
+  }
+
+  applyLayerPatchOperation(sessionId: string, edit: Extract<ViewerEdit, {type:'session_layer_patch'}>, operation: MutationOperation, data: unknown) {
+    const outcome = useStore(this.store, store => store.commitLayerPatchOperation(sessionId, edit.baseRevision, edit.patch, operation, data))
     return { ...outcome, syncRequired: outcome.replayed }
   }
 
