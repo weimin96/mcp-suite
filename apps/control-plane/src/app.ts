@@ -47,8 +47,14 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   app.post('/api/control/v1/heartbeat',adapter,async(req,res)=>{
     await store.heartbeat(res.locals.product,beatOf(req.body));res.json({ok:true} satisfies HeartbeatAcknowledgement);
   });
+  app.get('/api/admin/spaces',async(_req,res)=>res.json(await store.listSpaces()));
+  app.post('/api/admin/spaces',async(req,res)=>res.status(201).json(await store.createSpace(nameOf(req.body?.name))));
   app.get('/api/admin/keys',async(_req,res)=>res.json(await store.list()));
-  app.post('/api/admin/keys',async(req,res)=>res.status(201).json(await store.create(nameOf(req.body?.name),grantsOf(req.body?.grants??['modra']))));
+  app.post('/api/admin/keys',async(req,res)=>{
+    const spaceId:unknown=req.body?.spaceId;
+    if(spaceId!==undefined&&!isControlUuid(spaceId))throw new Fault(400,'无效的 Space ID');
+    res.status(201).json(await store.create(nameOf(req.body?.name),grantsOf(req.body?.grants??['modra']),spaceId));
+  });
   app.param('id',(_req,_res,next,id)=>isControlUuid(id)?next():next(new Fault(400,'无效的 Key ID')));
   app.post('/api/admin/keys/:id/rotate',async(req,res)=>res.json(await store.rotate(req.params.id)));
   app.patch('/api/admin/keys/:id/grants',async(req,res)=>res.json(await store.updateGrants(req.params.id,grantsOf(req.body?.grants))));

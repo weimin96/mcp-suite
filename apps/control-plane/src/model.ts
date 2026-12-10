@@ -14,10 +14,11 @@ export function nameOf(v:unknown):string{
   if(typeof v!=='string'||!v.trim()||v.trim().length>80)throw new Fault(400,'名称长度须为 1–80');
   return v.trim();
 }
+export type Space={id:string;name:string;createdAt:string};
 export type Key={id:string;name:string;keyHash:string;keyHint:string;spaceId:string;enabled:boolean;createdAt:string;grants:ControlProduct[]};
 export const digest=(v:string)=>createHash('sha256').update(v).digest('hex');
 export const validCredential=(raw:unknown,p:ControlProduct):raw is string=>hasControlKeyPrefix(raw,p)&&raw.length<=128;
-export function issue(name:string,grants:ControlProduct[],spaceId:string=randomUUID()){
+export function issue(name:string,grants:ControlProduct[],spaceId:string){
   const key='mcpctl_'+randomBytes(32).toString('base64url');
   const record:Key={id:randomUUID(),name,grants,keyHash:digest(key),keyHint:'mcpctl_••••'+key.slice(-4),spaceId,enabled:true,createdAt:new Date().toISOString()};
   return {key,record};
