@@ -16,6 +16,7 @@ COPY --from=build /suite/packages/map-connection/package.json ./packages/map-con
 COPY --from=build /suite/packages/map-connection/dist ./packages/map-connection/dist
 COPY --from=build /suite/packages/viewer-ui/package.json ./packages/viewer-ui/
 COPY --from=build /suite/packages/viewer-ui/dist ./packages/viewer-ui/dist
+RUN chmod -R a+rX /suite/packages/viewer-ui
 COPY --from=build /suite/products/openlayers-mcp/packages/map-contracts/package.json ./products/openlayers-mcp/packages/map-contracts/
 COPY --from=build /suite/products/openlayers-mcp/packages/map-core/package.json ./products/openlayers-mcp/packages/map-core/
 COPY --from=build /suite/products/openlayers-mcp/apps/runtime/package.json ./products/openlayers-mcp/apps/runtime/
