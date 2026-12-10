@@ -5,6 +5,7 @@ import {
 } from '@openlayers-mcp/contracts'
 import { diagnoseTopology, prepareSpatialResult, runSpatialAnalysis } from '@openlayers-mcp/core'
 import type { ReviewTool } from '../../../packages/local-review/src/ledger.js'
+import type { MutationOperation } from './mutation-operation.js'
 import type { SessionStore } from './session-store.js'
 
 export type ViewerEdit = { id: string; baseRevision: number } & (
@@ -81,6 +82,14 @@ export class SessionApplication {
     return respond(layer.data)
   }
 
+  mutationReceipt(sessionId: string, operationId: string) {
+    return useStore(this.store, store => store.mutationReceipt(sessionId, operationId))
+  }
+
+  checkOperation(sessionId: string, operation: MutationOperation) {
+    return useStore(this.store, store => store.checkOperation(sessionId, operation))
+  }
+
   applyViewerEdit(sessionId: string, edit: ViewerEdit) {
     return useStore(this.store, store => {
       const outcome = edit.type === 'session_commit'
@@ -91,6 +100,13 @@ export class SessionApplication {
       const syncRequired = edit.type === 'session_history' || (outcome.replayed && store.status(sessionId).revision !== outcome.revision)
       return { ...outcome, syncRequired }
     })
+  }
+
+  applyMutationOperation(sessionId: string, edit: Extract<ViewerEdit, {type:'session_commit'}>, operation: MutationOperation, data: unknown) {
+    const outcome = useStore(this.store, store => store.commitOperation(sessionId, edit.baseRevision, edit.snapshot, operation, data))
+    // A different Runtime may have committed the operation with different generated IDs.
+    // Discard this Viewer’s speculative snapshot even if the revision still matches.
+    return { ...outcome, syncRequired: outcome.replayed }
   }
 
   moveHistory(sessionId: string, direction: 'undo' | 'redo', expectedRevision?: number, operationId?: string) {

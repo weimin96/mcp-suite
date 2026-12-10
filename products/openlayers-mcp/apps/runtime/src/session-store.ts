@@ -1,10 +1,10 @@
 import {installWorkflowTables,useWorkflowTables} from './analysis-workflow-store.js'
 import type {AnalysisWorkflowTool} from '@openlayers-mcp/contracts'
-import { createHash } from 'node:crypto'
 import { constants, closeSync, fstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import { canonical, operationIdPattern, sha, type MutationOperation } from './mutation-operation.js'
 import { isValidSessionId, parseSessionSnapshot, MAX_SESSION_SNAPSHOT_BYTES } from '@openlayers-mcp/core'
 import { SessionQueryReader } from './session-query.js'
 import {runReview,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
@@ -30,15 +30,22 @@ function checkSession(id: string) {
 }
 function checkMutation(id: string, base: number, commitId: string) {
   checkSession(id)
-  if (!Number.isSafeInteger(base) || base < 0 || typeof commitId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(commitId))
+  if (!Number.isSafeInteger(base) || base < 0 || typeof commitId !== 'string' || !operationIdPattern.test(commitId))
     throw new SessionStoreError('INVALID_COMMIT','Invalid base revision or commit ID')
 }
-function canonical(value: unknown): string {
-  // JSON object member order is not a new edit; feature and layer array order is.
-  return JSON.stringify(value, (_k, v:unknown) => v && typeof v === 'object' && !Array.isArray(v)
-    ? Object.fromEntries(Object.keys(v).sort().map(k => [k,(v as Record<string,unknown>)[k]])) : v)
+// The prefix is outside the legacy commit ID grammar, including history IDs supplied by clients.
+const operationCommitId = (id: string) => '@mcp-operation:' + sha(id)
+const MAX_RECEIPT_RESULT_BYTES = 1024 * 1024
+
+type MutationReceipt = {
+  status: 'committed'; operationId: string; action: string; revision: number; expectedMapRevision: number
+  result: unknown
 }
-function sha(text: string) { return createHash('sha256').update(text).digest('hex') }
+function receiptOf(operationId: string, row: Row): MutationReceipt {
+  const revision = Number(row.revision)
+  return { status: 'committed', operationId, action: String(row.action), revision, expectedMapRevision: revision - 1,
+    result: JSON.parse(String(row.result_json)) }
+}
 function configurePath(path: string) {
   if (!isAbsolute(path)) throw new Error('OpenLayers session store requires an absolute local SQLite file path')
   mkdirSync(dirname(path), {recursive:true,mode:0o700})
@@ -86,9 +93,18 @@ export class SessionStore {
           PRAGMA application_id=${APP_ID}; PRAGMA user_version=1;
         `)
       })
+      // Additive v1 extension. Legacy Runtimes can still open the database and
+      // their commit-window eviction cascades to these receipts as well.
+      this.tx(() => this.db.exec(`
+        CREATE TABLE IF NOT EXISTS ol_mutation_receipt(
+          sid TEXT NOT NULL, commit_id TEXT NOT NULL, action TEXT NOT NULL, result_json TEXT NOT NULL,
+          PRIMARY KEY(sid,commit_id), FOREIGN KEY(sid,commit_id) REFERENCES ol_commit(sid,id) ON DELETE CASCADE
+        ) STRICT;
+      `))
       // Prepare real statements to detect damaged or half-installed schemas at startup.
       this.db.prepare('SELECT revision,view_json,layers_json,layers_hash,'+flags+' FROM ol_session s LIMIT 0').all()
       this.db.prepare('SELECT id,fingerprint,revision FROM ol_commit LIMIT 0').all()
+      this.db.prepare('SELECT sid,commit_id,action,result_json FROM ol_mutation_receipt LIMIT 0').all()
       this.db.prepare('SELECT placed,direction,layers_json,layers_hash,bytes FROM ol_history LIMIT 0').all()
       if (this.db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw new Error('OpenLayers sessions require a local SQLite disk with WAL support')
       this.tx(()=>installWorkflowTables(this.db))
@@ -143,14 +159,70 @@ export class SessionStore {
       version:1,view:JSON.parse(String(row.view_json)),layers:JSON.parse(String(row.layers_json)),
     }) : null}
   }
+  mutationReceipt(sid: string, operationId: string) {
+    checkMutation(sid, 0, operationId)
+    const row = this.operationRow(sid, operationId)
+    return row ? receiptOf(operationId, row) : { status: 'unknown' as const, operationId }
+  }
+
+  checkOperation(sid: string, operation: MutationOperation) {
+    checkMutation(sid, operation.expectedMapRevision, operation.operationId)
+    return this.tx(() => this.checkOperationAtHead(sid, operation), true)
+  }
+
+  private operationRow(sid: string, operationId: string) {
+    return this.db.prepare(`SELECT c.revision,c.fingerprint,r.action,r.result_json FROM ol_mutation_receipt r
+      JOIN ol_commit c ON c.sid=r.sid AND c.id=r.commit_id WHERE r.sid=? AND r.commit_id=?`)
+      .get(sid, operationCommitId(operationId))
+  }
+
+  private checkOperationAtHead(sid: string, operation: MutationOperation) {
+    const row = this.operationRow(sid, operation.operationId)
+    if (row) {
+      if (row.fingerprint !== operation.fingerprint)
+        throw new SessionStoreError('COMMIT_ID_REUSE', 'Operation ID was already used for a different mutation')
+      return receiptOf(operation.operationId, row)
+    }
+    const { revision } = this.status(sid)
+    if (revision !== operation.expectedMapRevision)
+      throw new SessionStoreError('REVISION_CONFLICT', 'Stale map revision; reload the authoritative state', revision)
+    return undefined
+  }
+
+  commitOperation(sid: string, viewerBase: number, input: unknown, operation: MutationOperation, result: unknown) {
+    checkMutation(sid, operation.expectedMapRevision, operation.operationId)
+    return this.tx(() => {
+      const replay = this.checkOperationAtHead(sid, operation)
+      if (replay) return { ...this.status(sid), revision: replay.revision, replayed: true, receipt: replay }
+      if (viewerBase !== operation.expectedMapRevision)
+        throw new SessionStoreError('REVISION_CONFLICT', 'Viewer map revision does not match expectedMapRevision')
+      const resultJson = JSON.stringify(result ?? null)
+      if (Buffer.byteLength(resultJson) > MAX_RECEIPT_RESULT_BYTES)
+        throw new SessionStoreError('INVALID_COMMIT', 'Map mutation result exceeds the 1 MiB receipt limit')
+      const id = operationCommitId(operation.operationId)
+      const change = this.snapshotChange(sid, input)
+      const outcome = this.mutate(sid, viewerBase, id, operation.fingerprint, change.apply)
+      this.db.prepare('INSERT INTO ol_mutation_receipt(sid,commit_id,action,result_json) VALUES(?,?,?,?)')
+        .run(sid, id, operation.action, resultJson)
+      return { ...outcome, receipt: receiptOf(operation.operationId, {
+        revision: outcome.revision, action: operation.action, result_json: resultJson,
+      }) }
+    })
+  }
+
   commit(sid: string, baseRevision: number, commitId: string, input: unknown) {
     checkMutation(sid,baseRevision,commitId)
+    const { hash, view, apply } = this.snapshotChange(sid, input)
+    return this.mutate(sid,baseRevision,commitId,sha('commit:'+baseRevision+':'+hash+':'+view),apply)
+  }
+
+  private snapshotChange(sid: string, input: unknown) {
     let snapshot: MapSessionSnapshot
     try { snapshot=parseSessionSnapshot(input) } catch(e) {
       throw new SessionStoreError('INVALID_SNAPSHOT',e instanceof Error ? e.message : 'Invalid map snapshot')
     }
     const layers=canonical(snapshot.layers), hash=sha(layers), view=canonical(snapshot.view)
-    return this.mutate(sid,baseRevision,commitId,sha('commit:'+baseRevision+':'+hash+':'+view), revision => {
+    const apply = (revision: number) => {
       const old = this.db.prepare('SELECT layers_json,layers_hash FROM ol_session WHERE sid=?').get(sid)
       this.db.prepare(`INSERT INTO ol_session(sid,revision,view_json,layers_json,layers_hash) VALUES(?,?,?,?,?)
         ON CONFLICT(sid) DO UPDATE SET revision=excluded.revision,view_json=excluded.view_json,layers_json=excluded.layers_json,layers_hash=excluded.layers_hash`)
@@ -160,7 +232,8 @@ export class SessionStore {
         this.db.prepare("DELETE FROM ol_history WHERE sid=? AND direction='redo'").run(sid)
         this.pushHistory(sid,revision,'undo',String(old?.layers_json ?? '[]'),previousHash)
       }
-    })
+    }
+    return { hash, view, apply }
   }
   moveHistory(sid: string, baseRevision: number, commitId: string, direction:'undo'|'redo') {
     checkMutation(sid,baseRevision,commitId)

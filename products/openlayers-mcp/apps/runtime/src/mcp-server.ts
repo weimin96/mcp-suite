@@ -8,7 +8,8 @@ import {
 } from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
 import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
-import type { MapCommandBroker } from './command-broker.js'
+import { supportsMutationReceipt, type MapCommandBroker } from './command-broker.js'
+import { operationIdPattern } from './mutation-operation.js'
 import {registerEditReviewTools} from '../../../packages/local-review/src/tools.js'
 
 const TOOL_DESCRIPTIONS: Record<MapToolName, string> = {
@@ -117,10 +118,16 @@ export function createMapMcpServer(
 
   for (const name of Object.keys(mapToolSchemas) as MapToolName[]) {
     if (!broker.durable && needsSavedSession(name)) continue
+    const receiptEnabled = broker.durable && supportsMutationReceipt(name)
     const schema = mapToolSchemas[name]
+    const inputSchema = receiptEnabled ? schema.safeExtend({
+      operationId: z.string().regex(operationIdPattern).optional(),
+      expectedMapRevision: z.number().int().nonnegative().optional(),
+    }) : schema
     server.registerTool(name, {
-      description: TOOL_DESCRIPTIONS[name],
-      inputSchema: schema as z.ZodType,
+      description: TOOL_DESCRIPTIONS[name] + (receiptEnabled
+        ? ' For a committed receipt, provide a fresh operationId and expectedMapRevision from get_runtime_status. On a lost response retry the exact request or call get_mutation_receipt.' : ''),
+      inputSchema: inputSchema as z.ZodType,
       annotations: {
         readOnlyHint: !mapToolWrites[name],
         destructiveHint: ['remove_layer','replace_feature_geometry','delete_feature','update_feature_properties','apply_batch_attributes'].includes(name),
@@ -129,11 +136,15 @@ export function createMapMcpServer(
       },
     }, async (rawParams) => {
       try {
-        const input = rawParams as Record<string, unknown>
+        const { operationId, expectedMapRevision, ...input } = rawParams as Record<string, unknown>
+        if ((operationId === undefined) !== (expectedMapRevision === undefined))
+          throw new Error('Supply operationId and expectedMapRevision together')
+        const key = typeof operationId === 'string' && typeof expectedMapRevision === 'number'
+          ? { operationId, expectedMapRevision } : undefined
         const params = name === 'add_geojson_layer'
           ? { ...input, data: parseFeatureCollection(input.data) }
           : input
-        const data = await broker.send(sessionId, name, params as Record<string, unknown>)
+        const data = await broker.send(sessionId, name, params, key)
         return {
           content: [{ type: 'text' as const, text: resultText(data) }],
           structuredContent: data && typeof data === 'object' && !Array.isArray(data)
@@ -152,7 +163,21 @@ export function createMapMcpServer(
     })
   }
 
-  if(broker.durable)registerEditReviewTools(server,sessionId,broker)
+  if (broker.durable) {
+    server.registerTool('get_mutation_receipt', {
+      description: 'Look up a committed Viewer-backed MCP mutation by operationId in this session. Works offline. An unknown receipt may have expired or never committed.',
+      inputSchema: z.object({ operationId: z.string().regex(operationIdPattern) }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async ({ operationId }) => {
+      try {
+        const receipt = broker.mutationReceipt(sessionId, operationId)
+        return { content: [{ type: 'text', text: resultText(receipt) }], structuredContent: receipt }
+      } catch (error) {
+        return { isError: true, content: [{ type: 'text', text: error instanceof Error ? error.message : 'Session storage unavailable' }] }
+      }
+    })
+    registerEditReviewTools(server,sessionId,broker)
+  }
   if (broker.durable) for (const direction of ['undo','redo'] as const) {
     server.registerTool(direction + '_map_edit', {
       description: `${direction === 'undo' ? 'Undo' : 'Redo'} one committed content edit in this session, even if the Viewer is offline. Use get_runtime_status for expectedRevision. To safely retry, reuse the same operationId and expectedRevision.`,
