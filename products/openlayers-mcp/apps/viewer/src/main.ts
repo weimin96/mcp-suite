@@ -277,6 +277,7 @@ function connect(): void {
       engine: 'openlayers',
       protocolVersion: 1,
       persistence: true,
+      mutationResult: true,
     }))
     setConnection(false, '同步中')
   })

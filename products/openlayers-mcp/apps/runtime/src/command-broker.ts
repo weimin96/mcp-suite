@@ -8,6 +8,7 @@ import { isValidSessionId } from '@openlayers-mcp/core'
 import { ControlError, isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
 
 import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
+import { bindMutationOperation, type MutationOperation } from './mutation-operation.js'
 import type { SessionStore } from './session-store.js'
 import {reviewSchemas,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
 import type { DefaultLayerProvider } from './default-layers.js'
@@ -17,6 +18,7 @@ interface ViewerConnection {
   socket: WebSocket
   status: MapViewerStatus
   awaitingHydration: number | undefined
+  mutationResult: boolean
 }
 
 interface ViewerReadyMessage {
@@ -25,6 +27,7 @@ interface ViewerReadyMessage {
   engine: 'openlayers'
   protocolVersion: 1
   persistence?: true
+  mutationResult?: true
 }
 
 interface ViewerResultMessage {
@@ -99,11 +102,18 @@ function decodeMessage(raw: RawData): ViewerMessage {
 export class ViewerUnavailableError extends Error {}
 export class ViewerCommandTimeoutError extends Error {}
 
+export function supportsMutationReceipt(action: MapToolName) {
+  return mapToolWrites[action] && action !== 'save_analysis_layer'
+}
+
+type OperationKey = Pick<MutationOperation, 'operationId' | 'expectedMapRevision'>
+
 export class MapCommandBroker {
   private readonly websocketServer = new WebSocketServer({ noServer: true, maxPayload: 34 * 1024 * 1024 })
   private readonly viewers = new Map<string, ViewerConnection>()
   private readonly pending = new PendingAcks<WebSocket, unknown>(512)
-  private readonly mutations = new Map<string,{socket:WebSocket; revision?:number}>()
+  private readonly mutations = new Map<string,{socket:WebSocket; revision?:number; operation?:MutationOperation}>()
+  private readonly inFlightOperations = new Map<string,{fingerprint:string; result:Promise<unknown>}>()
   private readonly sessions: SessionApplication
   private readonly defaultLayers: DefaultLayerProvider | undefined
   private readonly managedAccess: ManagedViewerAccess | undefined
@@ -191,18 +201,45 @@ export class MapCommandBroker {
     sessionId: string,
     action: MapToolName,
     params: Record<string, unknown>,
+    key?: OperationKey,
   ): Promise<unknown> {
-    const operation = this.sessions.execute(sessionId, action, params)
-    if (operation.handled) return operation.data
+    if (!key) {
+      const outcome = this.sessions.execute(sessionId, action, params)
+      if (outcome.handled) return outcome.data
+      return this.sendToViewer(sessionId, action, params)
+    }
+    if (!supportsMutationReceipt(action)) throw new Error('This tool does not support mutation receipts')
+    const operation = bindMutationOperation(key.operationId, key.expectedMapRevision, action, params)
+    const id = JSON.stringify([sessionId, key.operationId])
+    const active = this.inFlightOperations.get(id)
+    if (active) {
+      if (active.fingerprint !== operation.fingerprint)
+        throw new Error('Operation ID is pending for a different mutation')
+      return active.result
+    }
+    const replay = this.sessions.checkOperation(sessionId, operation)
+    if (replay) return replay
+    const result = this.sendToViewer(sessionId, action, params, operation)
+    this.inFlightOperations.set(id, { fingerprint: operation.fingerprint, result })
+    try { return await result }
+    finally { this.inFlightOperations.delete(id) }
+  }
+
+  mutationReceipt(sessionId: string, operationId: string) {
+    return this.sessions.mutationReceipt(sessionId, operationId)
+  }
+
+  private async sendToViewer(sessionId: string, action: MapToolName, params: Record<string, unknown>, operation?: MutationOperation) {
     const viewer = this.viewers.get(sessionId)
     if (!viewer || viewer.socket.readyState !== WebSocket.OPEN || viewer.awaitingHydration !== undefined) {
       throw new ViewerUnavailableError(`Map Viewer is not connected for session "${sessionId}"`)
     }
+    if (operation && !viewer.mutationResult) throw new Error('Operation ID requires a Viewer that supports mutation receipts')
     if (this.pending.size >= 512) throw new Error('Map command queue is full (512 pending commands)')
 
     const id = 'mcp-' + randomUUID()
     const writes = this.durable && mapToolWrites[action]
-    if (writes) this.mutations.set(id,{socket:viewer.socket})
+    if (writes) this.mutations.set(id, { socket: viewer.socket, ...(operation ? { operation } : {}) })
     try {
       return await this.pending.request(id, viewer.socket, this.timeoutMs,
         () => viewer.socket.send(JSON.stringify({ type: 'command', id, action, params, ...(writes ? { commitResult: true } : {}) })),
@@ -282,12 +319,22 @@ export class MapCommandBroker {
     const { socket } = viewer
     const mutation = this.mutations.get(message.id)
     let outcome: ReturnType<SessionApplication['applyViewerEdit']>
+    let receipt: ReturnType<SessionApplication['applyMutationOperation']>['receipt'] | undefined
     try {
       if (viewer.awaitingHydration !== undefined) throw new Error('Session hydration is incomplete')
       if (message.id.startsWith('mcp-') && (!mutation || mutation.socket !== socket || message.type !== 'session_commit')) {
         throw new Error('Command expired or is not a pending map mutation')
       }
-      outcome = this.sessions.applyViewerEdit(sessionId, message)
+      if (mutation?.operation && message.type === 'session_commit') {
+        if (mutation.revision !== undefined || !message.commandResult)
+          throw new Error('A pending map mutation must include its result with the commit')
+        const committed = this.sessions.applyMutationOperation(sessionId, message, mutation.operation, message.commandResult.data)
+        const { receipt: savedReceipt, ...viewerOutcome } = committed
+        receipt = savedReceipt
+        outcome = viewerOutcome
+      } else {
+        outcome = this.sessions.applyViewerEdit(sessionId, message)
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'Session storage unavailable'
       this.pending.settle(message.id, socket, { ok: false, error: new Error(reason) })
@@ -302,7 +349,7 @@ export class MapCommandBroker {
     // projection cannot change the committed outcome.
     if (mutation) {
       mutation.revision = outcome.revision
-      if (message.commandResult) this.pending.settle(message.id, socket, { ok: true, value: message.commandResult.data })
+      if (message.commandResult) this.pending.settle(message.id, socket, { ok: true, value: receipt ?? message.commandResult.data })
     }
     try {
       socket.send(JSON.stringify({ type: 'session_commit_result', id: message.id, success: true, ...outcome }), error => {
@@ -358,6 +405,7 @@ export class MapCommandBroker {
           const viewer:ViewerConnection = {
             socket,
             awaitingHydration:undefined,
+            mutationResult: message.mutationResult === true,
             status: {
               sessionId,
               connected: true,

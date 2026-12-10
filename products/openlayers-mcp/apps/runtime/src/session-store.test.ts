@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import { bindMutationOperation } from './mutation-operation.js'
 import { SessionStore } from './session-store.js'
 
 const snapshot = (id='feature-layer'): MapSessionSnapshot => ({
@@ -95,6 +96,53 @@ describe('durable OpenLayers session store', () => {
     expect(()=>store.commit('s',0,'id-0',snapshot('layer-0'))).toThrow(expect.objectContaining({code:'REVISION_CONFLICT'}))
     let rev=65; while(store.status('s').canUndo) { store.moveHistory('s',rev,'undo-'+rev,'undo'); rev++ }
     expect(rev).toBe(85); expect(store.load('s').snapshot?.layers[0]?.id).toBe('layer-44')
+  })
+  it('installs receipts on a v1 database and prunes them with the original commit window', () => {
+    store.commit('s',0,'legacy',snapshot())
+    store.close()
+    const db = new DatabaseSync(path)
+    try { db.exec('DROP TABLE ol_mutation_receipt') }
+    finally { db.close() }
+    store = new SessionStore(path)
+    expect(store.load('s').snapshot).toEqual(snapshot())
+    const operation = bindMutationOperation('operation',1,'add_marker',{longitude:2,latitude:3})
+    expect(store.commitOperation('s',1,snapshot('new'),operation,{layerId:'new'}).receipt).toMatchObject({status:'committed',revision:2})
+    for (let revision=2;revision<65;revision++) store.commit('s',revision,'moving-'+revision,snapshot('new'))
+    expect(store.mutationReceipt('s','operation')).toMatchObject({status:'committed',revision:2})
+    store.commit('s',65,'evict',snapshot('new'))
+    expect(store.mutationReceipt('s','operation')).toEqual({status:'unknown',operationId:'operation'})
+    expect(()=>store.checkOperation('s',operation)).toThrow(expect.objectContaining({code:'REVISION_CONFLICT',currentRevision:66}))
+  })
+  it('replays the winning receipt across independent writers and fences a concurrent unrelated edit', () => {
+    const other = new SessionStore(path)
+    try {
+      const operation = bindMutationOperation('op',0,'add_marker',{longitude:2,latitude:3})
+      expect(store.checkOperation('s',operation)).toBeUndefined()
+      expect(other.checkOperation('s',operation)).toBeUndefined()
+      const first = store.commitOperation('s',0,snapshot('winner'),operation,{layerId:'winner'})
+      expect(other.commitOperation('s',0,snapshot('second-projection'),operation,{layerId:'second-projection'}))
+        .toMatchObject({revision:1,replayed:true,receipt:first.receipt})
+      expect(other.load('s').snapshot).toEqual(snapshot('winner'))
+      const next = bindMutationOperation('next',1,'add_marker',{longitude:2,latitude:3})
+      expect(other.checkOperation('s',next)).toBeUndefined()
+      store.commit('s',1,'unrelated',snapshot('new-head'))
+      expect(()=>other.commitOperation('s',2,snapshot('stale'),next,null)).toThrow(expect.objectContaining({code:'REVISION_CONFLICT'}))
+      expect(other.load('s').snapshot).toEqual(snapshot('new-head'))
+    } finally { other.close() }
+  })
+  it('rolls back the map, history and commit row if the receipt insert fails', () => {
+    const operation = bindMutationOperation('op',0,'add_marker',{longitude:2,latitude:3})
+    expect(()=>store.commitOperation('s',0,snapshot(),operation,'区'.repeat(400_000))).toThrow(/1 MiB/)
+    const db = new DatabaseSync(path)
+    try {
+      db.exec("CREATE TRIGGER reject_receipt BEFORE INSERT ON ol_mutation_receipt BEGIN SELECT RAISE(ABORT,'fixture'); END")
+      expect(()=>store.commitOperation('s',0,snapshot(),operation,null)).toThrow(/fixture/)
+      expect(store.load('s')).toEqual({revision:0,canUndo:false,canRedo:false,snapshot:null})
+      expect(store.mutationReceipt('s','op')).toMatchObject({status:'unknown'})
+      expect(db.prepare('SELECT COUNT(*) AS n FROM ol_commit').get()?.n).toBe(0)
+      db.exec('DROP TRIGGER reject_receipt')
+      expect(store.commitOperation('s',0,snapshot(),operation,null).receipt).toMatchObject({status:'committed',revision:1,result:null})
+    } finally { db.close() }
   })
   it('prunes by actual UTF-8 bytes across both stacks, not JS code units or row count alone', () => {
     const s=snapshot(), body='区'.repeat(4*1024*1024) // each retained edit is just over 12 MiB
