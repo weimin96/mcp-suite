@@ -43,23 +43,39 @@
           <div class="map-attribution">© OpenStreetMap contributors</div>
           <div id="map-toast" class="map-toast" role="status" aria-live="polite"></div>
         </section>
-        <aside id="layer-drawer" class="layer-drawer" aria-label="图层面板" inert>
-          <header class="drawer-heading"><span>图层</span><button id="refresh-layers" class="icon-button" type="button" title="刷新图层">↻</button></header>
+        <aside id="layer-drawer" class="layer-drawer" aria-label="图层树" inert>
+          <header class="drawer-heading">
+            <span class="drawer-title">图层树</span>
+            <div class="drawer-actions">
+              <button id="refresh-layers" class="icon-button" type="button" title="刷新图层" aria-label="刷新图层"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 5.6A5.2 5.2 0 1 0 13.2 10"/><path d="M13.2 2.6v3.2H10"/></svg></button>
+              <button id="collapse-all-layers" class="icon-button" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 8h10"/></svg></button>
+              <button id="layer-drawer-close" class="icon-button" type="button" title="关闭图层树" aria-label="关闭图层树"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+            </div>
+          </header>
+          <div class="drawer-tabs" role="group" aria-label="图层分类">
+            <button class="drawer-tab active" type="button" data-tab-active="true" aria-current="true">基础图层</button>
+            <button class="drawer-tab" type="button">项目图层</button>
+          </div>
+          <div class="drawer-filter">
+            <input id="layer-filter" type="search" placeholder="输入关键字进行过滤" aria-label="按名称过滤图层" autocomplete="off">
+            <button id="layer-filter-selected" class="filter-button" type="button" aria-pressed="false">已选</button>
+            <button id="layer-filter-close" class="filter-button" type="button">关闭</button>
+          </div>
           <div class="drawer-body">
-            <div class="feature-file-bar"><button id="choose-feature-file" type="button">导入本地文件</button><input id="feature-file" type="file" accept=".geojson,.json,.zip,application/geo+json" hidden></div>
-            <div id="business-layer-panel"></div>
             <div id="default-layer-tree" hidden></div>
             <section class="drawer-section" aria-labelledby="layer-list-title">
               <div class="section-heading"><span id="layer-list-title">图层列表</span></div>
               <div id="layer-list" class="layer-list"><div class="empty-state">暂无图层</div></div>
             </section>
-            <section class="drawer-section drawer-status">
-              <div class="section-heading"><span>地图状态</span></div>
-              <div class="stat-row"><span>中心点</span><strong id="map-center">—</strong></div>
-              <div class="stat-row"><span>缩放级别</span><strong id="map-zoom">—</strong></div>
-              <div class="stat-row"><span>会话</span><strong id="session-id">default</strong></div>
-            </section>
+            <div id="business-layer-panel"></div>
+            <div class="feature-file-bar"><button id="choose-feature-file" type="button">导入本地文件</button><input id="feature-file" type="file" accept=".geojson,.json,.zip,application/geo+json" hidden></div>
           </div>
+          <section class="drawer-status" aria-labelledby="map-status-title">
+            <div class="section-heading"><span id="map-status-title">地图状态</span></div>
+            <div class="stat-row"><span>中心点</span><strong id="map-center">—</strong></div>
+            <div class="stat-row"><span>缩放级别</span><strong id="map-zoom">—</strong></div>
+            <div class="stat-row"><span>会话</span><strong id="session-id">default</strong></div>
+          </section>
         </aside>
       </main>
       <footer class="statusbar"><span id="coordinate-status">经度 — · 纬度 —</span><span id="mode-status">浏览模式</span><span id="runtime-status">Runtime :9110</span></footer>

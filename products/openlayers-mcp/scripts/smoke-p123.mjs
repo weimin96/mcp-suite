@@ -64,10 +64,19 @@ async function stopRuntime() {
 }
 async function browser(...args) {
   assert.ok(browserId)
-  const { stdout } = await exec('agent-browser',['--session',browserId,'--allowed-domains',localhost,...args],{
+  const { stdout } = await exec('agent-browser',['--session',browserId,'--allowed-domains',localhost,'--args','--password-store=basic,--use-mock-keychain',...args],{
     timeout:20_000, env:{PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,AGENT_BROWSER_DOWNLOAD_PATH:tmp},
   })
   return stdout.trim()
+}
+async function setSelected(on) {
+  const want = String(on)
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (await browser('get','attr','#layer-filter-selected','aria-pressed') === want) return
+    await browser('click','#layer-filter-selected')
+    await sleep(100)
+  }
+  throw new Error('已选 toggle failed: ' + want)
 }
 async function connect() {
   browserId = 'ol-p123-' + randomUUID().slice(0,12)
@@ -76,6 +85,21 @@ async function connect() {
   await browser('wait', '#connection-dot.connected')
   await browser('click', '#layer-toggle')
   await browser('wait', '--fn', 'document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
+  const drawer = JSON.parse(await browser('eval', `(() => {
+    const q = s => document.querySelector(s)
+    return {
+      title: q('.drawer-title')?.textContent,
+      actions: ['#refresh-layers','#collapse-all-layers','#layer-drawer-close'].every(s => !!q(s)),
+      tabs: [...document.querySelectorAll('.drawer-tab')].map(b => b.textContent),
+      activeTab: q('.drawer-tab.active')?.textContent,
+      placeholder: q('#layer-filter')?.placeholder,
+    }
+  })()`))
+  assert.equal(drawer.title,'图层树')
+  assert.equal(drawer.actions,true)
+  assert.deepEqual(drawer.tabs,['基础图层','项目图层'])
+  assert.equal(drawer.activeTab,'基础图层')
+  assert.equal(drawer.placeholder,'输入关键字进行过滤')
 }
 async function closeBrowser() { if (browserId) { try { await browser('close') } finally { browserId=undefined } } }
 async function rpc(method, params, name=session) {
@@ -170,6 +194,12 @@ async function p1() {
   await writeFile(file,JSON.stringify(data))
   await browser('upload','#feature-file',file)
   const {id:layerId}=await until('file-imported vector layer with four observations',async()=>(await layers()).find(l=>l.name==='observations' && l.featureCount===4))
+  await browser('fill','#layer-filter','observations')
+  await until('keyword filters the session layer list',async()=> (await browser('get','count','#layer-list .layer-row:not([hidden])'))==='1')
+  await browser('fill','#layer-filter','no-such-layer')
+  assert.equal(await browser('get','count','#layer-list .layer-row:not([hidden])'),'0')
+  await browser('fill','#layer-filter','')
+  await until('filter cleared',async()=> Number(await browser('get','count','#layer-list .layer-row:not([hidden])'))>=2)
   const ref={layerId,featureId:0}, current=()=>ok('get_feature',ref)
   assert.deepEqual((await current()).feature,data.features[0])
   assert.equal((await tool('get_feature',{layerId,featureId:'0'})).isError,true)
@@ -298,10 +328,18 @@ async function p2(layerId,dragged) {
 }
 async function standaloneDefaultTree(){
   const checkbox='[data-default-layer-id="districts"] input[type=checkbox]'
-  await browser('wait',checkbox)
-  await browser('click','#layer-toggle')
+  await until('default tree checkbox',async()=> (await browser('get','count',checkbox))==='1')
+  if (await browser('get','attr','#layer-toggle','aria-expanded') !== 'true') await browser('click','#layer-toggle')
   await browser('wait','--fn','document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
   assert.equal(await browser('get','text','[data-default-group-id="catalog"] > summary'),'地籍目录')
+  assert.equal(await browser('get','count','#default-layer-tree summary .layer-icon'),'1')
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (await browser('eval','[...document.querySelectorAll("#default-layer-tree details")].every(d => !d.open)') === 'true') break
+    await browser('click','#collapse-all-layers')
+    await sleep(100)
+  }
+  assert.equal(await browser('eval','[...document.querySelectorAll("#default-layer-tree details")].every(d => !d.open)'),'true')
+  await browser('click','[data-default-group-id="catalog"] > summary')
   await until('rendered XYZ',()=>requests.has('xyz'))
   const [x,y]=await bounds()
   await expectPixel('rendered product default imagery',x,y,rasterRGB.xyz)
@@ -310,7 +348,10 @@ async function standaloneDefaultTree(){
   const before=(await ok('get_runtime_status')).revision
   await browser('uncheck',checkbox)
   assert.equal((await ok('get_runtime_status')).revision,before,'system presentation is not an undo entry')
-  await browser('reload');await browser('wait',checkbox)
+  await setSelected(true)
+  assert.equal(await browser('get','count','[data-default-layer-id="districts"]:not([hidden])'),'0','已选 hides the unchecked system layer')
+  await setSelected(false)
+  await browser('reload');await until('default tree checkbox after reload',async()=> (await browser('get','count',checkbox))==='1')
   assert.equal(await browser('get','text','[data-default-layer-id="districts"] label span'),'默认地块')
   assert.equal(await browser('is','checked',checkbox),'false','tab override survives reconnect')
   await browser('wait','--fn','!document.querySelector("#undo-edit").disabled && !document.querySelector(".toolbar").inert')
