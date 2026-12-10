@@ -123,6 +123,7 @@ try {
     chrome = spawn(executable, [
       '--headless=new','--no-first-run','--no-default-browser-check','--disable-extensions','--disable-background-networking',
       '--enable-unsafe-swiftshader','--use-angle=swiftshader','--window-size=1400,900',
+      '--remote-debugging-port=0','--use-mock-keychain',
       '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=localhost;127.0.0.1',
       '--user-data-dir=' + profile,preview + '/host',
     ],{stdio:'ignore'})

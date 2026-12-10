@@ -587,13 +587,24 @@ export const VIEWER_CORE_SCRIPT = `  var HISTORY_PREVIEW_ID = new URLSearchParam
   }
 
   function setStatus(state) {
-    var label = state === 'connected' ? '已连接' : (state === 'connecting' ? '连接中…' : '已断开')
+    var status = {
+      connecting: ['连接中', 'connecting'],
+      'socket-open': ['已连接，就绪未确认', ''],
+      restoring: ['恢复中', 'connecting'],
+      ready: ['已就绪', 'connected'],
+      failed: ['恢复失败', 'disconnected'],
+      disconnected: ['已断开', 'disconnected'],
+      replaced: ['会话已被接管', 'disconnected'],
+      restricted: ['连接受限', 'disconnected'],
+      connected: ['已连接', 'connected'],
+    }[state]
+    var label = status[0], tone = status[1]
     var d1 = $('dot'), d2 = $('dot2')
-    if (d1) d1.className = 'dot ' + state
-    if (d2) d2.className = 'dot ' + state
+    if (d1) d1.className = 'dot ' + tone
+    if (d2) d2.className = 'dot ' + tone
     if (pillText) pillText.textContent = label
     if (connText) connText.textContent = label
-    if (connChip) { connChip.className = 'chip ' + state; connChip.textContent = state === 'connected' ? '在线' : (state === 'connecting' ? '连接中' : '离线') }
+    if (connChip) { connChip.className = 'chip ' + tone; connChip.textContent = label }
   }
 
   var sessLabel = $('sessionLabel')

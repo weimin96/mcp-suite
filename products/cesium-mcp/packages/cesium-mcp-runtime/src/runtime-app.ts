@@ -1494,6 +1494,13 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
         if (ws.readyState !== WebSocket.OPEN) return
       }
       const isRuntimeViewer = connectionUrl.searchParams.get('client') === 'runtime-viewer-v1'
+      const reportsReadiness = isRuntimeViewer && connectionUrl.searchParams.get('readiness') === '1'
+      const notifyReadiness = () => {
+        if (!reportsReadiness || ws.readyState !== WebSocket.OPEN || !browserGateway.owns(sessionId, ws)) return
+        ws.send(JSON.stringify({
+          jsonrpc: '2.0', method: 'session.readiness', params: { phase: browserGateway.phase(sessionId) },
+        }))
+      }
       try {
         mapSessions.setConnected(sessionId, true)
       } catch (error) {
@@ -1650,11 +1657,14 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
 
       queueMicrotask(() => {
         if (!browserGateway.owns(sessionId, ws)) return
+        notifyReadiness()
         void restoreMapSessionInBrowser(sessionId, isRuntimeViewer).then(() => {
           browserGateway.restored(sessionId, ws)
+          notifyReadiness()
         }, error => {
           const cause = error instanceof Error ? error : new Error(String(error))
           browserGateway.restoreFailed(sessionId, ws, cause)
+          notifyReadiness()
           logRuntimeEvent('map_session.restore_failed', { sessionId, error: cause.message })
         })
       })

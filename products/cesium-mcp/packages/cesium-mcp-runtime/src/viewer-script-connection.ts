@@ -32,7 +32,7 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
     }
     if (!base) base = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host
     return base + '?session=' + encodeURIComponent(SESSION)
-      + '&client=runtime-viewer-v1'
+      + '&client=runtime-viewer-v1' + '&readiness=1'
   }
 
   function runtimeHttpHeaders() {
@@ -261,7 +261,7 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
 
     socket.onopen = function () {
       if (ws !== socket) return
-      setStatus('connected')
+      setStatus('socket-open')
       log('info', 'WebSocket 已连接')
       startDefaultCatalog()
     }
@@ -273,6 +273,13 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
       if (msg && handleCatalogReply(socket, msg)) return
       if (settleSessionEventReply(socket, msg)) return
       if (!msg || !msg.method) return
+      if (msg.method === 'session.readiness') {
+        if (msg.jsonrpc !== '2.0' || msg.id !== undefined || !msg.params || socket.readyState !== 1) return
+        var phase = msg.params.phase
+        if (phase === 'restoring' || phase === 'ready' || phase === 'failed') setStatus(phase)
+        if (phase === 'failed') log('error', '运行时未能完成会话恢复，可点击“重新连接”。')
+        return
+      }
       if (msg.method === 'session.restoreState') {
         restoreMapSessionState(msg.params || {}).then(function (result) {
           if (msg.id) reply({ id: msg.id, result: result || { success: true } })
@@ -402,18 +409,25 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
       ws = null
       resetCatalogRequest(socket)
       if (event && (event.code === 1008 || event.code === ${VIEWER_REPLACED_CLOSE_CODE})) unavailableCatalog(true)
-      setStatus('disconnected')
+      if (event && event.code === ${VIEWER_REPLACED_CLOSE_CODE}) {
+        setStatus('replaced')
+        log('error', '会话已被其他查看器接管。可使用独立会话，或点击“重新连接”。')
+        return
+      }
+      if (event && event.code === 1008) {
+        setStatus('restricted')
+        log('error', '连接受限。请检查访问权限后重新打开 Viewer。')
+        return
+      }
       var now = Date.now()
       recentCloses = recentCloses.filter(function (t) { return now - t < FLAP_WINDOW_MS })
       recentCloses.push(now)
-      if ((event && (event.code === ${VIEWER_REPLACED_CLOSE_CODE} || event.code === 1008)) || recentCloses.length >= FLAP_LIMIT) {
-        if (connText) connText.textContent = '会话“' + SESSION + '”正被另一个地图查看器占用'
-        if (pillText) pillText.textContent = '会话已被其他页面占用'
-        if (connChip) { connChip.className = 'chip disconnected'; connChip.textContent = '已占用' }
-        log('error', '已停止重连：会话“' + SESSION + '”持续被另一个浏览器页面接管。')
-        log('info', '可使用 ?session=<名称> 打开独立会话，或点击“重新连接”再次尝试。')
+      if (recentCloses.length >= FLAP_LIMIT) {
+        setStatus('disconnected')
+        log('error', '连接频繁中断，已停止自动重连。可点击“重新连接”。')
         return
       }
+      setStatus('disconnected')
       log('info', '连接已断开 — 3 秒后重试')
       reconnectTimer = setTimeout(connect, 3000)
     }
