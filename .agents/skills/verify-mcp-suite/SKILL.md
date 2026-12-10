@@ -88,7 +88,7 @@ docker ps --format '{{.Names}} {{.Status}} {{.Ports}}'
 - 默认图层树：使用管理 UI 的 `/admin/default-layers`、实际 Viewer 加载和 `node scripts/smoke-default-layer-trees.mjs`；不以草稿保存或 API 受理代替 Viewer 已加载。
 - OpenLayers：使用产品 Viewer、Runtime `/mcp`、WFS/WMS/WMTS 与 SQLite 真实恢复脚本；独立产品复验入口为 `node scripts/verify-independent-products.mjs all`。
 - Cesium：通过 MCP `/mcp` 与真实 Viewer WebSocket 操作；使用 Redis 集成、文件重启和 Chromium smoke 验证持久化及 Viewer 恢复。
-- Modra：通过 HTTP/MCP 项目 API 与真实 Web Viewer 验证版本历史、分叉、恢复和导出；独立产品脚本会运行 `scripts/smoke-version-review.mjs`。
+- Modra：通过 HTTP/MCP 项目 API 与真实 Web Viewer 验证版本历史、分叉、恢复和导出；独立产品脚本会运行 `scripts/smoke-version-review.mjs`。可选 OCCT 精确几何内核用 `npm run test:cad-kernel:modra` 单独验证，它不在默认门禁、容器镜像或独立产品脚本内，且需要联网构建 OCCT 源码，边界见 [Modra Runtime](references/features/modra-runtime.md)。
 - 浏览器人工验收使用 `agent-browser` 独立命名 session，不复用用户 Chrome profile。操作后重新 snapshot/读取页面，并独立核对 API、SQLite、文件或导出结果。
 
 ## Assert（权威状态与假成功）
