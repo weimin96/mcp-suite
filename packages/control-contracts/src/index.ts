@@ -77,6 +77,13 @@ export type DefaultLayerNode =
   | {kind:'layer';id:string;name:string;visible:boolean;opacity:number;source:DefaultLayerSource}
 export type DefaultLayerTree = {schemaVersion:1;product:MapProduct;nodes:DefaultLayerNode[]}
 export type PublishedDefaultLayerTree = {revision:number;tree:DefaultLayerTree}
+/** Catalog generation of one control-plane database. It travels as a response header so that
+ * the publication body stays exactly `{revision,tree}` for already deployed Runtimes, which
+ * reject any other field count. A restore of an older database brings back an older epoch, so
+ * the generation must be rotated before running Runtimes accept the restored revisions again. */
+export const CATALOG_EPOCH_HEADER = 'X-MCP-Catalog-Epoch'
+/** Opaque 32-character lowercase hex token; a UUIDv4 without dashes. */
+export const isCatalogEpoch = (value:unknown):value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
 export const MAX_DEFAULT_LAYER_BYTES = 128 * 1024
 export const MAX_DEFAULT_LAYER_NODES = 256
 export const MAX_DEFAULT_LAYER_DEPTH = 8

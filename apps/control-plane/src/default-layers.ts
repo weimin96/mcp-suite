@@ -1,6 +1,7 @@
+import {randomUUID} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import {
-  validateDefaultLayerTree,
+  isCatalogEpoch, validateDefaultLayerTree,
   type DefaultLayerTree, type MapProduct
 } from '@mcp-suite/control-contracts';
 import {Fault} from './model.js';
@@ -55,7 +56,21 @@ export class CatalogRepository{
   }
   state(product:MapProduct){
     const draft=this.draft(product),live=this.release(product);
-    return {product,draft,publishedRevision:live?.revision??0,draftMatchesPublished:!!live&&JSON.stringify(draft.tree)===JSON.stringify(live.tree),history:this.history(product)};
+    return {product,draft,publishedRevision:live?.revision??0,draftMatchesPublished:!!live&&JSON.stringify(draft.tree)===JSON.stringify(live.tree),history:this.history(product),catalogEpoch:this.epoch()};
+  }
+  /** The generation of this database, not of one publication. Every product reports the same value. */
+  epoch(){
+    const row=this.db.prepare('SELECT epoch,previous_epoch,rotated_at FROM mcp_catalog_epoch WHERE singleton=1').get();
+    if(!row||!isCatalogEpoch(row.epoch))throw new Fault(503,'控制面目录代次不可用');
+    const previous=row.previous_epoch===null?null:row.previous_epoch;
+    return {epoch:row.epoch,previousEpoch:isCatalogEpoch(previous)?previous:null,rotatedAt:String(row.rotated_at)};
+  }
+  /** Call only after a full-database restore. Normal publish/rollback stays monotonic; this is the
+   * one operation that tells running Runtimes their cached generation is no longer authoritative. */
+  rotateEpoch(){
+    const current=this.epoch(),epoch=randomUUID().replaceAll('-',''),rotatedAt=new Date().toISOString();
+    this.db.prepare('UPDATE mcp_catalog_epoch SET epoch=?,previous_epoch=?,rotated_at=? WHERE singleton=1').run(epoch,current.epoch,rotatedAt);
+    return {epoch,previousEpoch:current.epoch,rotatedAt};
   }
   private storeDraft(product:MapProduct,expected:number,tree:DefaultLayerTree){
     this.db.prepare(`INSERT INTO mcp_default_layer_drafts(product,revision,document,updated_at) VALUES(?,?,?,?)

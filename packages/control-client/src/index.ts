@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 
 import {
-  controlRecord, hasControlKeyPrefix, isControlProduct, isControlUuid, isMapProduct,
+  CATALOG_EPOCH_HEADER, controlRecord, hasControlKeyPrefix, isCatalogEpoch, isControlProduct, isControlUuid, isMapProduct,
   MAX_DEFAULT_LAYER_BYTES, readControlGrantReply, readRuntimeHeartbeat, runtimeCounterNames, validateDefaultLayerTree,
   type ControlGrantReply, type ControlProduct, type MapProduct, type PublishedDefaultLayerTree, type RuntimeCounters,
   type RuntimeHeartbeatRequest,
@@ -155,6 +155,10 @@ export function createRuntimeHeartbeat(
 /** One reader per Runtime and product. Local files are deliberately outside this transport.
  * Only transient connection failures / 5xx may use its last known publication.
  * A successful withdrawal or rejection clears that snapshot, including for subsequent retries.
+ * A published revision is immutable and must move forward within one catalog generation, so a
+ * smaller revision is rejected as a rollback. A different generation is authoritative: the
+ * operator restored an older database and rotated the generation, so any revision it reports is
+ * current. Control planes without the generation header keep the revision-only behaviour.
  * Never follow redirects or expose the service bearer to the browser. */
 export function createDefaultLayerReader(config:ControlConfig, product:MapProduct):()=>Promise<PublishedDefaultLayerTree|null> {
   if (!isMapProduct(product)) throw new ControlError(400,'Invalid map product')
@@ -163,6 +167,7 @@ export function createDefaultLayerReader(config:ControlConfig, product:MapProduc
   const endpoint=authority.url+'/api/control/v1/default-layers/'+product
   const headers={authorization:'Bearer '+authority.adapterToken,accept:'application/json'}
   let last:PublishedDefaultLayerTree|null=null
+  let generation:string|undefined
   let loading:Promise<PublishedDefaultLayerTree|null>|undefined
   const unavailable=()=>new ControlError(503,'MCP default layer publication unavailable')
   const transient=():PublishedDefaultLayerTree=>{
@@ -198,8 +203,14 @@ export function createDefaultLayerReader(config:ControlConfig, product:MapProduc
           !Number.isSafeInteger(body.revision) || body.revision<1) throw unavailable()
       snapshot={revision:body.revision,tree:validateDefaultLayerTree(body.tree,product)}
     } catch {throw unavailable()}
-    if (last && snapshot.revision<last.revision) throw unavailable()
-    if (!last || snapshot.revision!==last.revision) last=snapshot
+    const reported=response.headers.get(CATALOG_EPOCH_HEADER)
+    // An absent or malformed generation header means an older control plane: keep revision-only
+    // protection. An invalid value is never treated as a reset.
+    const nextGeneration=isCatalogEpoch(reported)?reported:undefined
+    const reset=last!==null&&nextGeneration!==undefined&&generation!==undefined&&nextGeneration!==generation
+    if (!reset && last && snapshot.revision<last.revision) throw unavailable()
+    if (nextGeneration!==undefined) generation=nextGeneration
+    if (reset || !last || snapshot.revision!==last.revision) last=snapshot
     return last
   }
   return async()=>{

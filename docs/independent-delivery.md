@@ -34,7 +34,7 @@ node apps/control-plane/dist/snapshot.js /private/data/control.sqlite /private/b
 node apps/control-plane/dist/snapshot.js /private/backups/control-point-in-time.sqlite /private/recovery/control-verified.sqlite
 ```
 
-这两次备份不是跨库事务。需要同一业务切换点时先冻结管理写入并停用所有产品编辑入口；若有新授权、禁用或撤销操作，不能直接用历史控制库恢复对外服务，否则可能复活已禁用的 Key。按[控制面切换说明](independent-control.md)核对最新授权、Space ID、授权范围和冻结状态；保留现行库，不要直接覆盖。OpenLayers 切换前停止旧写入端，配置新的 `OPENLAYERS_STATE_PATH`；撤销切换时同样禁止新旧库同时写。独立默认图层文件、业务图源目录、凭据和外部 WFS 数据不在 OpenLayers 会话库里，需要分别管理。
+这两次备份不是跨库事务。需要同一业务切换点时先冻结管理写入并停用所有产品编辑入口；若有新授权、禁用或撤销操作，不能直接用历史控制库恢复对外服务，否则可能复活已禁用的 Key。按[控制面切换说明](independent-control.md)核对最新授权、Space ID、授权范围和冻结状态；保留现行库，不要直接覆盖。整库恢复到较早快照后还要轮转控制面的目录代次，否则运行中的 Runtime 会继续拒绝恢复出的发布版本，步骤见[默认图层树](default-layer-trees.md#整库恢复到旧快照后必须轮转目录代次)。OpenLayers 切换前停止旧写入端，配置新的 `OPENLAYERS_STATE_PATH`；撤销切换时同样禁止新旧库同时写。独立默认图层文件、业务图源目录、凭据和外部 WFS 数据不在 OpenLayers 会话库里，需要分别管理。
 
 OpenLayers 工具采用 SQLite 在线备份 API，先验证私有来源、应用标识、支持的格式和表结构，再检查快照完整性与外键，以不覆盖方式发布独立文件。它复制整库，包括已有会话、可撤销/重做历史、幂等提交记录和同库扩展数据，而不是导出当前画面。复验命令：
 

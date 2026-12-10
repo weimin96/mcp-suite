@@ -46,13 +46,15 @@ MCP_CONTROL_SQLITE_PATH=/path/to/control.sqlite \
   node apps/control-plane/dist/migrate.js /path/to/offline-registry-copy.json --apply
 ```
 
-### SQLite v3 升级与恢复
+### SQLite v3/v4 升级与恢复
 
-SQLite v3 独立存储 Space。管理员可用 `GET /api/admin/spaces` 列出 Space，或用 `POST /api/admin/spaces` 提交 `{ "name": "项目空间" }` 创建 Space，响应为 `{ id, name, createdAt }`。现有 `POST /api/admin/keys` 接受可选的 `spaceId`。指定时向已存在的 Space 签发独立 Key。省略时在同一事务创建 Space 和 Key，Space 沿用该 Key 的名称。轮换、禁用和产品授权均作用于单个 Key。
+SQLite v3 独立存储 Space。v4 只新增一张目录代次表，不重写任何 Key、Space、默认图层或冻结状态。管理员可用 `GET /api/admin/spaces` 列出 Space，或用 `POST /api/admin/spaces` 提交 `{ "name": "项目空间" }` 创建 Space，响应为 `{ id, name, createdAt }`。现有 `POST /api/admin/keys` 接受可选的 `spaceId`。指定时向已存在的 Space 签发独立 Key。省略时在同一事务创建 Space 和 Key，Space 沿用该 Key 的名称。轮换、禁用和产品授权均作用于单个 Key。
 
 1. 停止旧控制面的写入，使用 [SQLite 快照工具](independent-delivery.md) 将原数据库备份到新的私有路径，再从备份恢复一份待升级副本。保留原数据库、迁移前快照和旧版本制品。运行中的 SQLite 可能还有 WAL 数据，直接复制主文件可能遗漏提交。
-2. 用新版本启动待升级副本。私有 SQLite v1/v2 在启动时通过单个事务升级到 v3。迁移按原 Space ID 回填，以 `created_at`、Key ID 的顺序选取首个 Key 的名称和时间，包含只被禁用 Key 引用的 Space。Key 记录与冻结状态原样保留。同库外键保证每个 Key 引用已存在的 Space。迁移失败时，SQLite 回滚迁移事务。
+2. 用新版本启动待升级副本。私有 SQLite v1/v2 在启动时通过单个事务依次升级到 v4：先补 v3 的 Space 迁移，再建 v4 的目录代次表；已存在的 v3 库只执行 v4 这一步。迁移按原 Space ID 回填，以 `created_at`、Key ID 的顺序选取首个 Key 的名称和时间，包含只被禁用 Key 引用的 Space。Key 记录与冻结状态原样保留。同库外键保证每个 Key 引用已存在的 Space。迁移失败时，SQLite 回滚迁移事务。
 3. 切换前核实 `/readyz`、Space ID、Key 的产品权限和禁用状态。验收前保持管理写入停用。如果验收失败且新库尚无管理变更，停止新版本，用旧版本及原数据库或恢复出的迁移前副本重新启动。只允许一个写入入口。
-4. 如果 v3 已发生管理变更，使用最新 v3 SQLite 快照和支持 v3 的控制面恢复到新路径。直接恢复迁移前文件可能丢失新增 Space 或重新启用旧 Key。完整快照保留无 Key 的 Space、授权、冻结状态和默认图层数据。
+4. 如果 v3 已发生管理变更，使用最新 v4 SQLite 快照和支持 v4 的控制面恢复到新路径。直接恢复迁移前文件可能丢失新增 Space 或重新启用旧 Key。完整快照保留无 Key 的 Space、授权、冻结状态、目录代次和默认图层数据。
+
+恢复到较早的整库快照后，运行中的 Runtime 会因 revision 变小而继续拒绝，直到重启。恢复后必须先按[默认图层树](default-layer-trees.md#整库恢复到旧快照后必须轮转目录代次)轮转一次目录代次；正常发布和回滚不需要轮转。
 
 `node apps/control-plane/dist/export.js --freeze-and-export <新的快照路径>` 仍输出 v2 Key 注册表，供独立模式 Modra 等兼容消费者回放。该格式保留 Key 记录及其 Space ID。无 Key 的 Space、独立 Space 名称和默认图层需通过完整 SQLite 快照恢复。控制面 JSON 导入要求目标注册表中没有 Space 或 Key。只有确认兼容端写入入口已停止且 SQLite 是唯一写入来源时，才可用 `--resume-writes` 解冻。独立模式 Modra 回放以仓库内版本验收，历史线上镜像、Redis 多实例、Docker/Jenkins、灰度和真实生产数据需要另外验收。
