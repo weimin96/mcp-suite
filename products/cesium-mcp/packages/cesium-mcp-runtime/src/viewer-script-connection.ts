@@ -124,15 +124,17 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
     delete pendingEventAcks[msg.id]
     if (msg.error) {
       pending.reject(new Error(msg.error.message || '会话事件被拒绝'))
+    } else if (pending.requiresAck && (!msg.result || msg.result.accepted !== true || msg.result.eventId !== pending.eventId)) {
+      pending.reject(new Error('会话事件未收到有效确认'))
     } else {
       pending.resolve(msg.result || { accepted: true, eventId: pending.eventId })
     }
     return true
   }
 
-  function sendSessionEvent(type, payload, eventId) {
-    var socket = ws
-    if (!socket || socket.readyState !== 1) {
+  function sendSessionEvent(type, payload, eventId, commandSocket) {
+    var socket = commandSocket || ws
+    if (!socket || socket !== ws || socket.readyState !== 1) {
       return Promise.reject(new Error('WebSocket 尚未连接'))
     }
     var stableEventId = eventId || ('event_' + Date.now() + '_' + (++browserEventCounter))
@@ -145,6 +147,7 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
       pendingEventAcks[requestId] = {
         socket: socket,
         eventId: stableEventId,
+        requiresAck: Boolean(commandSocket),
         resolve: resolve,
         reject: reject,
         timer: timer,
@@ -187,6 +190,23 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
     })
   }
 
+  // A successful bridge result confirms the camera change. The event ACK confirms its save.
+  async function confirmCommandCameraView(socket, result) {
+    try {
+      if (socket !== ws || socket.readyState !== 1) throw new Error('原 WebSocket 连接已断开')
+      if (suppressViewSync) throw new Error('地图会话正在恢复')
+      userCameraInteractionPending = false
+      var view = bridge && bridge.getView ? bridge.getView() : null
+      if (!view) throw new Error('无法读取当前视角')
+      await sendSessionEvent('view.changed', view, undefined, socket)
+      return result
+    } catch (err) {
+      var message = '相机已应用，视角保存未确认：' + (err && err.message ? err.message : String(err))
+      log('error', message)
+      return { success: false, cameraApplied: true, viewSaveStatus: 'unconfirmed', error: message }
+    }
+  }
+
   function isCameraMutationCommand(action) {
     return action === 'flyTo'
       || action === 'setView'
@@ -223,6 +243,10 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
       return
     }
     ws = socket
+    // A previous socket's restore must not release camera sync for this connection.
+    restoreGeneration++
+    suppressViewSync = true
+    userCameraInteractionPending = false
     var urlEl = $('connUrl')
     if (urlEl) urlEl.textContent = wsUrl()
 
@@ -236,12 +260,14 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
     }
 
     socket.onopen = function () {
+      if (ws !== socket) return
       setStatus('connected')
       log('info', 'WebSocket 已连接')
       startDefaultCatalog()
     }
 
     socket.onmessage = function (event) {
+      if (ws !== socket) return
       var msg
       try { msg = JSON.parse(event.data) } catch (err) { return }
       if (msg && handleCatalogReply(socket, msg)) return
@@ -302,6 +328,9 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
       if (msg.method === 'screenshot' || isLayerMutationCommand(msg.method) || isCameraMutationCommand(msg.method)) requestParentMapOpen()
       Promise.resolve()
         .then(function () {
+          if (isCameraMutationCommand(msg.method) && (ws !== socket || socket.readyState !== 1)) {
+            throw new Error('原 WebSocket 连接已断开')
+          }
           if (msg.method === 'screenshot') {
             return waitForVisibleMap().then(function () { return bridge.execute({ action: msg.method, params: msg.params || {} }) })
           }
@@ -351,7 +380,7 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
             if (isLayerMutationCommand(msg.method)) refreshLayers()
           }
           if (isCameraMutationCommand(msg.method) && (!result || result.success !== false)) {
-            return syncCameraView(true).then(function () { return result })
+            return confirmCommandCameraView(socket, result)
           }
           return result
         })
@@ -434,7 +463,12 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
   if (reconnectBtn) reconnectBtn.addEventListener('click', function () {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
     recentCloses = []
-    if (ws) { try { ws.close() } catch (err) { /* ignore */ } ws = null }
+    if (ws) {
+      var previous = ws
+      ws = null
+      failPendingEventAcks(previous, '会话事件确认前 WebSocket 已断开')
+      try { previous.close() } catch (err) { /* ignore */ }
+    }
     connect()
   })
 

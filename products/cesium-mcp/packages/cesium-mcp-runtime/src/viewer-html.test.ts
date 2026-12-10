@@ -66,7 +66,7 @@ describe('getViewerHtml', () => {
 
   it('supports acknowledged browser-originated session events', () => {
     const script = inlineScript(html)
-    expect(script).toContain('function sendSessionEvent(type, payload, eventId)')
+    expect(script).toContain('function sendSessionEvent(type, payload, eventId, commandSocket)')
     expect(script).toContain("method: 'session.event'")
     expect(script).toContain('pendingEventAcks[requestId]')
     expect(script).toContain('会话事件确认超时')
@@ -252,7 +252,7 @@ describe('getViewerHtml', () => {
     expect(script).toContain('bridge && bridge.getView ? bridge.getView() : null')
     expect(script).toContain('if (!force && !userCameraInteractionPending) return Promise.resolve()')
     expect(script).toContain("action === 'setView'")
-    expect(script).toContain('return syncCameraView(true).then(function () { return result })')
+    expect(script).toContain('return confirmCommandCameraView(socket, result)')
   })
 
   it('supports map artifact export and authenticated downloads', () => {
