@@ -21,6 +21,25 @@ const $ = <T extends HTMLElement>(id: string): T => {
 }
 
 const sessionId = new URLSearchParams(location.search).get('sessionId') || 'default'
+const layerToggle = $<HTMLButtonElement>('layer-toggle')
+const layerDrawer = $('layer-drawer')
+const toggleLayerDrawer = (open: boolean): void => {
+  layerDrawer.setAttribute('aria-hidden', String(!open))
+  if (open) layerDrawer.removeAttribute('inert')
+  else layerDrawer.setAttribute('inert', '')
+  const label = open ? '收起图层面板' : '展开图层面板'
+  layerToggle.setAttribute('aria-expanded', String(open))
+  layerToggle.setAttribute('aria-label', label)
+  layerToggle.title = label
+}
+toggleLayerDrawer(false)
+layerToggle.addEventListener('click', () => toggleLayerDrawer(layerToggle.getAttribute('aria-expanded') !== 'true'))
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && layerToggle.getAttribute('aria-expanded') === 'true') {
+    toggleLayerDrawer(false)
+    layerToggle.focus()
+  }
+})
 const viewerTicket = new URLSearchParams(location.hash.slice(1)).get('ticket')
 if (viewerTicket) history.replaceState(null, '', `${location.pathname}${location.search}`)
 const runtimeOrigin = __OPENLAYERS_RUNTIME_ORIGIN__ || window.location.origin

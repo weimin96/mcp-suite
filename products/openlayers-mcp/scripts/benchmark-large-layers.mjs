@@ -73,6 +73,7 @@ async function waitPaint(point,overview=false){
 }
 const pan=(p,z=12)=>rpc('set_view',{longitude:p.x,latitude:p.y,zoom:z,durationMs:0})
 async function previewUI(catalog){
+  await browser('click','#layer-toggle');await browser('wait','--fn','document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
   await browser('click','#business-layer-panel summary');await browser('wait','[data-action=preview-source]')
   const sel='[data-role=approved-source]'
   async function preview(id,expected){

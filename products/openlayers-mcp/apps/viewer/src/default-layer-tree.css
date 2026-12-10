@@ -1,4 +1,4 @@
-#default-layer-tree {max-height:35vh;overflow:auto;flex-shrink:0;font-size:12px;border-bottom:1px solid var(--border);margin-bottom:8px;padding:0 4px 8px;color:#475467}
+#default-layer-tree {max-height:35vh;overflow:auto;flex-shrink:0;font-size:12px;padding:0 4px 8px;color:#475467}
 .default-header,.default-layer-row {display:flex;align-items:center;gap:5px;min-height:25px}
 .default-header {justify-content:space-between}
 #default-layer-tree button {border:0;background:transparent;color:var(--accent);cursor:pointer;font-size:11px}

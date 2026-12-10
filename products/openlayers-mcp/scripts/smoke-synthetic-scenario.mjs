@@ -93,6 +93,8 @@ try{
   await ok('set_view',{...manifest.view,durationMs:0})
   await ok('add_business_layer',{sourceId:remote,id:remote})
   await reachWfs()
+  await browser('click','#layer-toggle')
+  await browser('wait','--fn','document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
   const [longitude,latitude]=sources.get('residents').features.find(f=>f.id===7).geometry.coordinates
   await ok('set_view',{longitude,latitude,zoom:15,durationMs:0});await live(7)
   await browser('click','[data-mode="select"]')
@@ -180,6 +182,8 @@ try{
   const hits=wfs.requests.length
   await enter();await reachWfs();assert.equal((await live(7)).properties.demand,1)
   assert.ok(wfs.requests.length>hits,'restored Viewer refetched live rows; no viewport data restored from SQLite')
+  await browser('click','#layer-toggle')
+  await browser('wait','--fn','document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
   const dataRequests=wfs.requests.filter(r=>r.typeName===wfs.typeNames.residents)
   assert.ok(dataRequests.length>=2)
   assert.ok(dataRequests.every(r=>r.method==='GET'&&String(r.request).toLowerCase()==='getfeature'))

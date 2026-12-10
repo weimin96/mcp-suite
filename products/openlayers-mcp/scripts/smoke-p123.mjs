@@ -74,6 +74,8 @@ async function connect() {
   await browser('open', origin + '/?sessionId=' + session)
   await until('hydrated Viewer', async () => (await ok('get_runtime_status')).connected)
   await browser('wait', '#connection-dot.connected')
+  await browser('click', '#layer-toggle')
+  await browser('wait', '--fn', 'document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
 }
 async function closeBrowser() { if (browserId) { try { await browser('close') } finally { browserId=undefined } } }
 async function rpc(method, params, name=session) {
@@ -297,6 +299,8 @@ async function p2(layerId,dragged) {
 async function standaloneDefaultTree(){
   const checkbox='[data-default-layer-id="districts"] input[type=checkbox]'
   await browser('wait',checkbox)
+  await browser('click','#layer-toggle')
+  await browser('wait','--fn','document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
   assert.equal(await browser('get','text','[data-default-group-id="catalog"] > summary'),'地籍目录')
   await until('rendered XYZ',()=>requests.has('xyz'))
   const [x,y]=await bounds()
