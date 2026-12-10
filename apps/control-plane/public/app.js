@@ -22,6 +22,10 @@ function leaveView(){
   hideIssued();
   $('records').replaceChildren();
   $('runtimes').replaceChildren();
+  $('monitor-status').textContent='';
+  $('monitor-sample').hidden=true;
+  $('monitor-sampled-at').textContent='';
+  $('monitor-sampled-at').removeAttribute('datetime');
 }
 function reset(){
   session=undefined;
@@ -126,35 +130,47 @@ function renderKeys(scope,records){
     root.append(article);
   }
 }
-function renderMonitor(scope,runtimes){
-  const root=$('runtimes');
-  root.replaceChildren();
-  for(const runtime of runtimes.filter(r=>scope.session.products.includes(r.product))){
+function renderMonitor(scope,runtimes,stale=false){
+  const cards=runtimes.filter(r=>scope.session.products.includes(r.product)).map(runtime=>{
     const article=document.createElement('article');
     const state={reachable:'在线',unavailable:'无有效心跳',unconfigured:'未配置'}[runtime.state]??runtime.state;
     article.append(
-      text('h3',labels[runtime.product]+' · '+state),
+      text('h3',labels[runtime.product]+' · '+(stale?'上次观测：':'')+state),
       text('p','MCP 会话 '+(runtime.mcpSessions??'未知')+'　Viewer '+(runtime.viewerConnected??'未知')+'　就绪 '+(runtime.viewerReady??'未知')+'　在途请求 '+(runtime.inFlightRequests??'未知')),
       text('small','最近心跳：'+(runtime.lastHeartbeatAt?new Date(runtime.lastHeartbeatAt).toLocaleString():'未收到'))
     );
     for(const instance of runtime.instances)article.append(text('p','实例 '+instance.instanceId));
-    root.append(article);
-  }
+    return article;
+  });
+  $('runtimes').replaceChildren(...cards);
 }
 async function refresh(scope){
   if(!hasView(scope)||scope.page==='catalog')return;
   clearTimeout(scope.timer);
   const read=latestRead(scope,()=>hasView(scope));
   const monitoring=scope.page==='monitor';
+  const signal=monitoring?AbortSignal.any([read.signal,AbortSignal.timeout(10000)]):read.signal;
   try{
-    const data=await request(scope,monitoring?'/api/admin/monitor':'/api/admin/keys','GET',undefined,read.signal);
+    const data=await request(scope,monitoring?'/api/admin/monitor':'/api/admin/keys','GET',undefined,signal);
     if(!read.active())return;
     if(monitoring){
+      signal.throwIfAborted();
       renderMonitor(scope,data.runtimes);
-      $('status').textContent='';
+      scope.lastRuntimes=data.runtimes;
+      const sampledAt=new Date();
+      $('monitor-sampled-at').dateTime=sampledAt.toISOString();
+      $('monitor-sampled-at').textContent=sampledAt.toLocaleString();
+      $('monitor-sample').hidden=false;
+      $('monitor-status').textContent='';
     }else renderKeys(scope,data);
   }catch(error){
-    if(read.active())formError(error);
+    if(!read.active())return;
+    if(monitoring){
+      const detail=error.name==='TimeoutError'?'采样超时':error.status?error.message:'';
+      const status=scope.lastRuntimes?'刷新失败，数据陈旧':'监控数据不可用';
+      $('monitor-status').textContent=status+(detail?'（'+detail+'）':'')+(scope.lastRuntimes?' · ':'');
+      if(scope.lastRuntimes)renderMonitor(scope,scope.lastRuntimes,true);
+    }else formError(error);
   }finally{
     if(read.active()){
       read.finish();
@@ -184,7 +200,10 @@ async function route(){
   if(page==='catalog'){
     try{await editor.open(session.products.filter(p=>p==='cesium'||p==='openlayers'));}
     catch(error){if(hasView(scope))formError(error);}
-  }else await refresh(scope);
+  }else{
+    if(page==='monitor')$('monitor-status').textContent='正在采样…';
+    await refresh(scope);
+  }
 }
 $('login').onsubmit=async event=>{
   event.preventDefault();
