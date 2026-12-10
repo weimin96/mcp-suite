@@ -83,6 +83,14 @@ function decodeMessage(raw: RawData): ViewerMessage {
   if (message.type === 'session_hydrated' && Number.isSafeInteger(message.revision) && Number(message.revision) >= 0) {
     return message as unknown as ViewerMessage
   }
+  if (message.type === 'session_view_commit' &&
+    typeof message.id === 'string' && message.id.length > 0 && message.id.length <= 128 &&
+    Number.isSafeInteger(message.baseRevision) && Number(message.baseRevision) >= 0 &&
+    message.view !== null && typeof message.view === 'object' && !Array.isArray(message.view)) {
+    // The view contract (WGS84 bounds, exact fields) is enforced by the store.
+    if (message.commandResult !== undefined) throw new TypeError('Invalid map mutation result')
+    return message as unknown as ViewerMessage
+  }
   if ((message.type === 'session_commit' || message.type === 'session_history') &&
     typeof message.id === 'string' && message.id.length > 0 && message.id.length <= 128 &&
     Number.isSafeInteger(message.baseRevision) && Number(message.baseRevision) >= 0 &&
@@ -289,7 +297,9 @@ export class MapCommandBroker {
     try {
       const state = this.sessions.load(sessionId)
       viewer.awaitingHydration = state.revision
-      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,review:true,...state,
+      // viewCommit is additive: older Viewers ignore it and keep sending full
+      // snapshots, while newer Viewers use it only after seeing this flag.
+      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,review:true,viewCommit:true,...state,
         ...(this.defaultLayers?{defaultLayers:true}:{})}))
     } catch {
       // The preceding commit may already be durable. Force fresh hydration on
@@ -454,7 +464,7 @@ export class MapCommandBroker {
           if (message.revision === viewer.awaitingHydration) viewer.awaitingHydration = undefined
           return
         }
-        if (message.type === 'session_commit' || message.type === 'session_history') {
+        if (message.type === 'session_commit' || message.type === 'session_view_commit' || message.type === 'session_history') {
           this.applyViewerEdit(sessionId, viewer, message)
           return
         }

@@ -12,8 +12,8 @@ function harness() {
     restore: s=>{ map = structuredClone(s ?? make()); restores++ },changed:()=>{},
   })
   channel.attach({send:p=>packets.push(p),close:()=>{closed=true}})
-  const sync = (revision=0, snapshot:MapSessionSnapshot|null=null, durable=true) => {
-    channel.receive({type:'session_sync', revision, snapshot, durable})
+  const sync = (revision=0, snapshot:MapSessionSnapshot|null=null, durable=true, viewCommit=false) => {
+    channel.receive({type:'session_sync', revision, snapshot, durable, ...(viewCommit?{viewCommit:true}:{})})
   }
   return {channel,packets,sync,set:(z:number)=>{map=make(z)},zoom:()=>map.view.zoom,closed:()=>closed,restores:()=>restores}
 }
@@ -99,5 +99,38 @@ describe('Viewer persistence channel',()=>{
     h.channel.receive({type:'session_commit_result',id,success:true,revision:9})
     await Promise.all([first,second]);await h.channel.saveGesture()
     expect(h.packets).toHaveLength(2);expect(h.packets.at(-1)).toMatchObject({snapshot:make(15)})
+  })
+  it('uses the negotiated camera-only commit and keeps the legacy snapshot path without it',async()=>{
+    const h=harness();h.sync(4,make(10),true,true);h.set(12)
+    const saving=h.channel.saveGesture();await tick()
+    const packet=h.packets.at(-1)!
+    expect(packet).toMatchObject({type:'session_view_commit',baseRevision:4,view:make(12).view})
+    expect(packet).not.toHaveProperty('snapshot')
+    expect(JSON.stringify(packet)).not.toContain('layers')
+    h.channel.receive({type:'session_commit_result',id:packet.id,success:true,revision:5})
+    await saving
+    expect(h.channel.mapRevision).toBe(5)
+    await h.channel.saveGesture()
+    expect(h.packets).toHaveLength(2)
+    // MCP writes (including set_view) keep the original full-snapshot path.
+    const mcp=h.channel.mutate('mcp-set-view',()=>h.set(13))
+    await tick()
+    expect(h.packets.at(-1)).toMatchObject({type:'session_commit',id:'mcp-set-view',baseRevision:5,snapshot:make(13)})
+    h.channel.receive({type:'session_commit_result',id:'mcp-set-view',success:true,revision:6})
+    await mcp
+
+    const legacy=harness();legacy.sync(4,make(10));legacy.set(12)
+    const pending=legacy.channel.saveGesture();await tick()
+    expect(legacy.packets.at(-1)).toMatchObject({type:'session_commit',baseRevision:4,snapshot:make(12)})
+    legacy.channel.receive({type:'session_commit_result',id:legacy.packets.at(-1)!.id,success:true,revision:5})
+    await pending
+  })
+  it('rolls the camera back when a camera-only commit is rejected',async()=>{
+    const h=harness();h.sync(4,make(10),true,true);h.set(12)
+    const saving=h.channel.saveGesture();await tick()
+    const {id}=h.packets.at(-1)!
+    h.channel.receive({type:'session_commit_result',id,success:false,revision:5,error:'conflict'})
+    await expect(saving).rejects.toThrow('conflict')
+    expect(h.zoom()).toBe(10);expect(h.channel.ready).toBe(false)
   })
 })
