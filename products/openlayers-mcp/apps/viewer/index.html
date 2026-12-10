@@ -8,29 +8,9 @@
   </head>
   <body>
     <div id="app">
-      <header class="topbar">
-        <h1 class="sr-only">OpenLayers GIS MCP</h1>
-        <div class="brand"><span class="brand-mark">O</span><span>OpenLayers MCP</span></div>
-        <div class="toolbar" role="toolbar" aria-label="地图工具">
-          <button id="undo-edit" class="tool-button" type="button" title="撤销上一次图层修改" hidden disabled>撤销</button>
-          <button id="review-open" class="tool-button" type="button" hidden>编辑审核</button>
-          <button id="redo-edit" class="tool-button" type="button" title="重做上一次图层修改" hidden disabled>重做</button>
-          <button class="tool-button active" data-mode="none" type="button">浏览</button>
-          <button class="tool-button" data-mode="select" type="button">点选</button>
-          <button class="tool-button" data-mode="edit-geometry" type="button" title="点选要素，编辑 WGS84 坐标">编辑几何</button>
-          <button class="tool-button" data-mode="vertices" type="button" title="点选要素后拖动、插入或删除顶点">顶点</button>
-          <button class="tool-button" data-mode="box-select" type="button">框选</button>
-          <span class="toolbar-divider"></span>
-          <button class="tool-button" data-mode="draw-point" type="button">画点</button>
-          <button class="tool-button" data-mode="draw-line" type="button">画线</button>
-          <button class="tool-button" data-mode="draw-polygon" type="button">画面</button>
-          <button class="tool-button" id="feature-snap-toggle" type="button" aria-pressed="true" title="绘制或编辑时吸附到可见要素的顶点（10 像素）">顶点吸附</button>
-          <span class="toolbar-divider"></span>
-          <button class="tool-button" data-mode="measure-distance" type="button">测距</button>
-          <button class="tool-button" data-mode="measure-area" type="button">测面</button>
-        </div>
-        <div class="connection"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">连接中</span></div>
-      </header>
+      <h1 class="sr-only">OpenLayers GIS MCP</h1>
+      <div id="viewer-toolbar-host"></div>
+      <div id="viewer-tool-drawer-host"></div>
       <main class="workspace">
         <section class="map-panel">
           <button class="layer-toggle" id="layer-toggle" type="button" aria-expanded="false" aria-controls="layer-drawer" title="展开图层面板" aria-label="展开图层面板"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m8 2.25 5.5 2.75L8 7.75 2.5 5 8 2.25Z"/><path d="m2.5 8 5.5 2.75L13.5 8"/><path d="m2.5 11 5.5 2.75 5.5-2.75"/></svg></button>

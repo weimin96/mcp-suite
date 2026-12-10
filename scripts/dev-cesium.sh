@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+npm run build:viewer-ui
 npm run build:map-connection
 npm run build -w cesium-mcp-contracts
 npm run build -w cesium-mcp-bridge
