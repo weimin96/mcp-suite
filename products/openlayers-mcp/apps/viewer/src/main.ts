@@ -6,6 +6,7 @@ import {editingMessage,topologyIssue} from './topology-message'
 import {loadBusinessLayerCatalog,mountBusinessLayerPanel} from './business-layer-panel'
 import {mountDefaultTree} from './default-layer-tree'
 import { localId, SessionChannel } from './session-channel'
+import { featurePatchFor } from './feature-patch'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
 import { isMapToolName, mapToolWrites, type LayerMetadataPatch, type MapLayerSummary, type MapToolName } from '@openlayers-mcp/contracts'
@@ -122,9 +123,11 @@ function execute(action: MapToolName, params: Record<string,unknown>, id = local
   }
   if (!mapToolWrites[action]) return session.run(apply)
   const patch = layerMetadataPatchFor(action, params)
+  // Content edits commit the affected feature documents only; edits a patch cannot
+  // express (and Runtimes without the capability) keep the full snapshot.
   return patch
     ? session.mutateLayerMetadata(id, patch, apply, includeCommandResult)
-    : session.mutate(id, apply, includeCommandResult)
+    : session.mutateFeaturePatch(id, apply, data => featurePatchFor(action, params, data), includeCommandResult)
 }
 const review=mountEditReview(session)
 const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,

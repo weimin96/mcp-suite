@@ -40,6 +40,11 @@ export function summarizeLayer(layer: MapLayerSummary): MapLayerSummary {
 
 export { parseSessionSnapshot, parseSessionView, MAX_SESSION_SNAPSHOT_BYTES } from './session-snapshot.js'
 export { applyLayerMetadataPatch, parseLayerMetadataPatch, LayerPatchError } from './layer-patch.js'
+export { applyFeaturePatch, parseFeaturePatch, FeaturePatchError } from './feature-patch.js'
+export {
+  checkAttributeValues, parseAttributePatch, patchAttributes, plainAttributes, sameAttributeValue,
+  type AttributePatch,
+} from './attribute-patch.js'
 export { runSpatialAnalysis } from './spatial-analysis.js'
 export { prepareSpatialResult } from './spatial-result.js'
 export { diagnoseTopology, assertEditableTopology } from './p6-topology.js'

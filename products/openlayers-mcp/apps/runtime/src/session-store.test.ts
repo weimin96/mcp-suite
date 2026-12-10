@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { randomUUID } from 'node:crypto'
 import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -321,6 +322,139 @@ describe('metadata-only layer patches', () => {
     expect(store.mutationReceipt('p','move-op')).toMatchObject({status:'committed',revision:2})
     expect(store.commitLayerPatchOperation('p',1,{layerId:'feature-layer',index:1},operation,
       {id:'feature-layer',index:1})).toMatchObject({revision:2,replayed:true})
+    expect(store.status('p').revision).toBe(2)
+    expect(history()).toEqual([{direction:'undo',n:2}])
+  })
+})
+
+describe('content-only feature patches', () => {
+  let dir: string, path: string, store: SessionStore
+  const editable = (): MapSessionSnapshot => ({
+    version:1,view:{center:[114,22],zoom:8,rotation:0},
+    layers:[
+      {id:'sites',name:'sites',type:'geojson',visible:true,style:{},data:{type:'FeatureCollection',features:[
+        {type:'Feature',id:1,geometry:{type:'Point',coordinates:[114,22]},properties:{city:'深圳'}},
+        {type:'Feature',id:'two',geometry:null,properties:{city:'广州'}},
+      ]}},
+      {id:'other',name:'other',type:'drawing',visible:true,style:{},data:{type:'FeatureCollection',features:[
+        {type:'Feature',id:9,geometry:null,properties:{a:1}},
+      ]}},
+    ],
+  })
+  const row = (sid='p') => readOnly(path, db =>
+    db.prepare('SELECT layers_json,layers_hash,view_json FROM ol_session WHERE sid=?').get(sid)) as
+    {layers_json:string;layers_hash:string;view_json:string} | undefined
+  const history = (sid='p') => readOnly(path, db =>
+    db.prepare('SELECT direction,COUNT(*) n FROM ol_history WHERE sid=? GROUP BY direction ORDER BY direction').all(sid))
+  const layersOf = (value:string) => JSON.parse(value) as {id:string;data:{features:{id?:string|number;properties?:unknown;geometry?:unknown}[]}}[]
+  beforeEach(() => {
+    dir=mkdtempSync(join(tmpdir(),'ol-feature-patch-')); path=join(dir,'private','sessions.sqlite')
+    store=new SessionStore(path)
+  })
+  afterEach(() => { store.close(); rmSync(dir,{recursive:true,force:true}) })
+
+  it('changes one feature, keeps every other byte, and restores it with undo/redo', () => {
+    const s=editable(); store.commit('p',0,'seed',s)
+    const before=row()!
+    const outcome=store.commitFeaturePatch('p',1,'props',{op:'properties',layerId:'sites',featureId:1,
+      expectedRevision:randomUUID(),properties:{city:'深圳市'}})
+    expect(outcome).toMatchObject({revision:2,replayed:false,canUndo:true,canRedo:false})
+    const after=row()!
+    const beforeLayers=layersOf(before.layers_json), afterLayers=layersOf(after.layers_json)
+    expect(after.view_json).toBe(before.view_json)
+    expect(after.layers_hash).not.toBe(before.layers_hash)
+    expect(sha(canonical(afterLayers))).toBe(after.layers_hash)
+    expect(afterLayers[0]!.data.features[0]).toEqual({type:'Feature',id:1,properties:{city:'深圳市'},
+      geometry:{type:'Point',coordinates:[114,22]}})
+    expect(JSON.stringify(afterLayers[0]!.data.features[1])).toBe(JSON.stringify(beforeLayers[0]!.data.features[1]))
+    expect(JSON.stringify(afterLayers[1])).toBe(JSON.stringify(beforeLayers[1]))
+    expect(history()).toEqual([{direction:'undo',n:2}])
+
+    store.moveHistory('p',2,'undo-1','undo')
+    expect(store.load('p')).toEqual({revision:3,canUndo:true,canRedo:true,snapshot:s})
+    store.moveHistory('p',3,'redo-1','redo')
+    expect(store.load('p').snapshot?.layers[0]!.data.features[0]!.properties).toEqual({city:'深圳市'})
+    expect(store.status('p')).toEqual({revision:4,canUndo:true,canRedo:false})
+  })
+
+  it('inserts, deletes and batch-edits without rewriting untouched layers', () => {
+    const s=editable(); store.commit('p',0,'seed',s)
+    store.commitFeaturePatch('p',1,'insert',{op:'insert',layerId:'sites',feature:{type:'Feature',id:3,
+      geometry:{type:'Point',coordinates:[114.5,22.5]},properties:{city:'东莞'}}})
+    expect(store.load('p').snapshot?.layers[0]!.data.features).toHaveLength(3)
+    expect(store.load('p').snapshot?.layers[0]!.data.features[2]).toEqual({type:'Feature',id:3,
+      properties:{city:'东莞'},geometry:{type:'Point',coordinates:[114.5,22.5]}})
+    const revision=randomUUID()
+    store.commitFeaturePatch('p',2,'batch',{op:'attributes',layerId:'sites',
+      targets:[{featureId:1,expectedRevision:revision},{featureId:'two',expectedRevision:revision}],
+      set:{verified:true},unset:['city']})
+    const features=store.load('p').snapshot!.layers[0]!.data.features
+    expect(features[0]!.properties).toEqual({verified:true})
+    expect(features[1]!.properties).toEqual({verified:true})
+    expect(features[2]!.properties).toEqual({city:'东莞'})
+    expect(store.load('p').snapshot?.layers[1]).toEqual(s.layers[1])
+    store.commitFeaturePatch('p',3,'delete',{op:'delete',layerId:'sites',featureId:'two',expectedRevision:revision})
+    expect(store.load('p').snapshot?.layers[0]!.data.features.map(feature=>feature.id)).toEqual([1,3])
+    // The seed and each of the three patches keep exactly one undo document.
+    expect(history()).toEqual([{direction:'undo',n:4}])
+  })
+
+  it('rejects a stale base, an unknown layer or feature, aliased IDs and illegal content without writing', () => {
+    const s=editable(); store.commit('p',0,'seed',s)
+    const before=row()
+    const revision=randomUUID()
+    expect(()=>store.commitFeaturePatch('p',0,'stale',{op:'properties',layerId:'sites',featureId:1,
+      expectedRevision:revision,properties:null}))
+      .toThrow(expect.objectContaining({code:'REVISION_CONFLICT',currentRevision:1}))
+    const illegal: unknown[] = [
+      {op:'properties',layerId:'missing',featureId:1,expectedRevision:revision,properties:null},
+      {op:'properties',layerId:'sites',featureId:404,expectedRevision:revision,properties:null},
+      // Typed identity: "1" is not feature 1.
+      {op:'delete',layerId:'sites',featureId:'1',expectedRevision:revision},
+      {op:'properties',layerId:'sites',featureId:1,expectedRevision:revision,properties:5},
+      {op:'geometry',layerId:'sites',featureId:1,expectedRevision:revision,geometry:{type:'Point',coordinates:[200,22]}},
+      {op:'attributes',layerId:'sites',targets:[{featureId:1,expectedRevision:revision}],set:5},
+      {op:'attributes',layerId:'sites',targets:[],set:{a:1}},
+      {op:'attributes',layerId:'sites',targets:[{featureId:1,expectedRevision:revision},
+        {featureId:1,expectedRevision:revision}],set:{a:1}},
+      {op:'insert',layerId:'sites',feature:{type:'Feature',id:1,geometry:null}},
+      {op:'delete',layerId:'sites',featureId:1,expectedRevision:revision,data:{}},
+      {op:'replace-layer',layerId:'sites'},
+      {op:'properties',layerId:'sites',featureId:1,expectedRevision:'not-a-uuid',properties:null},
+    ]
+    for (const [index, patch] of illegal.entries())
+      expect(()=>store.commitFeaturePatch('p',1,'bad-'+index,patch))
+        .toThrow(expect.objectContaining({code:'INVALID_PATCH'}))
+    expect(row()).toEqual(before)
+    expect(store.status('p')).toEqual({revision:1,canUndo:true,canRedo:false})
+    expect(history()).toEqual([{direction:'undo',n:1}])
+    store.commitFeaturePatch('p',1,'same',{op:'properties',layerId:'sites',featureId:1,
+      expectedRevision:revision,properties:{city:'甲'}})
+    expect(()=>store.commitFeaturePatch('p',2,'same',{op:'properties',layerId:'sites',featureId:1,
+      expectedRevision:revision,properties:{city:'乙'}}))
+      .toThrow(expect.objectContaining({code:'COMMIT_ID_REUSE'}))
+    expect(store.commitFeaturePatch('p',1,'same',{op:'properties',layerId:'sites',featureId:1,
+      expectedRevision:revision,properties:{city:'甲'}})).toMatchObject({revision:2,replayed:true})
+    expect(store.status('p').revision).toBe(2)
+    // A patch that changes nothing advances the revision without a new undo step.
+    store.commitFeaturePatch('p',2,'noop',{op:'properties',layerId:'sites',featureId:1,
+      expectedRevision:revision,properties:{city:'甲'}})
+    expect(store.status('p')).toEqual({revision:3,canUndo:true,canRedo:false})
+    expect(history()).toEqual([{direction:'undo',n:2}])
+  })
+
+  it('commits a content patch through the operation receipt path exactly once', () => {
+    const s=editable(); store.commit('p',0,'seed',s)
+    const revision=randomUUID()
+    const patch={op:'properties',layerId:'sites',featureId:1,expectedRevision:revision,properties:{city:'甲'}}
+    const operation=bindMutationOperation('feature-op',1,'update_feature_properties',
+      {layerId:'sites',featureId:1,expectedRevision:revision,properties:{city:'甲'}})
+    const outcome=store.commitFeaturePatchOperation('p',1,patch,operation,{layerId:'sites',featureId:1})
+    expect(outcome).toMatchObject({revision:2,replayed:false,
+      receipt:{status:'committed',revision:2,action:'update_feature_properties'}})
+    expect(store.mutationReceipt('p','feature-op')).toMatchObject({status:'committed',revision:2})
+    expect(store.commitFeaturePatchOperation('p',1,patch,operation,{layerId:'sites',featureId:1}))
+      .toMatchObject({revision:2,replayed:true})
     expect(store.status('p').revision).toBe(2)
     expect(history()).toEqual([{direction:'undo',n:2}])
   })

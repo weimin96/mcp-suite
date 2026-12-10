@@ -1,7 +1,7 @@
 // The Runtime is the only owner of revision and history. A socket generation
 // may never send a delayed command or acknowledge work on its replacement.
-import type { FieldStyle, LayerMetadataPatch, MapLayerMetadata, MapSessionSnapshot } from '@openlayers-mcp/contracts'
-import { applyLayerMetadataPatch } from '@openlayers-mcp/core'
+import type { FeaturePatch, FieldStyle, LayerMetadataPatch, MapLayerMetadata, MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import { applyFeaturePatch, applyLayerMetadataPatch } from '@openlayers-mcp/core'
 
 type Packet = Record<string, unknown>
 interface Endpoint {
@@ -50,6 +50,7 @@ export class SessionChannel {
   private endpoint: Endpoint | undefined
   private viewCommit = false
   private layerPatch = false
+  private featurePatch = false
   private canonical: MapSessionSnapshot | null = null
   private savedView?: MapSessionSnapshot['view']
   private queue: Promise<unknown> = Promise.resolve()
@@ -66,6 +67,7 @@ export class SessionChannel {
     this.reviewEnabled=false
     this.viewCommit=false
     this.layerPatch=false
+    this.featurePatch=false
     for(const p of this.reviews.values())p.finish(null,stale())
     const hadOptimisticState = this.durable && this.busy
     this.generation++
@@ -97,6 +99,7 @@ export class SessionChannel {
       this.durable = packet.durable === true
       this.viewCommit = this.durable && packet.viewCommit === true
       this.layerPatch = this.durable && packet.layerPatch === true
+      this.featurePatch = this.durable && packet.featurePatch === true
       if (!Number.isSafeInteger(packet.revision) || (packet.revision as number) < 0)
         throw new Error('会话版本无效')
       this.revision = packet.revision as number
@@ -163,6 +166,25 @@ export class SessionChannel {
     })
   }
 
+  /** Optimistic local execution plus a content-only patch. `featurePatch` derives
+   * the same edit from the tool result; `undefined` keeps the full snapshot path
+   * for edits a patch cannot express. Falls back to the full snapshot when the
+   * Runtime did not advertise featurePatch. */
+  mutateFeaturePatch<T>(id: string, fn: () => T | Promise<T>,
+    featurePatch: (data: T) => FeaturePatch | undefined | Promise<FeaturePatch | undefined>,
+    includeCommandResult = false): Promise<T> {
+    return this.enqueue(async generation => {
+      const data = await fn()
+      if (generation !== this.generation) throw stale()
+      let patch: FeaturePatch | undefined
+      try { patch = await featurePatch(data) }
+      catch (error) { this.rollback(generation); throw error }
+      if (patch) await this.persistFeaturePatch(id, patch, includeCommandResult ? { data } : undefined)
+      else await this.persist(id, includeCommandResult ? { data } : undefined)
+      return data
+    })
+  }
+
   private enqueue<T>(fn: (generation: number) => T | Promise<T>): Promise<T> {
     const gen = this.generation
     if (!this.ready) return Promise.reject(stale())
@@ -196,6 +218,13 @@ export class SessionChannel {
     })
   }
 
+  // Discard an optimistic edit by restoring the last committed document.
+  private rollback(generation: number) {
+    if (generation !== this.generation) return
+    this.scene.restore(this.canonical)
+    this.savedView = copyView(this.scene.view())
+  }
+
   // Local edits and MCP mutations share the same optimistic save and rollback.
   private async persist(id: string, commandResult?: { data?: unknown }) {
     if (!this.durable) return
@@ -208,10 +237,7 @@ export class SessionChannel {
       this.canonical = snapshot
       this.savedView = snapshot.view
     } catch (error) {
-      if (gen === this.generation) {
-        this.scene.restore(this.canonical)
-        this.savedView = copyView(this.scene.view())
-      }
+      this.rollback(gen)
       throw error
     }
   }
@@ -228,10 +254,7 @@ export class SessionChannel {
       this.canonical = this.canonical ? {...this.canonical, view} : {version:1, view, layers:[]}
       this.savedView = view
     } catch (error) {
-      if (gen === this.generation) {
-        this.scene.restore(this.canonical)
-        this.savedView = copyView(this.scene.view())
-      }
+      this.rollback(gen)
       throw error
     }
   }
@@ -277,12 +300,36 @@ export class SessionChannel {
         ...(commandResult ? {commandResult} : {})}, patch)
       if (gen !== this.generation) throw stale()
     } catch (error) {
-      if (gen === this.generation) {
-        this.scene.restore(this.canonical)
-        this.savedView = copyView(this.scene.view())
-      }
+      this.rollback(gen)
       throw error
     }
+  }
+
+  // A content patch never commits the camera either. The canonical document
+  // receives the same pure patch the Runtime applied, so a later failed commit
+  // still rolls back to the last committed content.
+  private async persistFeaturePatch(id: string, patch: FeaturePatch, commandResult?: { data?: unknown }) {
+    if (!this.durable) return
+    // Older Runtimes never advertise the capability; keep the legacy document.
+    if (!this.featurePatch) return this.persist(id, commandResult)
+    const gen = this.generation
+    try {
+      await this.sendAndWait({type:'session_feature_patch',id,baseRevision:this.revision,patch,
+        ...(commandResult ? {commandResult} : {})})
+      if (gen !== this.generation) throw stale()
+      this.canonical = this.withFeaturePatch(this.canonical, patch)
+    } catch (error) {
+      this.rollback(gen)
+      throw error
+    }
+  }
+
+  // The Runtime already accepted this patch, so a local replay failure must not
+  // turn a committed edit into a reported failure. The next sync repairs it.
+  private withFeaturePatch(snapshot: MapSessionSnapshot | null, patch: FeaturePatch): MapSessionSnapshot | null {
+    if (!snapshot) return snapshot
+    try { return {...snapshot, layers: applyFeaturePatch(snapshot.layers, patch)} }
+    catch { return snapshot }
   }
 
   async saveGesture() {
