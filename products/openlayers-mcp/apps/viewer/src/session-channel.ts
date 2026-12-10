@@ -1,6 +1,7 @@
 // The Runtime is the only owner of revision and history. A socket generation
 // may never send a delayed command or acknowledge work on its replacement.
-import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import type { FieldStyle, LayerMetadataPatch, MapLayerMetadata, MapSessionSnapshot } from '@openlayers-mcp/contracts'
+import { applyLayerMetadataPatch } from '@openlayers-mcp/core'
 
 type Packet = Record<string, unknown>
 interface Endpoint {
@@ -48,10 +49,11 @@ export class SessionChannel {
   private generation = 0
   private endpoint: Endpoint | undefined
   private viewCommit = false
+  private layerPatch = false
   private canonical: MapSessionSnapshot | null = null
   private savedView?: MapSessionSnapshot['view']
   private queue: Promise<unknown> = Promise.resolve()
-  private pending: {id:string;history:boolean;resolve:()=>void;reject:(err:Error)=>void;timer:ReturnType<typeof setTimeout>} | undefined
+  private pending: {id:string;history:boolean;patch?:LayerMetadataPatch;resolve:()=>void;reject:(err:Error)=>void;timer:ReturnType<typeof setTimeout>} | undefined
 
   constructor(private readonly scene: Scene) {}
 
@@ -63,6 +65,7 @@ export class SessionChannel {
   disconnect() {
     this.reviewEnabled=false
     this.viewCommit=false
+    this.layerPatch=false
     for(const p of this.reviews.values())p.finish(null,stale())
     const hadOptimisticState = this.durable && this.busy
     this.generation++
@@ -93,6 +96,7 @@ export class SessionChannel {
       this.ready = this.busy = false
       this.durable = packet.durable === true
       this.viewCommit = this.durable && packet.viewCommit === true
+      this.layerPatch = this.durable && packet.layerPatch === true
       if (!Number.isSafeInteger(packet.revision) || (packet.revision as number) < 0)
         throw new Error('会话版本无效')
       this.revision = packet.revision as number
@@ -116,6 +120,10 @@ export class SessionChannel {
       this.revision = packet.revision as number
       this.canUndo = packet.canUndo === true
       this.canRedo = packet.canRedo === true
+      // A metadata patch is confirmed with the authoritative layer summaries. Fall
+      // back to the same pure patch function when talking to a Runtime without them.
+      if (packet.syncRequired !== true && this.pending.patch)
+        this.reconcileLayers(packet.layers, this.pending.patch)
       if (packet.syncRequired === true) {
         this.ready = false
         if (this.pending.history) this.finish()
@@ -144,6 +152,17 @@ export class SessionChannel {
     })
   }
 
+  /** Optimistic local execution plus a metadata-only commit. Falls back to the
+   * full snapshot when the Runtime did not advertise layerPatch. */
+  mutateLayerMetadata<T>(id: string, patch: LayerMetadataPatch, fn: () => T | Promise<T>, includeCommandResult = false): Promise<T> {
+    return this.enqueue(async generation => {
+      const data = await fn()
+      if (generation !== this.generation) throw stale()
+      await this.persistLayerPatch(id, patch, includeCommandResult ? { data } : undefined)
+      return data
+    })
+  }
+
   private enqueue<T>(fn: (generation: number) => T | Promise<T>): Promise<T> {
     const gen = this.generation
     if (!this.ready) return Promise.reject(stale())
@@ -158,11 +177,12 @@ export class SessionChannel {
     return next
   }
 
-  private sendAndWait(packet: Packet) {
+  private sendAndWait(packet: Packet, patch?: LayerMetadataPatch) {
     if (!this.endpoint || !this.ready || this.pending) throw stale()
     const endpoint = this.endpoint
     return new Promise<void>((resolve, reject) => {
-      this.pending = {id:packet.id as string,history:packet.type==='session_history',resolve,reject,timer:setTimeout(() => {
+      this.pending = {id:packet.id as string,history:packet.type==='session_history',
+        ...(patch ? {patch} : {}),resolve,reject,timer:setTimeout(() => {
         // Ambiguous commit. Do not retry the write; reconnect and read the canonical revision.
         this.ready = false
         this.finish(new Error('未收到保存确认，正在重新同步'))
@@ -207,6 +227,55 @@ export class SessionChannel {
       if (gen !== this.generation) throw stale()
       this.canonical = this.canonical ? {...this.canonical, view} : {version:1, view, layers:[]}
       this.savedView = view
+    } catch (error) {
+      if (gen === this.generation) {
+        this.scene.restore(this.canonical)
+        this.savedView = copyView(this.scene.view())
+      }
+      throw error
+    }
+  }
+
+  // A patch never commits the camera. The Runtime returns only layer metadata,
+  // which is merged onto the already-hydrated feature documents.
+  private reconcileLayers(summaries: unknown, patch: LayerMetadataPatch) {
+    if (!this.canonical) return
+    if (Array.isArray(summaries) && summaries.length === this.canonical.layers.length) {
+      const byId = new Map(this.canonical.layers.map(layer => [layer.id, layer]))
+      const seen = new Set<string>()
+      const layers: MapSessionSnapshot['layers'] = []
+      for (const value of summaries) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) break
+        const row = value as Partial<MapLayerMetadata>
+        const doc = typeof row.id === 'string' ? byId.get(row.id) : undefined
+        if (!doc || seen.has(doc.id) || typeof row.name !== 'string' || typeof row.visible !== 'boolean') break
+        seen.add(doc.id)
+        const next: MapSessionSnapshot['layers'][number] = {
+          ...doc, name: row.name, visible: row.visible, style: { ...doc.style },
+        }
+        if (typeof row.opacity === 'number') next.opacity = row.opacity
+        else delete next.opacity
+        if (row.fieldStyle === null || row.fieldStyle === undefined) delete next.style.fieldStyle
+        else next.style.fieldStyle = row.fieldStyle
+        layers.push(next)
+      }
+      if (layers.length === this.canonical.layers.length) {
+        this.canonical = { ...this.canonical, layers }
+        return
+      }
+    }
+    this.canonical = { ...this.canonical, layers: applyLayerMetadataPatch(this.canonical.layers, patch) }
+  }
+
+  private async persistLayerPatch(id: string, patch: LayerMetadataPatch, commandResult?: { data?: unknown }) {
+    if (!this.durable) return
+    // Older Runtimes never advertise the capability; keep the legacy document.
+    if (!this.layerPatch) return this.persist(id, commandResult)
+    const gen = this.generation
+    try {
+      await this.sendAndWait({type:'session_layer_patch',id,baseRevision:this.revision,patch,
+        ...(commandResult ? {commandResult} : {})}, patch)
+      if (gen !== this.generation) throw stale()
     } catch (error) {
       if (gen === this.generation) {
         this.scene.restore(this.canonical)

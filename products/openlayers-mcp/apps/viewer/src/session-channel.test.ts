@@ -12,10 +12,12 @@ function harness() {
     restore: s=>{ map = structuredClone(s ?? make()); restores++ },changed:()=>{},
   })
   channel.attach({send:p=>packets.push(p),close:()=>{closed=true}})
-  const sync = (revision=0, snapshot:MapSessionSnapshot|null=null, durable=true, viewCommit=false) => {
-    channel.receive({type:'session_sync', revision, snapshot, durable, ...(viewCommit?{viewCommit:true}:{})})
+  const sync = (revision=0, snapshot:MapSessionSnapshot|null=null, durable=true, viewCommit=false, layerPatch=false) => {
+    channel.receive({type:'session_sync', revision, snapshot, durable,
+      ...(viewCommit?{viewCommit:true}:{}), ...(layerPatch?{layerPatch:true}:{})})
   }
-  return {channel,packets,sync,set:(z:number)=>{map=make(z)},zoom:()=>map.view.zoom,closed:()=>closed,restores:()=>restores}
+  return {channel,packets,sync,set:(z:number)=>{map=make(z)},setScene:(scene:MapSessionSnapshot)=>{map=structuredClone(scene)},
+    map:()=>map,zoom:()=>map.view.zoom,closed:()=>closed,restores:()=>restores}
 }
 describe('Viewer persistence channel',()=>{
   it('gates commands on hydration, serializes all edits, and never acknowledges before durable ACK',async()=>{
@@ -132,5 +134,68 @@ describe('Viewer persistence channel',()=>{
     h.channel.receive({type:'session_commit_result',id,success:false,revision:5,error:'conflict'})
     await expect(saving).rejects.toThrow('conflict')
     expect(h.zoom()).toBe(10);expect(h.channel.ready).toBe(false)
+  })
+  it('commits a metadata patch without a document and merges the authoritative layer summaries',async()=>{
+    const scene=make(10)
+    scene.layers=[{id:'a',name:'A',type:'geojson',visible:true,style:{},data:{type:'FeatureCollection',features:[]}},
+      {id:'b',name:'B',type:'polygon',visible:false,opacity:0.5,style:{},data:{type:'FeatureCollection',features:[]}}]
+    const h=harness();h.sync(4,scene,true,true,true)
+    const local=structuredClone(scene)
+    local.layers[0]={...local.layers[0]!,visible:false,opacity:0.4}
+    const pending=h.channel.mutateLayerMetadata('local-patch',{layerId:'a',visible:false,opacity:0.4},()=>h.setScene(local))
+    await tick()
+    const packet=h.packets.at(-1)!
+    expect(packet).toMatchObject({type:'session_layer_patch',id:'local-patch',baseRevision:4,
+      patch:{layerId:'a',visible:false,opacity:0.4}})
+    expect(packet).not.toHaveProperty('snapshot')
+    expect(JSON.stringify(packet)).not.toContain('layers')
+    expect(JSON.stringify(packet)).not.toContain('features')
+    h.channel.receive({type:'session_commit_result',id:packet.id,success:true,revision:5,canUndo:true,
+      layers:[{id:'a',name:'A',type:'geojson',visible:false,index:0,opacity:0.4},
+        {id:'b',name:'B',type:'polygon',visible:false,index:1,opacity:0.5}]})
+    await pending
+    expect(h.channel.mapRevision).toBe(5)
+    // Prove the canonical document, not just the optimistic scene, received the patch.
+    const stale=h.channel.mutateLayerMetadata('local-stale',{layerId:'a',visible:true},()=>h.setScene(scene))
+    const checked=expect(stale).rejects.toThrow('conflict')
+    await tick()
+    const stalePacket=h.packets.at(-1)!
+    expect(stalePacket).toMatchObject({type:'session_layer_patch',baseRevision:5})
+    h.channel.receive({type:'session_commit_result',id:stalePacket.id,success:false,revision:5,error:'conflict'})
+    await checked
+    expect(h.map().layers[0]).toMatchObject({visible:false,opacity:0.4})
+    expect(h.map().layers[1]).toMatchObject({visible:false,opacity:0.5})
+    expect(h.channel.ready).toBe(false)
+  })
+  it('falls back to the full snapshot when layerPatch was not advertised and stays silent in transient mode',async()=>{
+    const h=harness();h.sync(4,make(10),true,true,false)
+    const pending=h.channel.mutateLayerMetadata('local-patch',{layerId:'a',visible:false},()=>h.set(12))
+    await tick()
+    expect(h.packets.at(-1)).toMatchObject({type:'session_commit',id:'local-patch',baseRevision:4,snapshot:make(12)})
+    h.channel.receive({type:'session_commit_result',id:'local-patch',success:true,revision:5})
+    await pending
+
+    const transient=harness();transient.sync(0,null,false,false,true)
+    await transient.channel.mutateLayerMetadata('local-patch',{layerId:'a',visible:false},()=>transient.set(12))
+    expect(transient.packets).toEqual([])
+  })
+  it('sends the command result with an MCP-driven patch and applies it without a summary',async()=>{
+    const scene=make(10)
+    scene.layers=[{id:'a',name:'A',type:'geojson',visible:true,style:{},data:{type:'FeatureCollection',features:[]}}]
+    const h=harness();h.sync(2,scene,true,false,true)
+    const local=structuredClone(scene);local.layers[0]={...local.layers[0]!,opacity:0.2}
+    const pending=h.channel.mutateLayerMetadata('mcp-op',{layerId:'a',opacity:0.2},()=>h.setScene(local),true)
+    await tick()
+    const packet=h.packets.at(-1)!
+    expect(packet).toMatchObject({type:'session_layer_patch',id:'mcp-op',baseRevision:2,
+      commandResult:{data:undefined}})
+    h.channel.receive({type:'session_commit_result',id:'mcp-op',success:true,revision:3})
+    await pending
+    const stale=h.channel.mutateLayerMetadata('local-stale',{layerId:'a',visible:false},()=>h.setScene(scene))
+    const checked=expect(stale).rejects.toThrow('conflict')
+    await tick()
+    h.channel.receive({type:'session_commit_result',id:'local-stale',success:false,revision:3,error:'conflict'})
+    await checked
+    expect(h.map().layers[0]).toMatchObject({opacity:0.2})
   })
 })

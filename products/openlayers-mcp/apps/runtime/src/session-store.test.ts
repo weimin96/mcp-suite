@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
-import { bindMutationOperation } from './mutation-operation.js'
+import { bindMutationOperation, canonical, sha } from './mutation-operation.js'
 import { SessionStore } from './session-store.js'
 
 function readOnly<T>(path:string, read:(db:DatabaseSync)=>T):T {
@@ -204,5 +204,124 @@ describe('durable OpenLayers session store', () => {
       chmodSync(foreign,0o644); expect(()=>new SessionStore(foreign)).toThrow(/private/)
     }
     expect(()=>new SessionStore('relative.sqlite')).toThrow(/absolute/)
+  })
+})
+
+describe('metadata-only layer patches', () => {
+  let dir: string, path: string, store: SessionStore
+  const twoLayers = (): MapSessionSnapshot => {
+    const s = snapshot()
+    s.layers.push({...s.layers[0]!, id:'second', name:'second', type:'drawing', visible:true, opacity:0.5,
+      style:{fieldStyle:{field:'kind',categories:[{value:'a',color:'#112233'}],fallback:'#445566'}},
+      data:{type:'FeatureCollection',features:[{type:'Feature',id:9,geometry:null}]}})
+    return s
+  }
+  const row = (sid='p') => readOnly(path, db =>
+    db.prepare('SELECT layers_json,layers_hash,view_json FROM ol_session WHERE sid=?').get(sid))
+  const history = (sid='p') => readOnly(path, db =>
+    db.prepare('SELECT direction,COUNT(*) n FROM ol_history WHERE sid=? GROUP BY direction ORDER BY direction').all(sid))
+  beforeEach(() => {
+    dir=mkdtempSync(join(tmpdir(),'ol-layer-patch-')); path=join(dir,'private','sessions.sqlite')
+    store=new SessionStore(path)
+  })
+  afterEach(() => { store.close(); rmSync(dir,{recursive:true,force:true}) })
+
+  it('changes only the target layer, recomputes the hash and restores it with undo/redo', () => {
+    const s=twoLayers(); store.commit('p',0,'seed',s)
+    const before=row() as {layers_json:string;layers_hash:string;view_json:string}
+    const outcome=store.commitLayerPatch('p',1,'patch-visible',
+      {layerId:'feature-layer',visible:true,opacity:0.4,name:'改名'})
+    expect(outcome).toMatchObject({revision:2,replayed:false,canUndo:true,canRedo:false})
+    expect(outcome.layers).toEqual([
+      {id:'feature-layer',name:'改名',type:'geojson',visible:true,index:0,opacity:0.4},
+      {id:'second',name:'second',type:'drawing',visible:true,index:1,opacity:0.5,
+        fieldStyle:{field:'kind',categories:[{value:'a',color:'#112233'}],fallback:'#445566'}},
+    ])
+    const after=row() as {layers_json:string;layers_hash:string;view_json:string}
+    const beforeLayers=JSON.parse(before.layers_json) as unknown[]
+    const afterLayers=JSON.parse(after.layers_json) as Record<string,unknown>[]
+    expect(after.layers_hash).not.toBe(before.layers_hash)
+    expect(after.view_json).toBe(before.view_json)
+    expect(JSON.stringify(afterLayers[1])).toBe(JSON.stringify(beforeLayers[1]))
+    expect(afterLayers[0]).toMatchObject({visible:true,opacity:0.4,name:'改名'})
+    expect(sha(canonical(afterLayers))).toBe(after.layers_hash)
+    // The seed commit and the metadata patch each retain one undo document.
+    expect(history()).toEqual([{direction:'undo',n:2}])
+
+    store.moveHistory('p',2,'undo-1','undo')
+    expect(store.load('p')).toEqual({revision:3,canUndo:true,canRedo:true,snapshot:s})
+    expect(store.load('p').snapshot?.layers[1]).toMatchObject({opacity:0.5})
+    store.moveHistory('p',3,'redo-1','redo')
+    expect(store.load('p').snapshot?.layers[0]).toMatchObject({visible:true,opacity:0.4,name:'改名'})
+    expect(store.status('p')).toEqual({revision:4,canUndo:true,canRedo:false})
+  })
+
+  it('rejects stale bases, unknown layers and illegal fields without writing', () => {
+    const s=twoLayers(); store.commit('p',0,'seed',s)
+    const before=row()
+    expect(()=>store.commitLayerPatch('p',0,'stale',{layerId:'feature-layer',visible:false}))
+      .toThrow(expect.objectContaining({code:'REVISION_CONFLICT',currentRevision:1}))
+    const illegal = [
+      {layerId:'missing',visible:false},
+      {layerId:'feature-layer',data:{type:'FeatureCollection',features:[]}},
+      {layerId:'feature-layer',type:'raster'},
+      {layerId:'feature-layer',sourceId:'other'},
+      {layerId:'feature-layer',opacity:1.1},
+      {layerId:'feature-layer',index:2},
+      {layerId:'feature-layer',name:'   '},
+      {layerId:'feature-layer',visible:'yes'},
+      {layerId:'feature-layer'},
+      {layerId:'feature-layer',visible:true,unknown:true},
+    ]
+    for (const [index,patch] of illegal.entries())
+      expect(()=>store.commitLayerPatch('p',1,'bad-'+index,patch))
+        .toThrow(expect.objectContaining({code:'INVALID_PATCH'}))
+    expect(row()).toEqual(before)
+    expect(store.status('p')).toEqual({revision:1,canUndo:true,canRedo:false})
+    store.commitLayerPatch('p',1,'same',{layerId:'feature-layer',opacity:0.5})
+    expect(()=>store.commitLayerPatch('p',2,'same',{layerId:'feature-layer',opacity:0.6}))
+      .toThrow(expect.objectContaining({code:'COMMIT_ID_REUSE'}))
+    expect(store.commitLayerPatch('p',1,'same',{layerId:'feature-layer',opacity:0.5}))
+      .toMatchObject({revision:2,replayed:true})
+    expect(store.status('p').revision).toBe(2)
+  })
+
+  it('keeps the camera across a patch and restores metadata after restart', () => {
+    const s=twoLayers(); store.commit('p',0,'seed',s)
+    const view={center:[115,23] as [number,number],zoom:11.5,rotation:0.2}
+    store.commitView('p',1,'pan',view)
+    store.commitLayerPatch('p',2,'patch-opacity',{layerId:'second',opacity:0.2,fieldStyle:null})
+    expect(store.load('p')).toMatchObject({revision:3,snapshot:{view}})
+    expect(store.load('p').snapshot?.layers[1]).toMatchObject({id:'second',opacity:0.2,style:{}})
+    store.close(); store=new SessionStore(path)
+    expect(store.load('p')).toMatchObject({revision:3,snapshot:{view}})
+    expect(store.load('p').snapshot?.layers[1]).toMatchObject({id:'second',opacity:0.2,style:{}})
+    expect(store.load('p').snapshot?.layers[0]).toEqual(s.layers[0])
+  })
+
+  it('clears a branched redo when a metadata patch follows an undo', () => {
+    const s=twoLayers(); store.commit('p',0,'seed',s)
+    store.commitLayerPatch('p',1,'first',{layerId:'feature-layer',opacity:0.4})
+    store.moveHistory('p',2,'undo-1','undo')
+    expect(store.status('p')).toEqual({revision:3,canUndo:true,canRedo:true})
+    store.commitLayerPatch('p',3,'branch',{layerId:'feature-layer',visible:true})
+    expect(store.status('p')).toEqual({revision:4,canUndo:true,canRedo:false})
+    expect(history().some(row=>row.direction==='redo')).toBe(false)
+    expect(store.load('p').snapshot?.layers[0]).toMatchObject({visible:true})
+    expect(store.load('p').snapshot?.layers[0]).not.toHaveProperty('opacity')
+  })
+
+  it('moves a layer and commits through the operation receipt path exactly once', () => {
+    const s=twoLayers(); store.commit('p',0,'seed',s)
+    const operation=bindMutationOperation('move-op',1,'move_layer',{id:'feature-layer',index:1})
+    const outcome=store.commitLayerPatchOperation('p',1,{layerId:'feature-layer',index:1},operation,
+      {id:'feature-layer',index:1})
+    expect(outcome).toMatchObject({revision:2,replayed:false,receipt:{status:'committed',revision:2,action:'move_layer'}})
+    expect(store.load('p').snapshot?.layers.map(layer=>layer.id)).toEqual(['second','feature-layer'])
+    expect(store.mutationReceipt('p','move-op')).toMatchObject({status:'committed',revision:2})
+    expect(store.commitLayerPatchOperation('p',1,{layerId:'feature-layer',index:1},operation,
+      {id:'feature-layer',index:1})).toMatchObject({revision:2,replayed:true})
+    expect(store.status('p').revision).toBe(2)
+    expect(history()).toEqual([{direction:'undo',n:2}])
   })
 })
