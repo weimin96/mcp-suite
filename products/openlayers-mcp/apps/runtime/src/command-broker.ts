@@ -102,6 +102,17 @@ function decodeMessage(raw: RawData): ViewerMessage {
     }
     return message as unknown as ViewerMessage
   }
+  if (message.type === 'session_feature_patch' &&
+    typeof message.id === 'string' && message.id.length > 0 && message.id.length <= 128 &&
+    Number.isSafeInteger(message.baseRevision) && Number(message.baseRevision) >= 0 &&
+    message.patch !== null && typeof message.patch === 'object' && !Array.isArray(message.patch)) {
+    // The patch whitelist, feature identity and GeoJSON are enforced by the store.
+    if (message.commandResult !== undefined && (!message.id.startsWith('mcp-') ||
+      typeof message.commandResult !== 'object' || Array.isArray(message.commandResult))) {
+      throw new TypeError('Invalid map mutation result')
+    }
+    return message as unknown as ViewerMessage
+  }
   if ((message.type === 'session_commit' || message.type === 'session_history') &&
     typeof message.id === 'string' && message.id.length > 0 && message.id.length <= 128 &&
     Number.isSafeInteger(message.baseRevision) && Number(message.baseRevision) >= 0 &&
@@ -308,10 +319,10 @@ export class MapCommandBroker {
     try {
       const state = this.sessions.load(sessionId)
       viewer.awaitingHydration = state.revision
-      // viewCommit and layerPatch are additive: older Viewers ignore them and
-      // keep sending full snapshots, while newer Viewers use each only after
-      // seeing its flag.
-      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,review:true,viewCommit:true,layerPatch:true,...state,
+      // viewCommit, layerPatch and featurePatch are additive: older Viewers ignore
+      // them and keep sending full snapshots, while newer Viewers use each only
+      // after seeing its flag.
+      viewer.socket.send(JSON.stringify({type:'session_sync',durable:true,review:true,viewCommit:true,layerPatch:true,featurePatch:true,...state,
         ...(this.defaultLayers?{defaultLayers:true}:{})}))
     } catch {
       // The preceding commit may already be durable. Force fresh hydration on
@@ -345,15 +356,19 @@ export class MapCommandBroker {
     try {
       if (viewer.awaitingHydration !== undefined) throw new Error('Session hydration is incomplete')
       if (message.id.startsWith('mcp-') && (!mutation || mutation.socket !== socket ||
-        (message.type !== 'session_commit' && message.type !== 'session_layer_patch'))) {
+        (message.type !== 'session_commit' && message.type !== 'session_layer_patch' &&
+          message.type !== 'session_feature_patch'))) {
         throw new Error('Command expired or is not a pending map mutation')
       }
-      if (mutation?.operation && (message.type === 'session_commit' || message.type === 'session_layer_patch')) {
+      if (mutation?.operation && (message.type === 'session_commit' || message.type === 'session_layer_patch' ||
+        message.type === 'session_feature_patch')) {
         if (mutation.revision !== undefined || !message.commandResult)
           throw new Error('A pending map mutation must include its result with the commit')
         const committed = message.type === 'session_commit'
           ? this.sessions.applyMutationOperation(sessionId, message, mutation.operation, message.commandResult.data)
-          : this.sessions.applyLayerPatchOperation(sessionId, message, mutation.operation, message.commandResult.data)
+          : message.type === 'session_layer_patch'
+            ? this.sessions.applyLayerPatchOperation(sessionId, message, mutation.operation, message.commandResult.data)
+            : this.sessions.applyFeaturePatchOperation(sessionId, message, mutation.operation, message.commandResult.data)
         const { receipt: savedReceipt, ...viewerOutcome } = committed
         receipt = savedReceipt
         outcome = viewerOutcome
@@ -480,7 +495,8 @@ export class MapCommandBroker {
           return
         }
         if (message.type === 'session_commit' || message.type === 'session_view_commit' ||
-          message.type === 'session_layer_patch' || message.type === 'session_history') {
+          message.type === 'session_layer_patch' || message.type === 'session_feature_patch' ||
+          message.type === 'session_history') {
           this.applyViewerEdit(sessionId, viewer, message)
           return
         }

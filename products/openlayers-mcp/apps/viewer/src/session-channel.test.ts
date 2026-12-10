@@ -12,9 +12,10 @@ function harness() {
     restore: s=>{ map = structuredClone(s ?? make()); restores++ },changed:()=>{},
   })
   channel.attach({send:p=>packets.push(p),close:()=>{closed=true}})
-  const sync = (revision=0, snapshot:MapSessionSnapshot|null=null, durable=true, viewCommit=false, layerPatch=false) => {
+  const sync = (revision=0, snapshot:MapSessionSnapshot|null=null, durable=true, viewCommit=false, layerPatch=false,
+    featurePatch=false) => {
     channel.receive({type:'session_sync', revision, snapshot, durable,
-      ...(viewCommit?{viewCommit:true}:{}), ...(layerPatch?{layerPatch:true}:{})})
+      ...(viewCommit?{viewCommit:true}:{}), ...(layerPatch?{layerPatch:true}:{}), ...(featurePatch?{featurePatch:true}:{})})
   }
   return {channel,packets,sync,set:(z:number)=>{map=make(z)},setScene:(scene:MapSessionSnapshot)=>{map=structuredClone(scene)},
     map:()=>map,zoom:()=>map.view.zoom,closed:()=>closed,restores:()=>restores}
@@ -197,5 +198,46 @@ describe('Viewer persistence channel',()=>{
     h.channel.receive({type:'session_commit_result',id:'local-stale',success:false,revision:3,error:'conflict'})
     await checked
     expect(h.map().layers[0]).toMatchObject({opacity:0.2})
+  })
+  it('commits a feature patch instead of the document and replays it onto the canonical scene',async()=>{
+    const scene=make(10)
+    scene.layers=[{id:'a',name:'A',type:'geojson',visible:true,style:{},data:{type:'FeatureCollection',features:[
+      {type:'Feature',id:1,geometry:{type:'Point',coordinates:[114,22]},properties:{city:'深圳'}}]}}]
+    const h=harness();h.sync(3,scene,true,false,false,true)
+    const local=structuredClone(scene)
+    local.layers[0]={...local.layers[0]!,
+      data:{type:'FeatureCollection',features:[{...local.layers[0]!.data.features[0]!,properties:{city:'深圳市'}}]}}
+    const patch={op:'properties' as const, layerId:'a', featureId:1,
+      expectedRevision:'11111111-2222-4333-8444-555555555555', properties:{city:'深圳市'}}
+    const pending=h.channel.mutateFeaturePatch('local-fp',()=>h.setScene(local),()=>patch)
+    await tick()
+    const packet=h.packets.at(-1)!
+    expect(packet).toMatchObject({type:'session_feature_patch',id:'local-fp',baseRevision:3,patch})
+    expect(packet).not.toHaveProperty('snapshot')
+    expect(JSON.stringify(packet)).not.toContain('FeatureCollection')
+    h.channel.receive({type:'session_commit_result',id:'local-fp',success:true,revision:4,canUndo:true})
+    await pending
+    expect(h.channel.mapRevision).toBe(4)
+    // A rejected follow-up restores the canonical document, which received the patch.
+    const stale=h.channel.mutateFeaturePatch('local-stale',()=>h.setScene(scene),()=>patch)
+    const checked=expect(stale).rejects.toThrow('conflict')
+    await tick()
+    h.channel.receive({type:'session_commit_result',id:'local-stale',success:false,revision:4,error:'conflict'})
+    await checked
+    expect(h.map().layers[0]!.data.features[0]!.properties).toEqual({city:'深圳市'})
+    expect(h.channel.ready).toBe(false)
+  })
+  it('falls back to the full snapshot without featurePatch and stays silent in transient mode',async()=>{
+    const h=harness();h.sync(4,make(10),true,true,true,false)
+    const pending=h.channel.mutateFeaturePatch('local-fp',()=>h.set(12),()=>undefined)
+    await tick()
+    expect(h.packets.at(-1)).toMatchObject({type:'session_commit',id:'local-fp',baseRevision:4,snapshot:make(12)})
+    h.channel.receive({type:'session_commit_result',id:'local-fp',success:true,revision:5})
+    await pending
+
+    const transient=harness();transient.sync(0,null,false,false,false,true)
+    await transient.channel.mutateFeaturePatch('local-fp',()=>transient.set(12),()=>({
+      op:'delete',layerId:'a',featureId:1,expectedRevision:'11111111-2222-4333-8444-555555555555'}))
+    expect(transient.packets).toEqual([])
   })
 })

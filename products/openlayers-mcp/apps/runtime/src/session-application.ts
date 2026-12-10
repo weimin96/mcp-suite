@@ -12,6 +12,7 @@ export type ViewerEdit = { id: string; baseRevision: number } & (
   | { type: 'session_commit'; snapshot: unknown }
   | { type: 'session_view_commit'; view: unknown }
   | { type: 'session_layer_patch'; patch: unknown }
+  | { type: 'session_feature_patch'; patch: unknown }
   | { type: 'session_history'; direction: 'undo' | 'redo' }
 )
 type CommandOutcome = { handled: true; data: unknown } | { handled: false }
@@ -100,7 +101,9 @@ export class SessionApplication {
           ? store.commitView(sessionId, edit.baseRevision, edit.id, edit.view)
           : edit.type === 'session_layer_patch'
             ? store.commitLayerPatch(sessionId, edit.baseRevision, edit.id, edit.patch)
-            : store.moveHistory(sessionId, edit.baseRevision, edit.id, edit.direction)
+            : edit.type === 'session_feature_patch'
+              ? store.commitFeaturePatch(sessionId, edit.baseRevision, edit.id, edit.patch)
+              : store.moveHistory(sessionId, edit.baseRevision, edit.id, edit.direction)
       // An ordinary local commit is already displayed. History and stale replays
       // still need the current projection, after the Viewer receives its receipt.
       const syncRequired = edit.type === 'session_history' || (outcome.replayed && store.status(sessionId).revision !== outcome.revision)
@@ -117,6 +120,11 @@ export class SessionApplication {
 
   applyLayerPatchOperation(sessionId: string, edit: Extract<ViewerEdit, {type:'session_layer_patch'}>, operation: MutationOperation, data: unknown) {
     const outcome = useStore(this.store, store => store.commitLayerPatchOperation(sessionId, edit.baseRevision, edit.patch, operation, data))
+    return { ...outcome, syncRequired: outcome.replayed }
+  }
+
+  applyFeaturePatchOperation(sessionId: string, edit: Extract<ViewerEdit, {type:'session_feature_patch'}>, operation: MutationOperation, data: unknown) {
+    const outcome = useStore(this.store, store => store.commitFeaturePatchOperation(sessionId, edit.baseRevision, edit.patch, operation, data))
     return { ...outcome, syncRequired: outcome.replayed }
   }
 
