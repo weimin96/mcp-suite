@@ -61,6 +61,27 @@ Cesium 独立使用同样的 JSON 结构，将 `product` 改为 `cesium`，用 `
 - 每个产品目前一份已发布默认树，不是按 Space/用户授权的专题目录。成员能够查看这棵树内的来源地址；**绝不要填密钥、签名 URL、账号密码或不应对所有已授权用户可见的资源**。URL 不接受查询字符串。同源相对路径或允许跨域访问的 HTTP(S) 资源可用；受保护的数据请在自有服务端按用户授权，浏览器能够打开一个清单不代表它有权读取底层数据。
 - SQLite 升级前的完整备份与回退、冻结和快照说明见[控制面发布与恢复](../apps/control-plane/DEFAULT-LAYERS.md)。Key 单独导出不是图层目录备份。
 
+## 整库恢复到旧快照后必须轮转目录代次
+
+控制面数据库带一个目录代次（catalog epoch）。Runtime 用「代次 + 单调 revision」判断已发布内容：同一代次内只接受不更小的 revision，防止把回退的旧发布当成新版本。正常发布和回滚总是产生更高的 revision，不需要轮转。**只有把控制面整库恢复到较早快照时**，恢复出的 revision 会小于运行中 Runtime 已缓存的值，而代次仍是旧的，Runtime 会一直以「已发布版本回退」拒绝这份内容，直到进程重启。此时必须由管理员轮转一次代次，声明旧代次不再权威。
+
+1. 停止所有写入者，按[在线备份与恢复](independent-delivery.md)把较早快照恢复到新的私有路径，再让控制面指向该副本启动；不要与旧实例同时写同一个库。
+2. 如果快照取自冻结状态，轮转属于管理写入，会与其他管理操作一样返回 409。确认已无其他写入入口后，先执行 `node apps/control-plane/dist/export.js --resume-writes`。
+3. 用管理员凭据调用轮转入口：
+
+```sh
+curl -fsS -X POST \
+  -H "Authorization: Bearer $MCP_CONTROL_ADMIN_TOKEN" \
+  http://127.0.0.1:9120/api/admin/default-layers/epoch/rotate
+# {"epoch":"<新的 32 位小写十六进制>","previousEpoch":"<被替换的代次>","rotatedAt":"<ISO 时间>"}
+```
+
+该路由只接受管理员凭据，产品服务凭据、Runtime 凭据和平台 Key 都不能调用。轮转后 `GET /api/admin/default-layers/:product` 的 `catalogEpoch` 和 Runtime 只读端点的响应头 `X-MCP-Catalog-Epoch` 立即返回新代次。
+
+4. Runtime 在下一次刷新（约 15 秒）后读到新代次，接受恢复库中的任意 revision 并替换缓存，不需要重启。之后在同一代次内仍然只接受不更小的 revision；再次整库恢复需要再次轮转。
+5. 从 v3 或更早的备份恢复时，启动过程会升级到 v4 并新建代次表、生成新的随机代次，运行中的 Runtime 会把它视为权威重置。可以再显式轮转一次，留下明确的运维记录；两种方式都不需要重启 Runtime。
+6. 不要把轮转当作发布或回滚手段，也不要为绕过草稿版本冲突而轮转：它会让恢复库中的任意 revision 暂时成为权威内容。Runtime 只读端点在无已发布版本时返回 204 并同样带 `X-MCP-Catalog-Epoch`；404（产品未配置）和 401/403（凭据判定）不带该头。
+
 ## 本地验收
 
 需仓库支持的 Node.js（22.18+）与本机 Chrome/Chromium。测试创建临时目录、临时 SQLite、随机 loopback 端口及独立浏览器配置；请在没有产品 `.env` 的干净工作树执行。浏览器阻断非本机流量，测试内的瓦片和 Cesium 演示资源均来自本机。若系统找不到 Chrome，请设置 `CHROME_PATH` 为可执行文件。

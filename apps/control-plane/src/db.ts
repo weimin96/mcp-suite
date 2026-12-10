@@ -37,18 +37,20 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4)) {
           this.checkState();
-          if(version===3)return;
+          if(version===4)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
           db.exec(readFileSync(new URL('../sql/001-registry.sql',import.meta.url),'utf8'));
           db.exec('PRAGMA application_id='+APP_ID);
         }
-        if(version!==2)db.exec(readFileSync(new URL('../sql/002-default-layers.sql',import.meta.url),'utf8'));
-        db.exec(readFileSync(new URL('../sql/003-spaces.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=3');
+        // Ordered, non-idempotent migrations: run only the steps this database has not seen.
+        if(version<2)db.exec(readFileSync(new URL('../sql/002-default-layers.sql',import.meta.url),'utf8'));
+        if(version<3)db.exec(readFileSync(new URL('../sql/003-spaces.sql',import.meta.url),'utf8'));
+        if(version<4)db.exec(readFileSync(new URL('../sql/004-catalog-epoch.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=4');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -76,6 +78,9 @@ export class Store {
   catalogState(product:MapProduct){return this.tx(()=>this.catalogs.state(product),true);}
   catalogHistory(product:MapProduct,before?:number){return this.catalogs.history(product,before);}
   catalogRelease(product:MapProduct,revision?:number){return this.catalogs.release(product,revision);}
+  catalogEpoch(){return this.tx(()=>this.catalogs.epoch(),true);}
+  // Rotating the catalog generation is a management write, so it obeys the same freeze as edits.
+  rotateCatalogEpoch(){return this.write(()=>this.catalogs.rotateEpoch());}
   saveCatalog(product:MapProduct,expected:number,tree:DefaultLayerTree){return this.write(()=>this.catalogs.save(product,expected,tree));}
   publishCatalog(product:MapProduct,expected:number,restore?:number){return this.write(()=>this.catalogs.publish(product,expected,restore));}
   private get registry(){return new RegistryRepository(this.db);}

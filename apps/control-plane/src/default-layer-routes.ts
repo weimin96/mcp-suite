@@ -1,5 +1,5 @@
 import express,{type Express,type Request} from 'express';
-import {isMapProduct,MAX_DEFAULT_LAYER_BYTES,type MapProduct} from '@mcp-suite/control-contracts';
+import {CATALOG_EPOCH_HEADER,isMapProduct,MAX_DEFAULT_LAYER_BYTES,type MapProduct} from '@mcp-suite/control-contracts';
 import {revisionOf,treeOf} from './default-layers.js';
 import {Fault} from './model.js';
 import type {adapterAccess} from './adapter-access.js';
@@ -19,6 +19,10 @@ export function mountCatalogs(app:Express,store:Store,adapters:ReturnType<typeof
   const base='/api/admin/default-layers';
   const body=express.json({limit:MAX_DEFAULT_LAYER_BYTES+4096,strict:true});
   app.get(base,(_req,res)=>res.json({products}));
+  // The catalog generation is database-wide, not per product: a full restore replaces every
+  // product's releases at once. Rotate it after restoring an older snapshot so running
+  // Runtimes stop treating the restored revisions as a rollback.
+  app.post(base+'/epoch/rotate',(_req,res)=>res.json(store.rotateCatalogEpoch()));
   app.get(base+'/:product',(req,res)=>res.json(store.catalogState(p(req))));
   app.get(base+'/:product/history',(req,res)=>{
     const before=req.query.before;
@@ -41,6 +45,12 @@ export function mountCatalogs(app:Express,store:Store,adapters:ReturnType<typeof
   app.get('/api/control/v1/default-layers/:product',(req,res)=>{
     const product=mapProduct(req.params.product);
     adapters.authorize(product,req.get('authorization'),404);
+    // The generation travels in a header so the body stays exactly `{revision,tree}` for
+    // already deployed Runtimes, which reject any other field count. A missing publication
+    // (204) also reports it: that is catalog state, not an authority verdict. The 404 for an
+    // unconfigured product and the 401/403 credential faults are raised above and carry none.
+    const {epoch}=store.catalogEpoch();
+    res.set(CATALOG_EPOCH_HEADER,epoch);
     const release=store.catalogRelease(product);
     if(!release){res.status(204).end();return;}
     res.json(release);

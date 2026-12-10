@@ -133,3 +133,63 @@ test('a stalled publication body times out, sharing the last valid snapshot only
   assert.equal(cached.tree.product,'openlayers')
   assert.equal(unavailable,undefined)
 })
+
+test('a rotated catalog generation authorises an older revision; the same or missing generation keeps rollback protection',async t=>{
+  const treeA=tree('openlayers',[group('g',[layer('a')])])
+  const treeB=tree('openlayers',[group('g',[layer('b')])])
+  let generation='a'.repeat(32),revision=5,bodyTree=treeA,sendHeader=true
+  const config=await serve(t,async(_req,res)=>{
+    if(sendHeader)res.setHeader('X-MCP-Catalog-Epoch',generation)
+    res.statusCode=200
+    res.end(JSON.stringify({revision,tree:bodyTree}))
+  })
+  const read=createDefaultLayerReader(config,'openlayers')
+  assert.deepEqual(await read(),{revision:5,tree:treeA})
+  revision=4
+  await assert.rejects(read(),fails(503),'the same generation still rejects a lower revision')
+  generation='not-a-catalog-generation'
+  await assert.rejects(read(),fails(503),'a malformed generation is never an authoritative reset')
+  generation='b'.repeat(32)
+  assert.deepEqual(await read(),{revision:4,tree:treeA},'a rotated generation accepts the restored revision and refreshes the cache')
+  bodyTree=treeB
+  assert.deepEqual(await read(),{revision:4,tree:treeA},'one revision stays immutable inside one generation')
+  generation='c'.repeat(32)
+  assert.deepEqual(await read(),{revision:4,tree:treeB},'a reset replaces the whole cached snapshot at the same revision')
+  revision=6;bodyTree=treeA
+  assert.deepEqual(await read(),{revision:6,tree:treeA})
+  sendHeader=false;revision=5
+  await assert.rejects(read(),fails(503),'a control plane without the header keeps the legacy monotonic check')
+  revision=7
+  assert.deepEqual(await read(),{revision:7,tree:treeA})
+  sendHeader=true;generation='c'.repeat(32);revision=6
+  await assert.rejects(read(),fails(503),'the monotonic rule is re-armed when the same generation returns')
+})
+
+test('a generation header never softens rejected credentials, withdrawal, unconfigured products or outages',async t=>{
+  let status=200,revision=9
+  const config=await serve(t,async(_req,res)=>{
+    res.setHeader('X-MCP-Catalog-Epoch','d'.repeat(32))
+    res.statusCode=status
+    res.end(status===200?JSON.stringify({revision,tree:tree('cesium')}):'')
+  })
+  const read=createDefaultLayerReader(config,'cesium')
+  assert.equal((await read()).revision,9)
+  status=500
+  assert.equal((await read()).revision,9,'an outage still shares the last valid snapshot')
+  // Every definitive verdict must clear the cache, so the next publication is accepted even
+  // though its revision is lower than the one already seen inside the same generation.
+  status=401
+  await assert.rejects(read(),error=>error instanceof ControlError&&error.kind==='runtime-credential')
+  status=200;revision=1
+  assert.equal((await read()).revision,1,'a rejected Runtime credential still clears the cached publication')
+  status=403
+  await assert.rejects(read(),error=>error instanceof ControlError&&error.kind==='user-credential')
+  status=200;revision=2
+  assert.equal((await read()).revision,2,'a rejected user credential still clears the cached publication')
+  status=404
+  await assert.rejects(read(),fails(404))
+  status=204
+  assert.equal(await read(),null,'a withdrawal clears the cached publication regardless of generation')
+  status=200;revision=3
+  assert.equal((await read()).revision,3,'the cleared cache accepts whatever revision the control plane publishes next')
+})
