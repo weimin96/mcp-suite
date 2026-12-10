@@ -10,29 +10,26 @@
 
 ## 迁移后 main 基线
 
-环境：macOS 27.2.1；Node.js 24.19.0；npm 11.17.0；Docker Engine 29.7.2；临时 SQLite、loopback 服务、独立 Chromium。仓库 revision：`11797ba58cdd1eb9bd359b8f8112f4b257343eb0`。
+环境：macOS 27.2.1（arm64）；Node.js 24.19.0；npm 11.17.0；仓库 revision `9e47c4a862cc23a762e3f166e18a3e9424e1db9d`；临时 SQLite、loopback 服务、独立浏览器 profile。以下结果均为 2026-12-10 在本工作树实测。
 
 | 场景 | 命令/操作 | 观察结果 | 状态 |
 |---|---|---|---|
-| 全仓单元与集成测试 | `npm run test:all` | 1278 passed，3 skipped，0 failed | runtime-confirmed |
-| 全仓类型检查 | `npm run typecheck:all` | 通过 | runtime-confirmed |
-| 四产品/控制面构建 | `npm run build:all` | 通过；Modra 与 OpenLayers 前端有 >500 kB chunk 警告，非构建失败 | runtime-confirmed |
-| 控制面与跨产品授权 | `npm run smoke:control` | 15 个 PASS；覆盖授权 scope、Space 隔离、Key 轮换/撤销、heartbeat、故障关闭、冻结导出和重启 | runtime-confirmed |
-| 独立产品闭环 | `node scripts/verify-independent-products.mjs all` | 四个产品独立构建/类型检查及各自运行 smoke 通过 | runtime-confirmed |
-| 默认图层 | `node scripts/smoke-default-layer-trees.mjs` | 真实 Chromium 验证 OpenLayers/ Cesium 发布、刷新、回滚、瓦片请求和 SQLite 重启 | runtime-confirmed |
-| 四个 Docker 镜像 | 四个独立 Dockerfile，根目录作为 build context | 4/4 本地镜像构建成功；四个容器分别启动并通过各自 readiness/业务接口；测试容器已清理 | runtime-confirmed |
+| 四产品/控制面构建 | `npm run build:all` | 通过；Modra 与 OpenLayers 前端有 >500 kB chunk 警告，非构建失败 | pass |
+| 全仓类型检查 | `npm run typecheck:all` | 通过 | pass |
+| 全仓单元与集成测试 | `npm run test:all` | 1325 passed，3 skipped，0 failed（控制面 14、控制客户端 13、地图连接 10、Modra 167、Cesium 904/3 skipped、OpenLayers 217）；`test:modra` 另含 Rust kernel 23 passed | pass |
+| 控制面与跨产品授权 | `npm run smoke:control` | 10 项 PASS；覆盖独立 UI/就绪、迁移 Key 的 Space、产品 scope、heartbeat、产品停机隔离、轮换、授权服务重启、双 Viewer 撤权、冻结导出回放 | pass |
+| 默认图层 | `node scripts/smoke-default-layer-trees.mjs` | 5 项 PASS；真实 Chromium 验证两个产品发布/回滚、瓦片请求、用户 override 和重启恢复 | pass（`CHROME_PATH` 使用 Playwright `chrome-headless-shell`；本机 Chrome 159 在脚本首次 `Runtime.evaluate` 超时，详见[默认图层树](default-layer-trees.md)） |
+| OpenLayers P5.6 浏览器回归 | `node products/openlayers-mcp/scripts/smoke-p56.mjs` | 3 项 PASS；2,048 要素大图层、SQLite 分页/统计、重启后缓冲渲染、几何与批量属性编辑 | pass |
+| Modra 工作台投影 | `node products/modra/scripts/smoke-commit-feedback.mjs` | 4 项 PASS；v1 提交后的模型/列表/网格独立重试、预览确认、v2 读取失败与回退、项目切换竞态 | pass |
+| 控制面 v3→v4 原地升级 | 独立脚本：v3 schema 文件含 Space 与启用 Key，交由当前 `Store` 打开 | `user_version` 3→4，代次表 1 行，Space/Key/授权保留，`authorize` 返回原 `spaceId` | pass（非仓库内测试） |
 
-### 迁移后仍需区分的场景
+### 本轮未重跑的场景
 
-- `test:all` 中 Cesium 的 3 个 `redis-single-writer.integration.test.ts` 用例默认跳过。main 基线不能把它们记为通过。
-- 本次另在未合并的 Cesium 候选工作树使用临时 Redis 运行这 3 项，3/3 通过；该候选工作树仍有 TypeScript 类型错误，不能把候选结果并入 main 基线。
-- 控制台监控乱序回归在未合并的控制面候选工作树用独立 Chromium 人工构造“新值 20 先到、旧值 10 后到”，旧请求 AbortSignal 取消且页面仍保留 20。该结果只证明候选 diff，不代表 main 已包含修复。
-
-## 候选工作树结果（未合并）
-
-- `suite-control-contracts`：基于 `fc626b5458bcb9f906ac8c595242204be47a3cc4` 的 dirty worktree。执行 `build:all`、`test:all`、`typecheck:all`、`smoke:control`、`smoke-default-layer-trees.mjs` 均通过；真实 Chromium 乱序响应实验通过。代码尚未提交/集成。
-- `suite-cesium-persistence`：基于 `e31c987a2a99f3666eb8cf9c6f0b63d4c994a0b9` 的 dirty worktree。专项测试、真实 Redis 3 项、`build:cesium`、进程重启 smoke、真实 Chromium smoke 通过；`typecheck:cesium` 在 `runtime-app.ts`、`runtime-scene-http.ts`、`runtime-session-services.ts` 有 3 处 `Error.cause`/ES2020 lib 类型错误。代码尚未提交/集成，禁止合并。
+- `node scripts/verify-independent-products.mjs all`、四个 Dockerfile 的本地构建与容器启动不在本轮命令范围内。上一轮 revision `11797ba` 的独立产品闭环与 4/4 容器结果属于历史记录，不能自动等同于 `9e47c4a` 已通过；需要时按[独立构建与容器](independent-delivery.md)重跑。
+- `test:all` 中 Cesium 的 3 个 `redis-single-writer.integration.test.ts` 用例仍为 skipped。本轮没有启动临时 Redis，不能记为通过。
+- 控制面监控页的真实 Chromium 乱序响应/刷新失败实验未在本轮重跑；当前只有 `latestRead` 单元测试和源码确认，见[控制面授权与监控](control-plane.md)。
+- `npm run test:cad-kernel:modra` 未运行；历史记录仍属于 not-run / prior-reported，见[Modra Runtime](modra-runtime.md)。
 
 ## 结论
 
-单仓 main 的构建、测试、跨产品授权、默认图层、产品独立闭环和容器启动基线已通过。迁移前证据属于 prior-reported；Cesium Redis 实测与控制台乱序修复属于未合并候选结果。只有候选代码修复类型检查、提交并集成后，才可更新 main 的对应状态。
+单仓 main `9e47c4a` 的构建、类型检查、全仓测试、跨产品授权 smoke、默认图层浏览器流程、OpenLayers 浏览器回归和 Modra 工作台浏览器流程均已在本轮本地隔离环境通过。迁移前证据属于 prior-reported；独立产品脚本、容器交付、Cesium Redis 与监控浏览器实验在本 revision 属于 not-run，需单独重跑后才能更新对应状态。源码确认不等于运行通过，报告中按 `pass`、`fail`、`blocked`、`not-run`、`source-confirmed` 区分。
