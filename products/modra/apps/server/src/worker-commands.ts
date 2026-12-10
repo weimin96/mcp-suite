@@ -11,7 +11,7 @@ export const projectCommands=[
   'activatePrimaryV2','rollbackPrimaryV1','nurbsPoint','brep',
   'brepShell','brepShellTopology','brepShellMesh','brepShellMeshSummary','exportBrepShell',
   'preview','commit','restore','travel','exportCurrent','describeVersionExport','exportVersion','compareVersions','inspect','objectMesh',
-  'dependencies','featureGraph','featureRebuildPlan','modelDocument','sceneHierarchy',
+  'dependencies','featureGraph','featureRebuildPlan','modelDocument','sceneHierarchy','workbenchSnapshot',
   'migrateRevisionV2','readMigrationV2','rollbackMigrationV2',
   'nativeCreate','nativeRead','nativeHistory','nativeCommit','nativeRestore','nativeTravel',
   'nativeDrop','nativeMesh','nativeExport','nativeSceneHierarchy','nativeFeatureGraph','nativeObjects',

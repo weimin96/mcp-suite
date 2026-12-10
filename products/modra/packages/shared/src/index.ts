@@ -513,6 +513,25 @@ export type GeometryStatus={
   lastRebuild:{objectIds:string[];revision:number}|null;
 };
 export type VersionSummary = {revision: number; updatedAt: string; objectCount: number; source: string};
+/** One workbench read boundary, resolved from exactly one authoritative head.
+ * All projections share `revision`; the mesh is deliberately absent because it
+ * is the only expensive read and is fetched later against the same revision.
+ * A v2 primary has no legacy projection: `versions`, `geometryStatus` and
+ * `featureGraph` stay null and are never recomputed from the v1 project.
+ */
+export type WorkbenchSnapshot={
+  projectId:string;
+  format:'v1'|'v2';
+  /** Authoritative revision of the active primary format. */
+  revision:number;
+  /** Revision of the retained v1 project, even while v2 is primary. */
+  legacyRevision:number;
+  project:Project;
+  versions:VersionSummary[]|null;
+  geometryStatus:GeometryStatus|null;
+  featureGraph:(FeatureGraph&{impact:FeatureRebuildPlan|null})|null;
+  meshDeferred:true;
+};
 export function createObject(kind: PrimitiveKind, name?: string): ModelObject {
   const label: Record<PrimitiveKind, string> = {
     box: '立方体', cylinder: '圆柱体', cone: '圆锥体', sphere: '球体', tube: '空心圆管', torus: '圆环',

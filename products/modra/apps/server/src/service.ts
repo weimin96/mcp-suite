@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {
   towerLayerDefaults,towerLayerKinds,towerLayerNames,
-  type MeshQualityReport,type MeshResult,type Project,type TowerLayerKind
+  type MeshQualityReport,type MeshResult,type Project,type TowerLayerKind,type WorkbenchSnapshot
 } from '@modra/shared';
 import {applyCommands,newProject,verifyProject} from './domain.js';
 import {evaluateNurbs,exportMesh,kernelSignature,meshFor} from './kernel.js';
@@ -245,9 +245,14 @@ export class ModraService {
     return head.format==='v2'?this.nativeAsProject(head.branch):head.project;
   }
   versions(id:string){
-    if(this.activeHead(id).format==='v1')return this.repo.versions(id);
-    return this.instanceRepo.versions(id).map(item=>({revision:item.revision,updatedAt:item.updatedAt,
-      objectCount:item.sceneCount,source:item.source}));
+    return this.headVersions(this.activeHead(id));
+  }
+  // The projections below take an already resolved head, so one request can
+  // derive every workbench projection from a single head resolution.
+  private headVersions(head:ReturnType<ModraService['activeHead']>){
+    if(head.format==='v1')return this.repo.versions(head.project.id);
+    return this.instanceRepo.versions(head.project.id).map(item=>({revision:item.revision,
+      updatedAt:item.updatedAt,objectCount:item.sceneCount,source:item.source}));
   }
   getVersion(id:string,revision:number){
     return this.activeHead(id).format==='v2'?
@@ -324,6 +329,9 @@ export class ModraService {
   quality(id:string,revision?:number){
     const head=this.activeHead(id);
     this.requireRevision(head.revision,revision);
+    return this.headQuality(head);
+  }
+  private headQuality(head:ReturnType<ModraService['activeHead']>){
     if(head.format==='v2'){
       const result=this.renderNative(head.branch);
       return {revision:result.revision,quality:result.quality,
@@ -333,17 +341,17 @@ export class ModraService {
         lastRebuild:{revision:result.revision,objectIds:result.stats.generated}};
     }
     const project=head.project;
-    let previous=this.latest.get(id);
+    let previous=this.latest.get(project.id);
     if(!previous||previous.revision!==project.revision||
       previous.signature!==this.geometrySignature(project)){
       this.render(project);
-      previous=this.latest.get(id)!;
+      previous=this.latest.get(project.id)!;
     }
     return {revision:project.revision,quality:previous.quality,
       cache:{...this.meshCache.counters,entries:this.meshCache.size,
         bytes:this.meshCache.usedBytes},
       latestEvaluation:{revision:previous.revision,stats:previous.stats},
-      lastRebuild:this.lastRebuild.get(id)??null};
+      lastRebuild:this.lastRebuild.get(project.id)??null};
   }
   create(name?:string){
     return this.createProject(crypto.randomUUID(),name);
@@ -630,9 +638,28 @@ export class ModraService {
     return this.repo.rollbackVersionV2(id,revision);
   }
   featureGraph(id:string,changedIds:string[]=[]){
-    const graph=this.repo.primaryMode(id)==='v2'?
-      this.nativeFeatureGraph(id):buildFeatureGraph(this.repo.get(id));
+    return this.headFeatureGraph(this.activeHead(id),changedIds);
+  }
+  private headFeatureGraph(head:ReturnType<ModraService['activeHead']>,changedIds:string[]=[]){
+    const graph=head.format==='v2'?buildFeatureGraphFromDocument(head.branch.document):
+      buildFeatureGraph(head.project);
     return {...graph,impact:changedIds.length?affectedFeatures(graph,changedIds):null};
+  }
+  /** One revision-bound workbench read: every projection below is derived from
+   * the same head, and the expensive mesh stays deferred to its own
+   * revision-bound read. A stale `revision` is a 409, never another snapshot.
+   */
+  workbenchSnapshot(id:string,revision?:number):WorkbenchSnapshot{
+    const head=this.activeHead(id);
+    this.requireRevision(head.revision,revision);
+    if(head.format==='v2')
+      return {projectId:id,format:'v2',revision:head.revision,
+        legacyRevision:head.project.revision,project:this.nativeAsProject(head.branch),
+        versions:null,geometryStatus:null,featureGraph:null,meshDeferred:true};
+    return {projectId:id,format:'v1',revision:head.revision,
+      legacyRevision:head.project.revision,project:head.project,
+      versions:this.headVersions(head),geometryStatus:this.headQuality(head),
+      featureGraph:this.headFeatureGraph(head),meshDeferred:true};
   }
   featureRebuildPlan(id:string,fromRevision:number){
     if(this.repo.primaryMode(id)==='v2')

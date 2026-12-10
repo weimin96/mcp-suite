@@ -9,7 +9,7 @@ import {
   towerLayerDefaults,towerLayerKinds,towerLayerNames,towerTemplates,versionExportPath,
   type FeatureGraph,type GeometryStatus,type MeshResult,type ModelCommand,type ModelObject,type PrimitiveKind,type Project,
   type TowerFloorOverride,type TowerLayerKind,type TowerLayerStyle,type TowerParams,type TowerTemplateId,
-  type VersionSummary
+  type VersionSummary,type WorkbenchSnapshot
 } from '@modra/shared';
 import {VersionReviewButton} from './VersionReview';
 import {api,RevisionChangedError} from './api';
@@ -453,73 +453,95 @@ export function App(){
   },[]);
 
   const reloadList=useCallback(async()=>setProjects(await api.list()),[]);
+  // One revision-bound snapshot replaces the previous multi-endpoint assembly.
+  // A 409 means the caller's revision is stale, so the read is retried on the
+  // authoritative head instead of stitching another endpoint's version.
+  const readSnapshot=useCallback(async(id:string,revision?:number):Promise<WorkbenchSnapshot>=>{
+    for(let attempt=0;attempt<3;attempt++){
+      try{return await api.workbench(id,revision);}
+      catch(error){
+        if(!(error instanceof RevisionChangedError))throw error;
+        revision=undefined;
+      }
+    }
+    throw new Error('项目版本持续变化，无法取得一致的模型快照');
+  },[]);
+  // The mesh is the only expensive projection, so it is read after the snapshot
+  // is applied and only accepted while the project, the open generation and the
+  // snapshot revision are all still the same.
+  const meshRevision=useRef<number|null>(null);
+  const loadMesh=useCallback((id:string,revision:number,generation:number)=>{
+    void api.mesh(id,revision).then(result=>{
+      if(active.current!==id||openGeneration.current!==generation)return;
+      if(current.current?.id!==id||current.current.revision!==revision)return;
+      meshRevision.current=revision;
+      setMesh(result);
+    }).catch(error=>{
+      if(active.current!==id||openGeneration.current!==generation)return;
+      // A concurrent write moved the head. `meshRevision` stays where it was,
+      // so the workbench never treats a mesh from another revision as current;
+      // the SSE stream or the next read binds the workbench to the new one.
+      if(current.current?.id!==id||current.current.revision!==revision)return;
+      if(!(error instanceof RevisionChangedError))setError((error as Error).message);
+    });
+  },[]);
+  const applyWorkbench=useCallback((snapshot:WorkbenchSnapshot,generation:number,resetSelection:boolean)=>{
+    const id=snapshot.projectId;
+    if(active.current!==id||openGeneration.current!==generation)return false;
+    const previousFormat=primaryRef.current;
+    setPrimaryFormat(snapshot.format);primaryRef.current=snapshot.format;
+    if(resetSelection||previousFormat!==snapshot.format)setNativeWorkbenchOpen(false);
+    setProject(snapshot.project);current.current=snapshot.project;
+    rememberOpenedProject(id);
+    setError('');
+    if(snapshot.format==='v2'){
+      // The native workbench owns its own revision-bound reads (render plan,
+      // scene hierarchy, history); no legacy projection is read or reused.
+      if(meshRevision.current!==null)setMesh(null);
+      meshRevision.current=null;
+      setVersions([]);setGeometryStatus(null);setFeatureGraph(null);
+      return true;
+    }
+    setVersions(snapshot.versions??[]);
+    setGeometryStatus(snapshot.geometryStatus);
+    setFeatureGraph(snapshot.featureGraph);
+    if(resetSelection){
+      setSelectedId(snapshot.project.objects[0]?.id??null);
+      setSelectedComponent(null);setSelectedFloor(null);
+    }
+    if(meshRevision.current!==snapshot.revision){
+      // Keep the mesh of the previous revision of this same project visible
+      // until the revision-bound one arrives, exactly like the old atomic
+      // refresh. It is only a display fallback: `meshRevision` never advances
+      // until the new mesh was read for this snapshot revision, and a project
+      // or format switch has already cleared it above.
+      loadMesh(id,snapshot.revision,generation);
+    }
+    return true;
+  },[loadMesh]);
   const openProject=useCallback(async(id:string,resetSelection=true)=>{
     const switching=active.current!==id;
     active.current=id;
     const generation=++openGeneration.current;
     if(switching){
       // Do not leave the previous project's editor editable while the next
-      // project's primary-format and revision are still being resolved.
+      // project's snapshot is still being resolved.
       setLoading(true);
       setProject(null);current.current=null;
-      setMesh(null);setNativeWorkbenchOpen(false);
+      setMesh(null);meshRevision.current=null;setNativeWorkbenchOpen(false);
     }
     setQualityOpen(false);setGeometryStatus(null);
     setPendingPreview(null);
     setGhostMesh(null);
     if(resetSelection){setProjectMenuOpen(false);setExportOpen(false);}
     try{
-    for(let attempt=0;attempt<3;attempt++){
-      const status=await api.primary.status(id);
-      const next=await api.get(id);
-      if(active.current!==id||openGeneration.current!==generation)return;
-      // v2 has one authoritative scene and mesh reader in its native editor.
-      // Fetching the legacy projection's mesh, graph and history here causes
-      // a second expensive Rust evaluation and mounts a stale read-only UI.
-      if(status.format==='v2'){
-        const latestStatus=await api.primary.status(id);
-        if(latestStatus.format!=='v2'||latestStatus.revision!==next.revision)continue;
-        if(active.current!==id||openGeneration.current!==generation)return;
-        setPrimaryFormat('v2');primaryRef.current='v2';
-        setNativeWorkbenchOpen(false);
-        setProject(next);current.current=next;
-        setMesh(null);setVersions([]);setGeometryStatus(null);setFeatureGraph(null);
-        rememberOpenedProject(id);
-        setError('');
-        return;
-      }
-      try{
-        const [geometry,history,diagnostics,features]=await Promise.all([
-          api.mesh(id,next.revision),api.history(id),api.geometryStatus(id,next.revision),
-          api.featureGraph(id,next.revision)
-        ]);
-        if(active.current!==id||openGeneration.current!==generation)return;
-        if(diagnostics.revision!==next.revision||features.revision!==next.revision)continue;
-        const latestStatus=await api.primary.status(id);
-        if(latestStatus.format!==status.format||latestStatus.revision!==next.revision)continue;
-        if(active.current!==id||openGeneration.current!==generation)return;
-        setPrimaryFormat(status.format);
-        if(resetSelection||status.format!==primaryRef.current)
-          setNativeWorkbenchOpen(false);
-        primaryRef.current=status.format;
-        setProject(next);current.current=next;setMesh(geometry);setVersions(history);
-        setGeometryStatus(diagnostics);setFeatureGraph(features);
-        rememberOpenedProject(id);
-        if(resetSelection){
-          setSelectedId(next.objects[0]?.id??null);
-          setSelectedComponent(null);setSelectedFloor(null);
-        }
-        setError('');
-        return;
-      }catch(error){
-        if(!(error instanceof RevisionChangedError))throw error;
-      }
-    }
-    throw new Error('项目版本持续变化，无法取得一致的模型快照');
+      const snapshot=await readSnapshot(id);
+      // A superseded open (newer generation or another project) is not an error.
+      applyWorkbench(snapshot,generation,resetSelection);
     }finally{
       if(active.current===id&&openGeneration.current===generation)setLoading(false);
     }
-  },[]);
+  },[applyWorkbench,readSnapshot]);
   useEffect(()=>{
     let cancelled=false;
     (async()=>{
@@ -576,19 +598,14 @@ export function App(){
     if(primaryRef.current==='v2'){
       setError('当前项目已启用 v2 主格式，请在共享实例工作台编辑');return false;
     }
+    const generation=openGeneration.current;
     setBusy(true);setError('');
     try{
       const next=await api.commit(item.id,item.revision,commands);
-      const [geometry,history,diagnostics,features]=await Promise.all([
-        api.mesh(item.id,next.revision),api.history(item.id),api.geometryStatus(item.id,next.revision),
-        api.featureGraph(item.id,next.revision)
-      ]);
-      if(active.current===item.id){
-        current.current=next;
-        setProject(next);
-        setMesh(geometry);setVersions(history);
-        setGeometryStatus(diagnostics);setFeatureGraph(features);
-      }
+      // The commit advances the authoritative revision; the same snapshot
+      // boundary refreshes every projection for that single revision.
+      const snapshot=await readSnapshot(item.id,next.revision);
+      if(active.current===item.id)applyWorkbench(snapshot,generation,false);
       await reloadList();
       return true;
     }catch(e){
@@ -597,7 +614,7 @@ export function App(){
         void openProject(item.id,false);
       return false;
     }finally{setBusy(false);}
-  },[busy,openProject,reloadList,pendingPreview]);
+  },[applyWorkbench,busy,openProject,readSnapshot,reloadList,pendingPreview]);
   const previewBoolean=async(commands:ModelCommand[])=>{
     if(!project||busy||pendingPreview||primaryRef.current==='v2')return;
     setBusy(true);setError('');
@@ -612,18 +629,16 @@ export function App(){
   };
   const confirmPreview=async()=>{
     if(!project||!pendingPreview||busy||primaryRef.current==='v2')return;
+    const generation=openGeneration.current;
     setBusy(true);setError('');
     try{
       const next=await api.commitPreview(project.id,pendingPreview.baseRevision,pendingPreview.previewId);
-      const [geometry,history,diagnostics,features]=await Promise.all([
-        api.mesh(next.id,next.revision),api.history(next.id),api.geometryStatus(next.id,next.revision),
-        api.featureGraph(next.id,next.revision)
-      ]);
+      // Confirming the preview is a commit: refresh through the same one
+      // revision-bound snapshot used everywhere else.
+      const snapshot=await readSnapshot(next.id,next.revision);
       if(active.current===next.id){
-        current.current=next;
-        setPendingPreview(null);setProject(next);
-        setMesh(geometry);setVersions(history);
-        setGeometryStatus(diagnostics);setFeatureGraph(features);
+        setPendingPreview(null);
+        applyWorkbench(snapshot,generation,false);
       }
       await reloadList();
     }catch(error){

@@ -288,6 +288,14 @@ Web 编辑器的布尔操作遵循相同的预览与提交协议。取消预览�
 - 结构字段的 Zod 校验复用 `commandSchema` 中**相同**的 discriminated union 子项，通过 `nativeStructuralOperations` 筛选，无须在 v2 重写 Object、Boolean、Group、Shell 的参数规则。直接结构命令与旧包装命令都只公布这些受支持操作，并能转换为供 MCP 使用的 JSON Schema；v1 专用的 `update/remove/duplicate/array` 依旧不能在 v2 路径调用。
 - 网页原生场景树、Boolean、分组、B-rep 及项目重命名已改为发送结构命令本体，只有对旧客户端的兼容读取与检查仍涉及 `model_command`。**这一步是统一客户端命令协议与后端派发边界**，不是精确拓扑命名或将 v1/v2 的所有几何命令无差别打通。
 
+### 工作台读取边界：一次版本绑定快照与延后网格（P1）
+
+- 打开项目、提交、确认预览和 SSE 外部刷新统一只读一次 `GET /api/projects/:id/workbench[?revision=N]`。服务端在每个请求内**只解析一次主格式头**，用同一个已解析 head 派生 project、versions、geometryStatus 和 featureGraph，快照携带唯一权威修订号 `revision` 与保留的旧项目 `legacyRevision`。前端不再分别读取主格式、项目、诊断、特征图和版本再以重试与多个 ref 拼接，也不再需要额外的 primary-format 复核。
+- 网格是唯一延后的读取：快照显式返回 `meshDeferred: true` 且**不包含**网格二进制，工作台随后用快照里的修订号请求 `/mesh.bin?revision=N`。只有「同一项目、同一打开代次、修订号仍等于快照修订号」时，新网格才会被记为当前修订的网格；加载期间保留同项目上一修订的网格仅作显示回落，不推进修订标记，切换项目或格式时立即清空。因此网格不阻塞工作台渲染，也不会被当作别的修订的权威结果。带过期 `revision` 的读取一律返回 409 与 `actualRevision`，不会静默返回另一个版本；客户端重试只剩「快照 409 → 有界重试」这一条，不再跨端点重取不同修订。
+- v2 主格式时快照为 `format: 'v2'`，`versions`、`geometryStatus`、`featureGraph` 恒为 null，旧格式投影不会被重新计算；v2 工作台继续使用自己的 render-plan / scene-hierarchy / history 读取协议。切回 v1 后快照恢复完整 v1 投影。
+- 界面交互态语义保持不变：选中对象与构件、未提交的编辑表单、`pendingPreview` 预览与幽灵网格、busy/loading/error、SSE 增量刷新和项目切换竞态保护仍由工作台自己持有。
+- **边界**：这是**读取边界**的收敛，不是把 v1/v2 读路径合并成一个模型。v2 原生读取协议、存储适配器边界、MCP 工具面与跨产品合同均未改变。
+
 ### 网格质量校验与增量生成
 
 预览和提交前进行模型有效性校验，并对生成的每个网格进行拓扑检查：

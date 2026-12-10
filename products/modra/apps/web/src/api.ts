@@ -1,5 +1,5 @@
 import type {ControlProduct,RuntimeSummary} from '@mcp-suite/control-contracts';
-import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary,type RevisionObjectComparison} from '@modra/shared';
+import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary,type RevisionObjectComparison,type WorkbenchSnapshot} from '@modra/shared';
 
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
   const res=await fetch(path,{
@@ -64,6 +64,9 @@ export const api={
   list:()=>request<Project[]>('/api/projects'),
   create:(name:string)=>post<Project>('/api/projects',{name}),
   get:(id:string)=>request<Project>(`/api/projects/${id}`),
+  /** One revision-bound workbench read. The mesh is deferred to `mesh(id,revision)`. */
+  workbench:(id:string,revision?:number)=>request<WorkbenchSnapshot>(
+    `/api/projects/${id}/workbench${revision===undefined?'':`?revision=${revision}`}`),
   mesh:(id:string,revision?:number)=>binaryMesh(`/api/projects/${id}/mesh.bin${revision===undefined?'':`?revision=${revision}`}`),
   geometryStatus:(id:string,revision?:number)=>request<GeometryStatus>(
     `/api/projects/${id}/geometry-status${revision===undefined?'':`?revision=${revision}`}`),
