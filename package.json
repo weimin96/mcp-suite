@@ -43,7 +43,7 @@
     "build:control-client": "npm run build -w @mcp-suite/control-client",
     "typecheck:control-client": "npm run typecheck -w @mcp-suite/control-client",
     "test:control-client": "npm run build:control-client && npm run test -w @mcp-suite/control-client",
-    "dev:control-plane": "npm run dev -w @mcp-suite/control-plane",
+    "dev:control-plane": "node --env-file-if-exists=.env --import tsx apps/control-plane/src/main.ts",
     "test:control-plane": "npm run test -w @mcp-suite/control-plane",
     "start:control-plane": "npm run start -w @mcp-suite/control-plane",
     "build:control-plane": "npm run build -w @mcp-suite/control-plane",
