@@ -47,13 +47,18 @@ function validateJson(root: unknown): void {
   check(new TextEncoder().encode(JSON.stringify(root)).byteLength <= MAX_SESSION_SNAPSHOT_BYTES, 'payload exceeds 32 MiB')
 }
 
+/** A camera-only document has the same strict WGS84 view contract as a full snapshot. */
+export function parseSessionView(value: unknown): MapSessionSnapshot['view'] {
+  exact(value, ['center', 'zoom', 'rotation'])
+  check(isCoordinate(value.center) && between(value.zoom, 0, 28) && typeof value.rotation === 'number' && Number.isFinite(value.rotation), 'invalid WGS84 view')
+  return value as MapSessionSnapshot['view']
+}
+
 /** Validate (never trim/coerce) a whole document before applying or committing any part. */
 export function parseSessionSnapshot(value: unknown): MapSessionSnapshot {
   exact(value, ['version', 'view', 'layers'])
   check(value.version === 1, 'unsupported version')
-  const view = value.view
-  exact(view, ['center', 'zoom', 'rotation'])
-  check(isCoordinate(view.center) && between(view.zoom, 0, 28) && typeof view.rotation === 'number' && Number.isFinite(view.rotation), 'invalid WGS84 view')
+  parseSessionView(value.view)
   check(Array.isArray(value.layers) && value.layers.length <= 256, 'expected at most 256 layers')
   validateJson(value)
   const ids = new Set<string>()

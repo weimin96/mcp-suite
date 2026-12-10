@@ -5,7 +5,7 @@ import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
 import { canonical, operationIdPattern, sha, type MutationOperation } from './mutation-operation.js'
-import { isValidSessionId, parseSessionSnapshot, MAX_SESSION_SNAPSHOT_BYTES } from '@openlayers-mcp/core'
+import { isValidSessionId, parseSessionSnapshot, parseSessionView, MAX_SESSION_SNAPSHOT_BYTES } from '@openlayers-mcp/core'
 import { SessionQueryReader } from './session-query.js'
 import {runReview,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
 
@@ -36,6 +36,10 @@ function checkMutation(id: string, base: number, commitId: string) {
 // The prefix is outside the legacy commit ID grammar, including history IDs supplied by clients.
 const operationCommitId = (id: string) => '@mcp-operation:' + sha(id)
 const MAX_RECEIPT_RESULT_BYTES = 1024 * 1024
+// A camera-only commit may open the session before any content exists. Its
+// empty layer document is the same value a full empty snapshot would persist.
+const EMPTY_LAYERS = '[]'
+const EMPTY_LAYERS_HASH = sha(EMPTY_LAYERS)
 
 type MutationReceipt = {
   status: 'committed'; operationId: string; action: string; revision: number; expectedMapRevision: number
@@ -214,6 +218,22 @@ export class SessionStore {
     checkMutation(sid,baseRevision,commitId)
     const { hash, view, apply } = this.snapshotChange(sid, input)
     return this.mutate(sid,baseRevision,commitId,sha('commit:'+baseRevision+':'+hash+':'+view),apply)
+  }
+
+  /** Camera-only commits update the view and revision in one CAS transaction.
+   * They never rewrite layers, layers_hash, undo/redo, or the commit window. */
+  commitView(sid: string, baseRevision: number, commitId: string, input: unknown) {
+    checkMutation(sid,baseRevision,commitId)
+    let view: MapSessionSnapshot['view']
+    try { view=parseSessionView(input) } catch(e) {
+      throw new SessionStoreError('INVALID_SNAPSHOT',e instanceof Error ? e.message : 'Invalid map view')
+    }
+    const viewJson=canonical(view)
+    return this.mutate(sid,baseRevision,commitId,sha('view:'+baseRevision+':'+viewJson),revision => {
+      this.db.prepare(`INSERT INTO ol_session(sid,revision,view_json,layers_json,layers_hash) VALUES(?,?,?,?,?)
+        ON CONFLICT(sid) DO UPDATE SET revision=excluded.revision,view_json=excluded.view_json`)
+        .run(sid,revision,viewJson,EMPTY_LAYERS,EMPTY_LAYERS_HASH)
+    })
   }
 
   private snapshotChange(sid: string, input: unknown) {

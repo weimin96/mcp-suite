@@ -19,6 +19,11 @@ export function localId(): string {
 }
 const sameView = (a: MapSessionSnapshot['view'], b: MapSessionSnapshot['view']) =>
   [...a.center,a.zoom,a.rotation].every((v,i) => Math.abs(v - [...b.center,b.zoom,b.rotation][i]!) < 1e-9)
+// The map engine reports extra live fields (bounds/projection); only the
+// committed WGS84 view contract may cross the session boundary.
+const copyView = (view: MapSessionSnapshot['view']): MapSessionSnapshot['view'] => ({
+  center: [view.center[0], view.center[1]], zoom: view.zoom, rotation: view.rotation,
+})
 
 export class SessionChannel {
   ready = false
@@ -42,6 +47,7 @@ export class SessionChannel {
   }
   private generation = 0
   private endpoint: Endpoint | undefined
+  private viewCommit = false
   private canonical: MapSessionSnapshot | null = null
   private savedView?: MapSessionSnapshot['view']
   private queue: Promise<unknown> = Promise.resolve()
@@ -56,6 +62,7 @@ export class SessionChannel {
 
   disconnect() {
     this.reviewEnabled=false
+    this.viewCommit=false
     for(const p of this.reviews.values())p.finish(null,stale())
     const hadOptimisticState = this.durable && this.busy
     this.generation++
@@ -85,6 +92,7 @@ export class SessionChannel {
       this.finish(stale())
       this.ready = this.busy = false
       this.durable = packet.durable === true
+      this.viewCommit = this.durable && packet.viewCommit === true
       if (!Number.isSafeInteger(packet.revision) || (packet.revision as number) < 0)
         throw new Error('会话版本无效')
       this.revision = packet.revision as number
@@ -93,7 +101,7 @@ export class SessionChannel {
         if (snapshot === undefined) throw new Error('会话快照缺失')
         this.scene.restore(snapshot)
         this.canonical = snapshot
-        this.savedView = this.scene.view()
+        this.savedView = copyView(this.scene.view())
         this.endpoint?.send({type:'session_hydrated',revision:this.revision})
       }
       this.canUndo = packet.canUndo === true
@@ -182,7 +190,27 @@ export class SessionChannel {
     } catch (error) {
       if (gen === this.generation) {
         this.scene.restore(this.canonical)
-        this.savedView = this.scene.view()
+        this.savedView = copyView(this.scene.view())
+      }
+      throw error
+    }
+  }
+
+  // Camera-only commits omit layers entirely; the Runtime keeps the committed
+  // layer document and history untouched and updates only view_json + revision.
+  private async persistView(id: string) {
+    if (!this.durable) return
+    const gen = this.generation
+    const view = copyView(this.scene.view())
+    try {
+      await this.sendAndWait({type:'session_view_commit',id,baseRevision:this.revision,view})
+      if (gen !== this.generation) throw stale()
+      this.canonical = this.canonical ? {...this.canonical, view} : {version:1, view, layers:[]}
+      this.savedView = view
+    } catch (error) {
+      if (gen === this.generation) {
+        this.scene.restore(this.canonical)
+        this.savedView = copyView(this.scene.view())
       }
       throw error
     }
@@ -192,7 +220,8 @@ export class SessionChannel {
     if (!this.ready || !this.durable || !this.savedView || sameView(this.scene.view(),this.savedView)) return
     await this.run(async () => {
       // Recheck after any preceding MCP mutation or edit captured the same view.
-      if (!this.savedView || !sameView(this.scene.view(),this.savedView)) await this.persist(localId())
+      if (!this.savedView || !sameView(this.scene.view(),this.savedView))
+        await (this.viewCommit ? this.persistView(localId()) : this.persist(localId()))
     })
   }
 

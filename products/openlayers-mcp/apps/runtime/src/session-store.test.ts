@@ -7,6 +7,10 @@ import type { MapSessionSnapshot } from '@openlayers-mcp/contracts'
 import { bindMutationOperation } from './mutation-operation.js'
 import { SessionStore } from './session-store.js'
 
+function readOnly<T>(path:string, read:(db:DatabaseSync)=>T):T {
+  const db=new DatabaseSync(path,{readOnly:true})
+  try { return read(db) } finally { db.close() }
+}
 const snapshot = (id='feature-layer'): MapSessionSnapshot => ({
   version:1,view:{center:[113.32123456789012,22.65432109876543],zoom:10.5,rotation:0.125},
   layers:[{id,name:'精细几何',type:'geojson',visible:false,style:{color:'#33cc88',width:0.5,fillOpacity:0},data:{
@@ -90,6 +94,33 @@ describe('durable OpenLayers session store', () => {
     expect(store.status('a')).toEqual({revision:7,canRedo:false,canUndo:true})
     expect(()=>store.moveHistory('a',7,'not-available','redo')).toThrow(expect.objectContaining({code:'NO_HISTORY'}))
     expect(store.status('a').revision).toBe(7)
+  })
+  it('commits a camera-only view without layers, layer hash or undo/redo changes', () => {
+    const s=snapshot()
+    store.commit('cam',0,'seed',s)
+    const layersBefore=readOnly(path,db=>db.prepare('SELECT layers_json,layers_hash FROM ol_session WHERE sid=?').get('cam'))
+    const historyBefore=readOnly(path,db=>db.prepare('SELECT direction,COUNT(*) n FROM ol_history WHERE sid=? GROUP BY direction').all('cam'))
+    const view={center:[114.5,22.25] as [number,number],zoom:12.5,rotation:0.25}
+    expect(store.commitView('cam',1,'pan',view)).toEqual({revision:2,replayed:false,canUndo:true,canRedo:false})
+    expect(store.load('cam')).toEqual({revision:2,canUndo:true,canRedo:false,snapshot:{...s,view}})
+    expect(readOnly(path,db=>db.prepare('SELECT layers_json,layers_hash FROM ol_session WHERE sid=?').get('cam'))).toEqual(layersBefore)
+    expect(readOnly(path,db=>db.prepare('SELECT direction,COUNT(*) n FROM ol_history WHERE sid=? GROUP BY direction').all('cam'))).toEqual(historyBefore)
+    expect(store.commitView('cam',1,'pan',view)).toMatchObject({revision:2,replayed:true})
+    expect(()=>store.commitView('cam',1,'stale',view)).toThrow(expect.objectContaining({code:'REVISION_CONFLICT',currentRevision:2}))
+    expect(()=>store.commitView('cam',1,'pan',{...view,zoom:13})).toThrow(expect.objectContaining({code:'COMMIT_ID_REUSE'}))
+    for (const [index,bad] of [{...view,center:[181,0]},{...view,zoom:NaN},{...view,rotation:Infinity},{...view,extra:true},{center:[1,2],zoom:3}].entries())
+      expect(()=>store.commitView('cam',2,'bad-'+index,bad)).toThrow(expect.objectContaining({code:'INVALID_SNAPSHOT'}))
+    expect(store.load('cam')).toMatchObject({revision:2,snapshot:{view,layers:s.layers}})
+    // Undo restores content but retains the latest camera.
+    store.moveHistory('cam',2,'undo','undo')
+    expect(store.load('cam')).toMatchObject({snapshot:{view,layers:[]}})
+  })
+  it('opens a session from a camera-only commit and restores its view after restart', () => {
+    const view={center:[1.25,2.5] as [number,number],zoom:3.5,rotation:0.5}
+    expect(store.commitView('fresh',0,'first',view)).toEqual({revision:1,replayed:false,canUndo:false,canRedo:false})
+    expect(store.load('fresh')).toEqual({revision:1,canUndo:false,canRedo:false,snapshot:{version:1,view,layers:[]}})
+    store.close(); store=new SessionStore(path)
+    expect(store.load('fresh')).toEqual({revision:1,canUndo:false,canRedo:false,snapshot:{version:1,view,layers:[]}})
   })
   it('retains at most 20 undo entries and cannot apply a stale replay evicted from dedupe', () => {
     for(let n=0;n<65;n++) store.commit('s',n,'id-'+n,snapshot('layer-'+n))

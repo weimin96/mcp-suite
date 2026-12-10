@@ -10,6 +10,7 @@ import type { SessionStore } from './session-store.js'
 
 export type ViewerEdit = { id: string; baseRevision: number } & (
   | { type: 'session_commit'; snapshot: unknown }
+  | { type: 'session_view_commit'; view: unknown }
   | { type: 'session_history'; direction: 'undo' | 'redo' }
 )
 type CommandOutcome = { handled: true; data: unknown } | { handled: false }
@@ -94,7 +95,9 @@ export class SessionApplication {
     return useStore(this.store, store => {
       const outcome = edit.type === 'session_commit'
         ? store.commit(sessionId, edit.baseRevision, edit.id, edit.snapshot)
-        : store.moveHistory(sessionId, edit.baseRevision, edit.id, edit.direction)
+        : edit.type === 'session_view_commit'
+          ? store.commitView(sessionId, edit.baseRevision, edit.id, edit.view)
+          : store.moveHistory(sessionId, edit.baseRevision, edit.id, edit.direction)
       // An ordinary local commit is already displayed. History and stale replays
       // still need the current projection, after the Viewer receives its receipt.
       const syncRequired = edit.type === 'session_history' || (outcome.replayed && store.status(sessionId).revision !== outcome.revision)
