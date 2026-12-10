@@ -5,6 +5,7 @@ import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
 import {editingMessage,topologyIssue} from './topology-message'
 import {loadBusinessLayerCatalog,mountBusinessLayerPanel} from './business-layer-panel'
 import {mountDefaultTree} from './default-layer-tree'
+import {layerIcon} from './layer-icons'
 import { localId, SessionChannel } from './session-channel'
 import { featurePatchFor } from './feature-patch'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
@@ -51,6 +52,75 @@ const mapZoom = $('map-zoom')
 const coordinateStatus = $('coordinate-status')
 const modeStatus = $('mode-status')
 const mapToast = $('map-toast')
+
+const layerFilter = $<HTMLInputElement>('layer-filter')
+const filterSelected = $<HTMLButtonElement>('layer-filter-selected')
+
+// The two segments are presentational in this iteration: keep the first marked
+// as current and announce that neither switches content.
+document.querySelectorAll<HTMLButtonElement>('.drawer-tab').forEach(tab => {
+  const current = tab.dataset.tabActive === 'true'
+  tab.classList.toggle('active', current)
+  if (current) tab.setAttribute('aria-current', 'true')
+  tab.setAttribute('aria-disabled', 'true')
+  tab.addEventListener('click', event => event.preventDefault())
+})
+
+function applyLayerFilter(): void {
+  const keyword = layerFilter.value.trim().toLocaleLowerCase()
+  const selectedOnly = filterSelected.getAttribute('aria-pressed') === 'true'
+  const filtering = Boolean(keyword) || selectedOnly
+  const groups = [...$('default-layer-tree').querySelectorAll<HTMLDetailsElement>('details[data-default-group-id]')]
+  if (!filtering) for (const group of groups) {
+    if (group.dataset.filterWasOpen === undefined) continue
+    group.open = group.dataset.filterWasOpen === 'true'
+    delete group.dataset.filterWasOpen
+  }
+  const matches = (row: HTMLElement): boolean => {
+    if (selectedOnly && !row.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked) return false
+    return !keyword || (row.dataset.filterName ?? row.textContent ?? '').toLocaleLowerCase().includes(keyword)
+  }
+  layerList.querySelectorAll<HTMLElement>('.layer-row').forEach(row => { row.hidden = !matches(row) })
+  const filterGroup = (group: HTMLElement): boolean => {
+    let matched = false
+    for (const child of Array.from(group.children)) {
+      if (child instanceof HTMLDetailsElement && child.dataset.defaultGroupId) {
+        if (filterGroup(child)) matched = true
+        else child.hidden = true
+      } else if (child instanceof HTMLElement && child.classList.contains('default-layer-row')) {
+        const show = matches(child)
+        child.hidden = !show
+        if (show) matched = true
+      }
+    }
+    group.hidden = !matched
+    if (matched && filtering && group instanceof HTMLDetailsElement && !group.open) {
+      if (group.dataset.filterWasOpen === undefined) group.dataset.filterWasOpen = 'false'
+      group.open = true
+    }
+    return matched
+  }
+  const nodes = $('default-layer-tree').querySelector<HTMLElement>('.default-nodes')
+  nodes?.querySelectorAll<HTMLElement>(':scope > details[data-default-group-id]').forEach(group => { filterGroup(group) })
+  nodes?.querySelectorAll<HTMLElement>(':scope > .default-layer-row').forEach(row => { row.hidden = !matches(row) })
+}
+
+layerFilter.addEventListener('input', applyLayerFilter)
+filterSelected.addEventListener('click', () => {
+  const on = filterSelected.getAttribute('aria-pressed') !== 'true'
+  filterSelected.setAttribute('aria-pressed', String(on))
+  applyLayerFilter()
+})
+$('layer-drawer-close').addEventListener('click', () => toggleLayerDrawer(false))
+$('layer-filter-close').addEventListener('click', () => toggleLayerDrawer(false))
+$('collapse-all-layers').addEventListener('click', () => {
+  layerDrawer.querySelectorAll('details').forEach(group => { group.open = false })
+})
+let filterFrame = 0
+new MutationObserver(() => {
+  if (filterFrame) return
+  filterFrame = requestAnimationFrame(() => { filterFrame = 0; applyLayerFilter() })
+}).observe(layerDrawer, {childList: true, subtree: true})
 
 $('session-id').textContent = sessionId
 $('runtime-status').textContent = `Runtime ${new URL(runtimeOrigin).host}`
@@ -240,6 +310,7 @@ async function renderLayers(): Promise<void> {
   layerList.replaceChildren(...layers.map(layer => {
     const row = document.createElement('div')
     row.className = 'layer-row'
+    row.dataset.filterName = layer.name
     const label = document.createElement('label')
     label.className = 'layer-label'
     const checkbox = document.createElement('input')
@@ -275,7 +346,7 @@ async function renderLayers(): Promise<void> {
     remove.addEventListener('click', () => {
       void execute('remove_layer', { id: layer.id }).catch(reportFailure).finally(renderLayers)
     })
-    label.append(checkbox, name)
+    label.append(checkbox, layerIcon(), name)
     row.append(label,count)
     if(layer.type==='remote-vector'){
       row.classList.add('viewport-row')

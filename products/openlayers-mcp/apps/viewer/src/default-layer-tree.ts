@@ -1,5 +1,6 @@
 import {validateDefaultLayerTree, type DefaultLayerNode, type DefaultLayerTree} from '@openlayers-mcp/contracts'
 import type {OpenLayersMapAdapter} from '@openlayers-mcp/openlayers-adapter'
+import {folderIcon} from './layer-icons'
 import './default-layer-tree.css'
 
 type Appearance = {visible:boolean;opacity:number}
@@ -54,14 +55,15 @@ export function mountDefaultTree(host:HTMLElement, layers:OpenLayersMapAdapter['
     function draw(node:DefaultLayerNode):HTMLElement {
       if(node.kind==='group'){
         const folder=tag('details');folder.dataset.defaultGroupId=node.id;folder.open=!closed.has(node.id)
-        folder.append(tag('summary',node.name),...node.children.map(draw));return folder
+        const summary=tag('summary');summary.append(folderIcon(),document.createTextNode(node.name))
+        folder.append(summary,...node.children.map(draw));return folder
       }
       ids.add(node.id)
-      const row=tag('div'); row.className='default-layer-row';row.dataset.defaultLayerId=node.id
+      const row=tag('div'); row.className='default-layer-row';row.dataset.defaultLayerId=node.id;row.dataset.filterName=node.name
       const label=tag('label'), on=tag('input');on.type='checkbox';label.append(on,tag('span',node.name))
-      const alpha=tag('input');alpha.type='range';alpha.min='0';alpha.max='1';alpha.step='0.01'
+      const alpha=tag('input');alpha.type='range';alpha.min='0';alpha.max='1';alpha.step='0.01';alpha.className='default-opacity'
       alpha.setAttribute('aria-label',node.name+' 不透明度')
-      const reset=tag('button','↺');reset.type='button';reset.title='恢复该图层默认值';reset.setAttribute('aria-label','恢复 '+node.name+' 默认值')
+      const reset=tag('button','↺');reset.type='button';reset.className='default-reset';reset.title='恢复该图层默认值';reset.setAttribute('aria-label','恢复 '+node.name+' 默认值')
       const sync=()=>{
         const patch=overrides.get(node.id), visible=patch?.visible??node.visible, opacity=patch?.opacity??node.opacity
         on.checked=visible;alpha.value=String(opacity);alpha.title='不透明度 '+Math.round(opacity*100)+'%';reset.hidden=!patch
