@@ -46,4 +46,13 @@ MCP_CONTROL_SQLITE_PATH=/path/to/control.sqlite \
   node apps/control-plane/dist/migrate.js /path/to/offline-registry-copy.json --apply
 ```
 
-如果切换后已发生过创建、轮换、授权或禁用，不能直接恢复迁移前的旧文件，否则可能重新启用被禁用的凭据。回滚时应先停止新管理操作，运行 `node apps/control-plane/dist/export.js --freeze-and-export <新的快照路径>`，校验文件、权限、记录数及目标版本兼容性，再切换到兼容旧端。只有确认旧写入入口已停止且决定恢复 SQLite 为唯一写入来源时，才可用 `--resume-writes` 解冻。备份可用冻结后的注册表导出；需要整个数据库的文件备份时，先干净停止控制面，再备份数据库及其所在目录，不能只复制运行中的主文件。这里的兼容回放针对仓库内的独立模式 Modra；历史线上镜像、Redis 多实例、Docker/Jenkins、灰度和真实生产数据需要另外验收。
+### SQLite v3 升级与恢复
+
+SQLite v3 独立存储 Space。管理员可用 `GET /api/admin/spaces` 列出 Space，或用 `POST /api/admin/spaces` 提交 `{ "name": "项目空间" }` 创建 Space，响应为 `{ id, name, createdAt }`。现有 `POST /api/admin/keys` 接受可选的 `spaceId`。指定时向已存在的 Space 签发独立 Key。省略时在同一事务创建 Space 和 Key，Space 沿用该 Key 的名称。轮换、禁用和产品授权均作用于单个 Key。
+
+1. 停止旧控制面的写入，使用 [SQLite 快照工具](independent-delivery.md) 将原数据库备份到新的私有路径，再从备份恢复一份待升级副本。保留原数据库、迁移前快照和旧版本制品。运行中的 SQLite 可能还有 WAL 数据，直接复制主文件可能遗漏提交。
+2. 用新版本启动待升级副本。私有 SQLite v1/v2 在启动时通过单个事务升级到 v3。迁移按原 Space ID 回填，以 `created_at`、Key ID 的顺序选取首个 Key 的名称和时间，包含只被禁用 Key 引用的 Space。Key 记录与冻结状态原样保留。同库外键保证每个 Key 引用已存在的 Space。迁移失败时，SQLite 回滚迁移事务。
+3. 切换前核实 `/readyz`、Space ID、Key 的产品权限和禁用状态。验收前保持管理写入停用。如果验收失败且新库尚无管理变更，停止新版本，用旧版本及原数据库或恢复出的迁移前副本重新启动。只允许一个写入入口。
+4. 如果 v3 已发生管理变更，使用最新 v3 SQLite 快照和支持 v3 的控制面恢复到新路径。直接恢复迁移前文件可能丢失新增 Space 或重新启用旧 Key。完整快照保留无 Key 的 Space、授权、冻结状态和默认图层数据。
+
+`node apps/control-plane/dist/export.js --freeze-and-export <新的快照路径>` 仍输出 v2 Key 注册表，供独立模式 Modra 等兼容消费者回放。该格式保留 Key 记录及其 Space ID。无 Key 的 Space、独立 Space 名称和默认图层需通过完整 SQLite 快照恢复。控制面 JSON 导入要求目标注册表中没有 Space 或 Key。只有确认兼容端写入入口已停止且 SQLite 是唯一写入来源时，才可用 `--resume-writes` 解冻。独立模式 Modra 回放以仓库内版本验收，历史线上镜像、Redis 多实例、Docker/Jenkins、灰度和真实生产数据需要另外验收。

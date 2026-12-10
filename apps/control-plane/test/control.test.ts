@@ -20,7 +20,7 @@ test('independent admin and per-product credentials; optional product is unconfi
   assert.throws(()=>config({MCP_CONTROL_ADMIN_TOKEN:'weak'}));
 });
 test('legacy version 1 imports only Modra; v2 preserves scope and disabled state; invalid snapshots rejected as a whole',()=>{
-  const r=issue('example',['modra']).record;const old={...r,keyHint:'modra_sk_••••abcd',enabled:false};
+  const r=issue('example',['modra'],randomUUID()).record;const old={...r,keyHint:'modra_sk_••••abcd',enabled:false};
   assert.deepEqual(importRegistry({version:1,keys:[old]}),[old]);
   const v2={...r,grants:['cesium']};assert.deepEqual(importRegistry({version:2,keys:[v2]}),[v2]);
   assert.throws(()=>importRegistry({version:2,keys:[old,{...old,id:randomUUID()}]}),/重复/);
@@ -74,16 +74,40 @@ test('real SQLite and HTTP: migrations, scoped auth, cross-process atomic rotati
   const req=(path:string,token:string,method='GET',body?:unknown)=>fetch(origin+path,{method,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});
   const auth=(p:keyof typeof tokens,key:string,token=tokens[p])=>req('/api/control/v1/authorize',token,'POST',{product:p,apiKey:key});
   const introspect=(p:keyof typeof tokens,keyId:string,spaceId:string)=>req('/api/control/v1/introspect',tokens[p],'POST',{product:p,keyId,spaceId});
-  const legacy='modra_sk_'+secret(),row={...issue('legacy',['modra']).record,keyHash:digest(legacy),keyHint:'modra_sk_••••'+legacy.slice(-4)};
+  const legacy='modra_sk_'+secret(),row={...issue('legacy',['modra'],randomUUID()).record,keyHash:digest(legacy),keyHint:'modra_sk_••••'+legacy.slice(-4)};
   // The second insert fails after the first one would have been written. Neither may escape the transaction.
-  await assert.rejects(db.migrate([row,{...row,id:randomUUID()}]));
+  await assert.rejects(db.migrate([row,{...row,id:randomUUID(),spaceId:randomUUID()}]));
   assert.deepEqual(await peer.list(),[]);
+  assert.deepEqual(await peer.listSpaces(),[]);
   await db.migrate(importRegistry({version:1,keys:[row]}));await assert.rejects(peer.migrate([row]),/非空/);
+  const spaces='/api/admin/spaces',keys='/api/admin/keys';
+  assert.equal((await req(spaces,tokens.cesium)).status,401);
+  assert.equal((await req(spaces,tokens.cesium,'POST',{name:'forbidden'})).status,401);
+  assert.equal((await req(spaces,admin,'POST',{name:' '})).status,400);
+  const created=await req(spaces,admin,'POST',{name:'  empty  '});assert.equal(created.status,201);
+  const empty=await created.json();
+  assert.deepEqual(Object.keys(empty).sort(),['createdAt','id','name']);
+  assert.equal(empty.name,'empty');
+  const listSpaces=async()=>await (await req(spaces,admin)).json();
+  const beforeRejected=await listSpaces();
+  assert.deepEqual(beforeRejected,[{id:row.spaceId,name:row.name,createdAt:row.createdAt},empty].sort((a,b)=>a.createdAt.localeCompare(b.createdAt)||a.id.localeCompare(b.id)));
+  for(const spaceId of [null,'not-a-uuid'])assert.equal((await req(keys,admin,'POST',{name:'invalid',spaceId})).status,400);
+  assert.equal((await req(keys,admin,'POST',{name:'missing',spaceId:randomUUID()})).status,404);
+  assert.deepEqual(await listSpaces(),beforeRejected);
+  assert.equal((await (await req(keys,admin)).json()).length,1);
   assert.deepEqual(await (await auth('modra',legacy)).json(),{spaceId:row.spaceId,keyId:row.id});
   assert.equal((await auth('cesium',legacy)).status,403);
   assert.equal((await auth('modra',legacy,tokens.cesium)).status,401);
   assert.equal((await req('/api/admin/keys',tokens.cesium)).status,401);
   assert.equal((await req('/api/admin/keys/'+row.id+'/grants',admin,'PATCH',{grants:['cesium']})).status,400);
+  await assert.rejects(db.create('failed implicit Space',[]),/产品授权/);
+  assert.deepEqual(await listSpaces(),beforeRejected);
+  const siblingResult=await req(keys,admin,'POST',{name:'same space',spaceId:row.spaceId.toUpperCase(),grants:['modra']});
+  assert.equal(siblingResult.status,201);
+  const sibling=await siblingResult.json();
+  assert.equal(sibling.record.spaceId,row.spaceId);assert.notEqual(sibling.record.id,row.id);assert.notEqual(sibling.key,legacy);
+  assert.deepEqual(await (await auth('modra',sibling.key)).json(),{spaceId:row.spaceId,keyId:sibling.record.id});
+  assert.equal((await auth('cesium',sibling.key)).status,403);
   // Two independent event loops and SQLite connections contend for the same enabled key.
   // Promise.all on two synchronous DatabaseSync wrappers in one process is not a concurrency test.
   const child=spawn(process.execPath,['--import','tsx',fileURLToPath(new URL('../src/main.ts',import.meta.url))],{
@@ -119,11 +143,39 @@ test('real SQLite and HTTP: migrations, scoped auth, cross-process atomic rotati
   try{clockFixture.prepare('UPDATE mcp_control_heartbeats SET received_at=? WHERE product=?').run(Date.now()-31_000,'cesium');}finally{clockFixture.close();}
   const stale=(await peer.monitor(configured)).runtimes.find(r=>r.product==='cesium')!;
   assert.equal(stale.state,'unavailable');assert.equal(stale.viewerConnected,null);
-  const issued=await req('/api/admin/keys',admin,'POST',{name:'second',grants:['cesium']});assert.equal(issued.status,201);const info=await issued.json();assert.ok(info.key.startsWith('mcpctl_'));
-  const summary=await (await req('/api/admin/keys',admin)).text();assert.ok(!summary.includes(replacement.key)&&!summary.includes(info.key)&&!summary.includes(row.keyHash));
-  assert.equal((await req('/api/admin/keys/'+id,admin,'DELETE')).status,200);for(const p of ['modra','cesium','openlayers'] as const)assert.equal((await auth(p,replacement.key)).status,403);
-  const exported=await db.freezeAndExport();assert.equal(importRegistry(exported).length,3);assert.equal(exported.keys.find(k=>k.id===row.id)?.keyHash,row.keyHash);
+  const issued=await req(keys,admin,'POST',{name:'implicit',grants:['cesium']});assert.equal(issued.status,201);
+  const info=await issued.json();assert.ok(info.key.startsWith('mcpctl_'));
+  assert.notEqual(info.record.spaceId,row.spaceId);
+  assert.ok((await listSpaces()).some((space:{id:string;name:string})=>space.id===info.record.spaceId&&space.name==='implicit'));
+  const summary=await (await req(keys,admin)).text();
+  assert.ok(![replacement.key,info.key,sibling.key,row.keyHash].some(value=>summary.includes(value)));
+  assert.equal((await req(keys+'/'+id,admin,'DELETE')).status,200);
+  for(const p of ['modra','cesium','openlayers'] as const)assert.equal((await auth(p,replacement.key)).status,403);
+  assert.equal((await introspect('modra',id,row.spaceId)).status,403);
+  assert.equal((await introspect('modra',sibling.record.id,row.spaceId)).status,200);
+  assert.deepEqual(await (await auth('modra',sibling.key)).json(),{spaceId:row.spaceId,keyId:sibling.record.id});
+  assert.equal((await auth('cesium',sibling.key)).status,403);
+  const exported=await db.freezeAndExport();
+  assert.deepEqual(Object.keys(exported).sort(),['keys','version']);assert.equal(exported.version,2);
+  assert.equal(importRegistry(exported).length,4);assert.equal(exported.keys.find(k=>k.id===row.id)?.keyHash,row.keyHash);
+  assert.ok(!exported.keys.some(k=>k.spaceId===empty.id));
+  assert.equal((await req(spaces,admin,'POST',{name:'frozen'})).status,409);
+  assert.equal((await req(keys,admin,'POST',{name:'frozen',spaceId:empty.id})).status,409);
   await assert.rejects(peer.create('blocked',['modra']),/已冻结/);
-  const restarted=new Store(file);try{await restarted.init();await assert.rejects(restarted.create('frozen after reopen',['modra']),/已冻结/);assert.deepEqual(await restarted.authorize('cesium',info.key),{spaceId:info.record.spaceId,keyId:info.record.id});}finally{await restarted.close();}
+  const restarted=new Store(file);
+  try{
+    await restarted.init();
+    await assert.rejects(restarted.create('frozen after reopen',['modra']),/已冻结/);
+    assert.deepEqual(await restarted.authorize('cesium',info.key),{spaceId:info.record.spaceId,keyId:info.record.id});
+    assert.deepEqual(await restarted.listSpaces(),await listSpaces());
+  }finally{await restarted.close();}
+  const replay=new Store(join(dir,'replay.sqlite'));
+  try{
+    await replay.init();await replay.migrate(importRegistry(exported));
+    assert.deepEqual(await replay.list(),await db.list());
+    assert.deepEqual(await replay.authorize('modra',sibling.key),{spaceId:row.spaceId,keyId:sibling.record.id});
+    assert.equal(await replay.authorize('modra',replacement.key),null);
+    assert.deepEqual((await replay.listSpaces()).map(space=>space.id).sort(),[row.spaceId,info.record.spaceId].sort());
+  }finally{await replay.close();}
   await peer.thaw();assert.ok((await db.create('resumed',['modra'])).key);
 });

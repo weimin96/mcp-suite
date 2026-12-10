@@ -37,17 +37,18 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2)) {
+        if(owner===APP_ID && (version===1||version===2||version===3)) {
           this.checkState();
-          if(version===2)return;
+          if(version===3)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
           db.exec(readFileSync(new URL('../sql/001-registry.sql',import.meta.url),'utf8'));
           db.exec('PRAGMA application_id='+APP_ID);
         }
-        db.exec(readFileSync(new URL('../sql/002-default-layers.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=2');
+        if(version!==2)db.exec(readFileSync(new URL('../sql/002-default-layers.sql',import.meta.url),'utf8'));
+        db.exec(readFileSync(new URL('../sql/003-spaces.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=3');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -79,7 +80,9 @@ export class Store {
   publishCatalog(product:MapProduct,expected:number,restore?:number){return this.write(()=>this.catalogs.publish(product,expected,restore));}
   private get registry(){return new RegistryRepository(this.db);}
   async list(){return this.registry.list();}
-  async create(name:string,grants:ControlProduct[]){return this.write(()=>this.registry.create(name,grants));}
+  async listSpaces(){return this.registry.listSpaces();}
+  async createSpace(name:string){return this.write(()=>this.registry.createSpace(name));}
+  async create(name:string,grants:ControlProduct[],spaceId?:string){return this.write(()=>this.registry.create(name,grants,spaceId));}
   async rotate(id:string){return this.write(()=>this.registry.rotate(id));}
   async updateGrants(id:string,grants:ControlProduct[]){return this.write(()=>this.registry.updateGrants(id,grants));}
   async disable(id:string){return this.write(()=>this.registry.disable(id));}

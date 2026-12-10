@@ -1,6 +1,7 @@
+import {randomUUID} from 'node:crypto';
 import type {DatabaseSync,SQLOutputValue} from 'node:sqlite';
 import type {ControlGrant,ControlProduct} from '@mcp-suite/control-contracts';
-import {Fault,digest,grantsOf,issue,summary,validCredential,type Key} from './model.js';
+import {Fault,digest,grantsOf,issue,summary,validCredential,type Key,type Space} from './model.js';
 
 const columns='id,name,key_hash AS keyHash,key_hint AS keyHint,space_id AS spaceId,grants,enabled,created_at AS createdAt';
 function keyRow(r:Record<string,SQLOutputValue>):Key {
@@ -18,8 +19,26 @@ export class RegistryRepository {
   }
   rows(){return this.db.prepare('SELECT '+columns+' FROM mcp_control_keys ORDER BY created_at,id').all().map(keyRow);}
   list(){return this.rows().map(summary);}
-  create(name:string,grants:ControlProduct[]){
-    const {key,record}=issue(name,grants);
+  listSpaces():Space[]{
+    return this.db.prepare('SELECT id,name,created_at FROM mcp_control_spaces ORDER BY created_at,id').all()
+      .map(row=>({id:String(row.id),name:String(row.name),createdAt:String(row.created_at)}));
+  }
+  private insertSpace(space:Space){
+    this.db.prepare('INSERT INTO mcp_control_spaces(id,name,created_at) VALUES(?,?,?)').run(space.id,space.name,space.createdAt);
+  }
+  createSpace(name:string):Space{
+    const space={id:randomUUID(),name,createdAt:new Date().toISOString()};
+    this.insertSpace(space);
+    return space;
+  }
+  private getSpaceId(id:string){
+    const row=this.db.prepare('SELECT id FROM mcp_control_spaces WHERE id=?').get(id.toLowerCase());
+    if(!row)throw new Fault(404,'Space 不存在');
+    return String(row.id);
+  }
+  create(name:string,grants:ControlProduct[],spaceId?:string){
+    const id=spaceId===undefined?this.createSpace(name).id:this.getSpaceId(spaceId);
+    const {key,record}=issue(name,grants,id);
     this.insert(record);
     return {key,record:summary(record)};
   }
@@ -50,7 +69,15 @@ export class RegistryRepository {
     return Boolean(this.db.prepare('SELECT 1 FROM mcp_control_keys WHERE id=? AND space_id=? AND enabled=1 AND EXISTS(SELECT 1 FROM json_each(grants) WHERE value=?)').get(id.toLowerCase(),spaceId.toLowerCase(),product));
   }
   import(keys:Key[]){
-    if(this.db.prepare('SELECT 1 FROM mcp_control_keys LIMIT 1').get())throw new Fault(409,'导入目标非空，拒绝覆盖');
-    for(const key of keys)this.insert(key);
+    if(this.db.prepare('SELECT 1 FROM mcp_control_spaces LIMIT 1').get())throw new Fault(409,'导入目标非空，拒绝覆盖');
+    const seen=new Set<string>();
+    const ordered=[...keys].sort((a,b)=>Date.parse(a.createdAt)-Date.parse(b.createdAt)||a.id.localeCompare(b.id));
+    for(const key of ordered){
+      if(!seen.has(key.spaceId)){
+        this.insertSpace({id:key.spaceId,name:key.name,createdAt:new Date(key.createdAt).toISOString()});
+        seen.add(key.spaceId);
+      }
+      this.insert(key);
+    }
   }
 }
