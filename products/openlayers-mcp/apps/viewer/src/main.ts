@@ -8,6 +8,7 @@ import {mountDefaultTree} from './default-layer-tree'
 import {layerIcon} from './layer-icons'
 import { localId, SessionChannel } from './session-channel'
 import { featurePatchFor } from './feature-patch'
+import { mountViewerChrome } from './viewer-chrome'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
 import { isMapToolName, mapToolWrites, type LayerMetadataPatch, type MapLayerSummary, type MapToolName } from '@openlayers-mcp/contracts'
@@ -44,6 +45,21 @@ document.addEventListener('keydown', event => {
 const viewerTicket = new URLSearchParams(location.hash.slice(1)).get('ticket')
 if (viewerTicket) history.replaceState(null, '', `${location.pathname}${location.search}`)
 const runtimeOrigin = __OPENLAYERS_RUNTIME_ORIGIN__ || window.location.origin
+const chrome = mountViewerChrome({
+  toolbarHost: $('viewer-toolbar-host'),
+  drawerHost: $('viewer-tool-drawer-host'),
+  handlers: {
+    onModeChange: mode => {
+      adapter.setInteractionMode(mode)
+      modeStatus.textContent = modeLabels[mode]
+    },
+    onSnapChange: enabled => adapter.setVertexSnapping(enabled),
+    onUndo: () => { void session.history('undo').catch(reportFailure) },
+    onRedo: () => { void session.history('redo').catch(reportFailure) },
+    onOpenLayerTree: () => toggleLayerDrawer(layerToggle.getAttribute('aria-expanded') !== 'true'),
+    onResetView: () => resetView(),
+  },
+})
 const connectionDot = $('connection-dot')
 const connectionLabel = $('connection-label')
 const layerList = $('layer-list')
@@ -132,7 +148,6 @@ const OPEN_SOCKET_STATE = 1
 let reconnectDelay = 500
 let unsuccessfulConnects = 0
 let reconnectTimer: number | undefined
-let activeMode: MapInteractionMode = 'none'
 let sourceCheck:AbortController|undefined
 let catalogIssue=''
 let clearSourcePreview=()=>{}
@@ -151,15 +166,13 @@ const adapter = new OpenLayersMapAdapter({
 const inspector=mountViewportInspector((layerId,featureId,name)=>downloadFeatures(adapter.exportSelection(layerId,[featureId]),name+'-视窗所选'))
 let layerFrame=0
 function deferLayerRender(){if(!layerFrame)layerFrame=requestAnimationFrame(()=>{layerFrame=0;void renderLayers()})}
-const undoButton = $<HTMLButtonElement>('undo-edit'), redoButton = $<HTMLButtonElement>('redo-edit')
 const session = new SessionChannel({
   snapshot: () => adapter.snapshot(),
   view: () => adapter.getMapState(),
   restore: snapshot => {
     inspector.close()
     adapter.restore(snapshot)
-    activeMode = 'none'
-    document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item.getAttribute('data-mode') === 'none'))
+    chrome.setMode('none')
     modeStatus.textContent = modeLabels.none
     if (editing && editor.open) {
       reload.hidden = false
@@ -175,13 +188,11 @@ const session = new SessionChannel({
     if(!session.ready){inspector.close();sourceCheck?.abort();clearSourcePreview()}
     const locked = !session.ready || session.busy
     document.querySelector('main')!.inert = locked
-    document.querySelector<HTMLElement>('.toolbar')!.inert = locked
+    chrome.setLocked(locked)
     $<HTMLButtonElement>('geometry-save').disabled = locked
     $<HTMLButtonElement>('feature-record-save').disabled = locked
     review.availability()
-    undoButton.hidden = redoButton.hidden = !session.durable
-    undoButton.disabled = locked || !session.canUndo
-    redoButton.disabled = locked || !session.canRedo
+    chrome.setHistoryState(session.durable, session.canUndo, session.canRedo, locked)
   },
 })
 // Layer metadata edits are expressible as a patch. Content, identity and stack
@@ -249,7 +260,10 @@ function showToast(message: string): void {
 }
 
 function setConnection(connected: boolean, label: string): void {
+  const failed = !connected && /断开|异常|无法|其他窗口/.test(label)
   connectionDot.classList.toggle('connected', connected)
+  connectionDot.classList.toggle('connecting', !connected && !failed)
+  connectionDot.classList.toggle('disconnected', failed)
   connectionLabel.textContent = label
 }
 
@@ -274,7 +288,7 @@ function handleMapEvent(event: MapViewerEvent): void {
     void execute('replace_feature_geometry',event.data as Record<string,unknown>).then(()=>showToast('已保存顶点修改')).catch(reportFailure)
   }
   if(event.type==='feature:hint') showToast(String(event.data))
-  if(event.type==='feature:snap') $('feature-snap-toggle').classList.toggle('snapped',event.data===true)
+  if(event.type==='feature:snap') chrome.snapToggle.classList.toggle('snapped',event.data===true)
   if(event.type==='feature:box') workflow.box((event.data as {bbox:number[]}).bbox)
   if (event.type === 'feature:edit') {
     const {layerId, featureId} = event.data as FeatureRef
@@ -543,21 +557,12 @@ const modeLabels: Record<MapInteractionMode, string> = {
   'measure-area': '测面模式',
 }
 
-const snapToggle=$<HTMLButtonElement>('feature-snap-toggle')
-snapToggle.onclick=()=>{
-  const enabled=snapToggle.getAttribute('aria-pressed')!=='true'
-  snapToggle.setAttribute('aria-pressed',String(enabled));adapter.setVertexSnapping(enabled)
+function resetView(): void {
+  void execute('set_view', { longitude: 114.0579, latitude: 22.5431, zoom: 10, durationMs: 350 }).catch(reportFailure)
+  chrome.setMode('none')
+  adapter.setInteractionMode('none')
+  modeStatus.textContent = modeLabels.none
 }
-
-document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach(button => {
-  button.addEventListener('click', () => {
-    const mode = button.dataset.mode as MapInteractionMode
-    activeMode = mode
-    adapter.setInteractionMode(mode)
-    document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item === button))
-    modeStatus.textContent = modeLabels[mode]
-  })
-})
 
 $('zoom-in').addEventListener('click', () => {
   adapter.zoomBy(1)
@@ -565,17 +570,9 @@ $('zoom-in').addEventListener('click', () => {
 $('zoom-out').addEventListener('click', () => {
   adapter.zoomBy(-1)
 })
-$('reset-view').addEventListener('click', () => {
-  void execute('set_view', { longitude: 114.0579, latitude: 22.5431, zoom: 10, durationMs: 350 }).catch(reportFailure)
-  activeMode = 'none'
-  adapter.setInteractionMode('none')
-  document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item.getAttribute('data-mode') === 'none'))
-  modeStatus.textContent = modeLabels.none
-})
+$('reset-view').addEventListener('click', resetView)
 $('refresh-layers').addEventListener('click', () => void renderLayers())
 
-undoButton.addEventListener('click', () => { void session.history('undo').catch(reportFailure) })
-redoButton.addEventListener('click', () => { void session.history('redo').catch(reportFailure) })
 void renderLayers()
 void refreshCatalog().catch(reportFailure).finally(connect)
 
