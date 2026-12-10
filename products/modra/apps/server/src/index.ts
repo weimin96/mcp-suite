@@ -53,6 +53,13 @@ app.get('/api/projects/:id/legacy/versions/:revision',modelRoute(async(service,r
 app.delete('/api/projects/:id',modelRoute(async(service,req,res)=>{await service.deleteProject(projectId(req));res.status(204).end();}));
 const expectedVersion=(req:express.Request)=>req.query.revision===undefined?
   undefined:revisionSchema.parse(z.coerce.number().parse(req.query.revision));
+// One revision-bound workbench read: format, project, history, diagnostics and
+// feature graph come from a single head. Only the mesh is deferred to
+// `/mesh.bin?revision=`, which is served against the same revision.
+app.get('/api/projects/:id/workbench',modelRoute(async(service,req,res)=>{
+  const snapshot=await service.workbenchSnapshot(projectId(req),expectedVersion(req));
+  res.set('Cache-Control','no-store').json(snapshot);
+}));
 // A native v2 instance branch is an explicit fork from the current v1 project
 // revision. Its versions and geometry are independent of project.json.
 app.post('/api/projects/:id/native-instances',modelRoute(async(service,req,res)=>
