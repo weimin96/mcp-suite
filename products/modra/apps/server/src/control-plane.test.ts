@@ -119,7 +119,7 @@ test('legacy admin can manage Modra-only keys but cannot turn on other products'
 test('managed Runtime: central grants, stable projects, cookie/SSE revocation, no local writer', {timeout:20000},async t=>{
   const adapter=token(),initial='modra_sk_'+token(),rotated='mcpctl_'+token(),legacy=token();
   const spaceId=randomUUID(),firstId=randomUUID(),nextId=randomUUID();
-  let active=initial,available=true,seenHeartbeat:Record<string,unknown>|undefined;
+  let active=initial,available:boolean|'identity'=true,seenHeartbeat:Record<string,unknown>|undefined;
   const authority=createServer(async(req,res)=>{
     if(req.method!=='POST'||!req.url?.startsWith('/api/control/v1/')){res.writeHead(404);res.end();return;}
     const chunks:Buffer[]=[];
@@ -127,6 +127,7 @@ test('managed Runtime: central grants, stable projects, cookie/SSE revocation, n
     const input=JSON.parse(Buffer.concat(chunks).toString());
     res.setHeader('content-type','application/json');
     const send=(status:number,data:unknown)=>{res.writeHead(status);res.end(JSON.stringify(data));};
+    if(available==='identity'){send(401,{});return;}
     if(!available){send(503,{});return;}
     if(input.product!=='modra'||req.headers.authorization!=='Bearer '+adapter){send(401,{});return;}
     const keyId=active===initial?firstId:nextId;
@@ -158,11 +159,20 @@ test('managed Runtime: central grants, stable projects, cookie/SSE revocation, n
   active=rotated;
   assert.equal((await req('/api/projects/'+id,'GET',rotated)).status,200);
   assert.equal((await getWithCookie('/api/projects/'+id)).status,401);
-  assert.equal((await req('/api/projects/'+id,'GET',initial)).status,403);
+  const rotatedOut=await req('/api/projects/'+id,'GET',initial);
+  assert.equal(rotatedOut.status,401,'a revoked user Key stays a user credential failure');
+  assert.equal((await rotatedOut.json()).error,'访问密钥无效或无产品授权');
   assert.equal((await reader.read()).done,true);
   available=false;
   assert.equal((await req('/api/projects','GET',rotated)).status,503);
   assert.equal((await req('/api/projects','GET',legacy)).status,401);
+  // A rejected Runtime adapter identity is an operator fault: never 401/403 and never the user's fault.
+  available='identity';
+  const identity=await req('/api/projects','GET',rotated);
+  assert.equal(identity.status,503);
+  assert.equal((await identity.json()).error,'统一管理中心服务凭据无效');
+  available=true;
+  assert.equal((await req('/api/projects/'+id,'GET',rotated)).status,200);
   assert.equal(existsSync(registry),false);
   assert.ok(seenHeartbeat);
   assert.deepEqual([seenHeartbeat.mcpSessions,seenHeartbeat.viewerConnected,seenHeartbeat.viewerReady],[0,null,null]);

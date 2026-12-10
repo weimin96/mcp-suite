@@ -54,7 +54,8 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     if (product !== 'openlayers') return void res.writeHead(403).end()
     if (apiKey === 'mcpctl_outage') return void res.writeHead(503).end()
     if (apiKey === 'mcpctl_invalid_reply') return void res.end(JSON.stringify({ spaceId: 'not-a-uuid' }))
-    if (apiKey === 'mcpctl_revoked') return void res.writeHead(401).end()
+    if (apiKey === 'mcpctl_revoked') return void res.writeHead(403).end()
+    if (apiKey === 'mcpctl_runtime_identity') return void res.writeHead(401).end()
     if (!grants.has(apiKey)) return void res.writeHead(403).end()
     res.end(JSON.stringify({ spaceId: grants.get(apiKey) }))
   })
@@ -179,7 +180,7 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
       expect((await select(keyB)).structuredContent).toMatchObject({featureIds:[7],total:1})
       expect((await result(query,keyA,'tools/call',{name:'get_runtime_status',arguments:{}}, endpoint)).structuredContent)
         .toMatchObject({connected:false,durable:true,revision:1})
-      expect((await rpc(query,'mcpctl_revoked','tools/call',{name:'select_by_polygon',arguments:args},endpoint)).status).toBe(401)
+      expect((await rpc(query,'mcpctl_revoked','tools/call',{name:'select_by_polygon',arguments:args},endpoint)).status).toBe(403)
     } finally {
       try { await durable?.close() } finally { await rm(dir,{recursive:true,force:true}) }
     }
@@ -236,7 +237,7 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
       expect((await call('undo_map_edit',{expectedRevision:2})).structuredContent).toMatchObject({revision:3})
       expect((await call('query_saved_features',{layerId:'buffer'})).isError).toBe(true)
       expect((await call('aggregate_saved_features',{layerId:'sites',field:'cost'})).structuredContent).toMatchObject({revision:3,sum:13})
-      expect((await rpc(q,'mcpctl_revoked','tools/call',{name:'query_saved_features',arguments:{layerId:'sites'}},endpoint)).status).toBe(401)
+      expect((await rpc(q,'mcpctl_revoked','tools/call',{name:'query_saved_features',arguments:{layerId:'sites'}},endpoint)).status).toBe(403)
     } finally {
       socket?.terminate()
       try {await app?.close()} finally {await rm(dir,{recursive:true,force:true})}
@@ -246,8 +247,9 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     expect((await status()).status).toBe(401)
     for (const key of [keyA, legacyKey]) expect((await status(key)).status).toBe(401)
     expect(await (await status(serviceKey)).json()).toEqual({product:'openlayers',viewerConnected:0,viewerReady:0})
-    for (const [key, expected] of [[serviceKey,401],['mcpctl_revoked',401],['mcpctl_forbidden',403],
-      ['mcpctl_outage',503],['mcpctl_invalid_reply',503]] as const) {
+    // Revocation stays a user credential failure (403); only a rejected Runtime adapter is 503.
+    for (const [key, expected] of [[serviceKey,401],['mcpctl_revoked',403],['mcpctl_forbidden',403],
+      ['mcpctl_runtime_identity',503],['mcpctl_outage',503],['mcpctl_invalid_reply',503]] as const) {
       expect((await rpc('?sessionId=same',key,'tools/list',{})).status).toBe(expected)
     }
     expect((await rpc('',keyA,'tools/list',{})).status).toBe(400)

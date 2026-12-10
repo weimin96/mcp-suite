@@ -91,10 +91,15 @@ test('reader coalesces overlapping requests, pins product and isolated snapshots
   for(const denial of [204,401,403,404]) {
     body=publication;status=denial
     if (denial===204) assert.equal(await read(),null)
-    else await assert.rejects(read(),fails(denial))
+    // A rejected Runtime adapter identity is an authority fault, never a user credential verdict.
+    else await assert.rejects(read(),denial===401?fails(503):fails(denial))
     status=503;await assert.rejects(read(),fails(503))
     status=200;assert.deepEqual(await read(),publication)
   }
+  status=401
+  await assert.rejects(read(),error=>error instanceof ControlError&&error.kind==='runtime-credential')
+  status=403
+  await assert.rejects(read(),error=>error instanceof ControlError&&error.kind==='user-credential')
 })
 
 test('redirects are not followed; declared and streamed oversized replies and malformed JSON do not disclose raw bodies',async t=>{

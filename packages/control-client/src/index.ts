@@ -8,9 +8,21 @@ import {
 } from '@mcp-suite/control-contracts'
 export { isControlKey } from '@mcp-suite/control-contracts'
 export interface ControlConfig { readonly url: string; readonly adapterToken: string }
+/** Why a control call failed. `status` is what the calling Runtime exposes to its own
+ * caller; a rejected Runtime adapter identity is an operator fault (503), never a
+ * verdict about the user's API key (401/403). */
+export type ControlErrorKind =
+  'invalid-request' | 'user-credential' | 'runtime-credential' | 'unavailable' | 'not-configured'
 export class ControlError extends Error {
   readonly status: 400 | 401 | 403 | 404 | 503
-  constructor(status: 400 | 401 | 403 | 404 | 503, message: string) { super(message); this.name = 'ControlError'; this.status = status }
+  readonly kind: ControlErrorKind
+  constructor(status: 400 | 401 | 403 | 404 | 503, message: string, kind: ControlErrorKind = controlErrorKind(status)) {
+    super(message); this.name = 'ControlError'; this.status = status; this.kind = kind
+  }
+}
+function controlErrorKind(status: 400 | 401 | 403 | 404 | 503): ControlErrorKind {
+  return status === 400 ? 'invalid-request' : status === 401 || status === 403 ? 'user-credential'
+    : status === 404 ? 'not-configured' : 'unavailable'
 }
 const asciiToken = /^[\x21-\x7e]+$/
 const validToken = (value: unknown): value is string =>
@@ -63,7 +75,10 @@ async function post(config: ControlConfig | null, product: ControlProduct, opera
     })
     if (response.status !== 200) {
       await response.body?.cancel()
-      if (response.status === 401 || response.status === 403) throw new ControlError(response.status, 'MCP credential rejected')
+      // The control plane reserves 401 for its Runtime adapter bearer and 403 for the user's Key.
+      // Collapsing them made a deployment misconfiguration look like a revoked user credential.
+      if (response.status === 401) throw new ControlError(503, 'MCP runtime credential rejected', 'runtime-credential')
+      if (response.status === 403) throw new ControlError(403, 'MCP user credential rejected', 'user-credential')
       throw new Error('Invalid control reply')
     }
     return await readSmallJson(response)
@@ -95,7 +110,9 @@ export async function introspectControlKey(config: ControlConfig | null, product
     if (typeof reply.active !== 'boolean') throw new ControlError(503, 'Invalid control reply')
     return reply.active
   } catch (error) {
-    if (error instanceof ControlError && (error.status === 401 || error.status === 403)) return false
+    // Only a rejected user Key is a definitive "inactive" verdict. An unavailable
+    // authority or a rejected Runtime identity must stay distinguishable, not become a revocation.
+    if (error instanceof ControlError && error.kind === 'user-credential') return false
     throw error
   }
 }
@@ -163,7 +180,8 @@ export function createDefaultLayerReader(config:ControlConfig, product:MapProduc
       if (response.status>=500 && response.status<=599) return transient()
       last=null
       if (response.status===404) throw new ControlError(404,'MCP default layer publication not configured')
-      if (response.status===401 || response.status===403) throw new ControlError(response.status,'MCP credential rejected')
+      if (response.status===401) throw new ControlError(503,'MCP runtime credential rejected','runtime-credential')
+      if (response.status===403) throw new ControlError(403,'MCP user credential rejected','user-credential')
       throw unavailable()
     }
     let raw:unknown

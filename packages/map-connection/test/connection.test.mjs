@@ -55,8 +55,11 @@ test('live HTTP authorization contract, uppercase canonicalization, stable isola
 test('live http denials, no legacy fallback, malformed and oversized replies fail closed',async()=>{
   await assert.rejects(lib.authorizeControlKey(null,'cesium',key),check(503))
   await assert.rejects(lib.authorizeControlKey(conf(),'cesium','old-style'),check(401))
-  for(const [status,body,expect] of [[401,'anything',401],[403,'anything',403],[503,key,503],[204,'',503],[200,'{}',503],[200,'not-json',503],[200,'{"spaceId":"default"}',503],[200,'x'.repeat(4097),503]]) {
-    reply=res=>{res.statusCode=status;res.end(body)};await assert.rejects(lib.authorizeControlKey(conf(),'cesium',key),check(expect))
+  for(const [status,body,expect,kind] of [[401,'anything',503,'runtime-credential'],[403,'anything',403,'user-credential'],
+    [503,key,503,'unavailable'],[204,'',503,'unavailable'],[200,'{}',503,'unavailable'],[200,'not-json',503,'unavailable'],
+    [200,'{"spaceId":"default"}',503,'unavailable'],[200,'x'.repeat(4097),503,'unavailable']]) {
+    reply=res=>{res.statusCode=status;res.end(body)}
+    await assert.rejects(lib.authorizeControlKey(conf(),'cesium',key),e=>check(expect)(e)&&e.kind===kind)
   }
   reply=res=>{res.write('x'.repeat(3000));res.end('x'.repeat(3000))}
   await assert.rejects(lib.authorizeControlKey(conf(),'cesium',key),check(503))

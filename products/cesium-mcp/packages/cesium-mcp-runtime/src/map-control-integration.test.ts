@@ -30,7 +30,8 @@ const control = createServer(async (req,res) => {
   if (apiKey === 'mcpctl_lifecycle') return void res.end(JSON.stringify({spaceId:managedSpace,keyId}))
   if (apiKey === 'mcpctl_unavailable') { res.writeHead(503).end(); return }
   if (apiKey === 'mcpctl_bad-reply') { res.end('{}'); return }
-  if (apiKey !== A && apiKey !== B) { res.writeHead(401).end(); return }
+  if (apiKey === 'mcpctl_runtime_identity') { res.writeHead(401).end(); return }
+  if (apiKey !== A && apiKey !== B) { res.writeHead(403).end(); return }
   res.end(JSON.stringify({ spaceId: apiKey === A ? '12345678-aaaa-4321-8123-0123456789ab' : '87654321-bbbb-4321-8123-0123456789ab' }))
 })
 async function listen(server:Server) {
@@ -94,7 +95,9 @@ describe('shared control-plane ingress (real HTTP, MCP and WebSocket)', () => {
   it('does not fall back on a missing/ambiguous external session, denial, unavailability, invalid reply or revoked key', async () => {
     expect((await rpc(A,undefined)).status).toBe(400)
     expect((await rpc(A,'same-thread','listSessions',{},'?session=elsewhere')).status).toBe(400)
-    expect((await rpc('mcpctl_unknown','same-thread')).status).toBe(401)
+    expect((await rpc('mcpctl_unknown','same-thread')).status).toBe(403)
+    // The control plane rejected our Runtime adapter bearer: an operator fault, not a user credential.
+    expect((await rpc('mcpctl_runtime_identity','same-thread')).status).toBe(503)
     for (const key of ['mcpctl_unavailable','mcpctl_bad-reply']) expect((await rpc(key,'same-thread')).status).toBe(503)
     revoked.add(B)
     try {expect((await rpc(B,'same-thread')).status).toBe(403)} finally {revoked.delete(B)}
