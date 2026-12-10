@@ -34,3 +34,4 @@ node scripts/verify-independent-products.mjs all
 - **source-confirmed**：HTTP/MCP API、项目持久化、版本历史、Rust kernel 和导出入口。
 - **runtime-confirmed（main revision `11797ba58cdd1eb9bd359b8f8112f4b257343eb0`）**：Modra server/Rust 测试及独立产品验证中的真实浏览器版本比较和 GLB/OBJ/STL 下载通过。
 - **not-run（cad-kernel，2026-12-10）**：`npm run test:cad-kernel:modra` 尝试失败于环境而非代码——OCCT `V8_0_2` 源码从 codeload 下载超时（`curl` exit 56），且离线 cargo 缓存缺少 `bumpalo` 等依赖；未产出构建或契约测试结果，不能计为通过。恢复网络后按上面的可选入口重跑。
+- **prior-reported，本机不可复核（cad-kernel）**：迁移任务 `suite-modra-geometry-backend` 曾记录 `npm run test:cad-kernel:modra` 成功。2026-12-10 核对本机：其 worktree 无 `crates/modra-cad-kernel/target/`，`~/.cache/modra` 为空，找不到任何构建或测试产物。在该入口重新跑出结果前，不要把这批记录当作当前可复现的通过证据。
