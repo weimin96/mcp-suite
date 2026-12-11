@@ -1,13 +1,16 @@
 import {registerAnalysisWorkflowTools} from './analysis-workflow-mcp.js'
+import { randomUUID } from 'node:crypto'
 import { McpServer } from '@modelcontextprotocol/server'
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server'
 import { z } from 'zod'
 import {
   businessLayerDescriptions, featureWorkflowDescriptions, mapToolSchemas, mapToolWrites,
-  spatialAnalysisDescriptions, savedFeatureDescriptions, spatialResultDescriptions, editingDescriptions, needsSavedSession, type MapToolName,
+  spatialAnalysisDescriptions, savedFeatureDescriptions, spatialResultDescriptions, editingDescriptions, needsSavedSession,
+  workToolDescriptions, workToolSchemas, type MapToolName, type WorkToolName,
 } from '@openlayers-mcp/contracts'
 import { isValidSessionId, parseFeatureCollection } from '@openlayers-mcp/core'
 import type { ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
+import { scopedSessionId } from '@mcp-suite/map-connection/server'
 import { supportsMutationReceipt, type MapCommandBroker } from './command-broker.js'
 import { operationIdPattern } from './mutation-operation.js'
 import {registerEditReviewTools} from '../../../packages/local-review/src/tools.js'
@@ -205,6 +208,54 @@ export function createMapMcpServer(
   })
 
   registerAnalysisWorkflowTools(server,broker,sessionId)
+
+  const workSpaceId = grant?.spaceId ?? broker.defaultSpaceId
+  for (const name of Object.keys(workToolSchemas) as WorkToolName[]) {
+    server.registerTool(name, {
+      description: workToolDescriptions[name],
+      inputSchema: workToolSchemas[name] as z.ZodType,
+      annotations: {
+        readOnlyHint: name === 'work_list' || name === 'work_get',
+        destructiveHint: false,
+        idempotentHint: name === 'work_list' || name === 'work_get',
+        openWorldHint: false,
+      },
+    }, async rawParams => {
+      try {
+        if (!broker.durable) throw new Error('Work persistence requires SQLite session persistence; set OPENLAYERS_STATE_PATH')
+        const params = rawParams as Record<string, unknown>
+        if (name === 'work_list') {
+          const works = broker.workList(workSpaceId)
+          return {content: [{type: 'text' as const, text: resultText({works})}], structuredContent: {works}}
+        }
+        if (name === 'work_get') {
+          const detail = broker.workGet(workSpaceId, String(params.workId), params.revision as number | undefined)
+          if (!detail) throw new Error('Work or revision not found')
+          return {content: [{type: 'text' as const, text: resultText(detail)}], structuredContent: detail}
+        }
+        if (name === 'work_save') {
+          const saved = broker.workSave(workSpaceId, sessionId, {
+            ...(params.workId === undefined ? {} : {workId: String(params.workId)}),
+            ...(params.title === undefined ? {} : {title: String(params.title)}),
+            ...(params.source === undefined ? {} : {source: params.source as 'ai' | 'manual'}),
+          })
+          return {content: [{type: 'text' as const, text: resultText(saved)}], structuredContent: saved}
+        }
+        const opened = (() => {
+          const externalSessionId = 'work-' + randomUUID()
+          // Managed MCP addresses sessions through a space-scoped hash; create
+          // the durable session at that internal ID and return the external ID
+          // the client must use on subsequent MCP calls.
+          const durableSessionId = grant ? scopedSessionId('openlayers', grant.spaceId, externalSessionId) : externalSessionId
+          return {...broker.workOpen(workSpaceId, String(params.workId), params.revision as number | undefined, durableSessionId),
+            sessionId: externalSessionId}
+        })()
+        return {content: [{type: 'text' as const, text: resultText(opened)}], structuredContent: opened}
+      } catch (error) {
+        return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : 'Work storage unavailable'}]}
+      }
+    })
+  }
   return server
 }
 

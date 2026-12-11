@@ -22,7 +22,8 @@ function useStore<T>(store: SessionStore | undefined, call: (store: SessionStore
   try { return call(store) } catch (error) {
     // Preserve actionable domain errors without returning driver messages or paths.
     if (error instanceof Error && 'code' in error &&
-      ['INVALID_REVIEW', 'INVALID_SNAPSHOT', 'INVALID_COMMIT', 'INVALID_PATCH', 'INVALID_QUERY', 'REVISION_CONFLICT', 'COMMIT_ID_REUSE', 'NO_HISTORY'].includes(String(error.code))) throw error
+      ['INVALID_REVIEW', 'INVALID_SNAPSHOT', 'INVALID_COMMIT', 'INVALID_PATCH', 'INVALID_QUERY', 'REVISION_CONFLICT', 'COMMIT_ID_REUSE', 'NO_HISTORY',
+        'NO_SNAPSHOT', 'WORK_NOT_FOUND', 'WORK_CONFLICT', 'WORK_INVALID'].includes(String(error.code))) throw error
     throw new Error('Session storage unavailable')
   }
 }
@@ -146,5 +147,30 @@ export class SessionApplication {
   analysisWorkflow(sessionId: string, action: AnalysisWorkflowTool, params: unknown) {
     if (!this.store) throw new Error('Analysis workflows require SQLite persistence')
     return this.store.analysisWorkflow(sessionId, action, params)
+  }
+
+  workList(spaceId: string) {
+    return useStore(this.store, store => store.listWorks(spaceId))
+  }
+
+  workGet(spaceId: string, workId: string, revision?: number) {
+    return useStore(this.store, store => {
+      const detail = store.getWork(workId, spaceId)
+      if (!detail) return null
+      if (revision === undefined) return detail
+      if (!detail.versions.some(version => version.revision === revision)) return null
+      return {work: detail.work, versions: detail.versions.filter(version => version.revision === revision)}
+    })
+  }
+
+  workSave(spaceId: string, sessionId: string, input: {workId?: string; title?: string; source?: 'ai' | 'manual'}) {
+    return useStore(this.store, store => store.saveWork({
+      spaceId, sessionId, ...(input.workId === undefined ? {} : {workId: input.workId}),
+      ...(input.title === undefined ? {} : {title: input.title}), source: input.source ?? 'ai',
+    }))
+  }
+
+  workOpen(spaceId: string, workId: string, revision?: number, sessionId?: string) {
+    return useStore(this.store, store => store.openWork(workId, revision, spaceId, sessionId))
   }
 }

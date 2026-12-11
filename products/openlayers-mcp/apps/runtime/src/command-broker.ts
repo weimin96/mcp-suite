@@ -151,6 +151,10 @@ export class MapCommandBroker {
   private readonly requireViewerTicket: boolean
   private readonly allowedOrigins: Set<string> | undefined
   private readonly tickets = new Map<string, { sessionId: string; expiresAt: number }>()
+  private readonly workspaceSpaceId: string
+  /** Session -> authorized Space. A Viewer work call must never guess a tenant
+   * from a hashed control session ID. */
+  private readonly sessionSpaces = new Map<string, string>()
 
   constructor(options: {
     store?: SessionStore | undefined
@@ -159,6 +163,7 @@ export class MapCommandBroker {
     timeoutMs?: number
     requireViewerTicket?: boolean
     allowedOrigins?: string[]
+    defaultSpaceId?: string
   } = {}) {
     this.sessions = new SessionApplication(options.store, (sessionId, via) => {
       const viewer = this.viewers.get(sessionId)
@@ -172,11 +177,39 @@ export class MapCommandBroker {
     this.timeoutMs = options.timeoutMs ?? 10_000
     this.requireViewerTicket = options.requireViewerTicket ?? false
     this.allowedOrigins = options.allowedOrigins ? new Set(options.allowedOrigins) : undefined
+    this.workspaceSpaceId = options.defaultSpaceId ?? '00000000-0000-4000-8000-000000000000'
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(this.workspaceSpaceId))
+      throw new TypeError('Invalid default work Space ID')
     this.websocketServer.on('connection', (socket, request) => this.handleConnection(socket, request))
   }
 
   analysisWorkflow(sessionId:string,action:AnalysisWorkflowTool,params:unknown){
     return this.sessions.analysisWorkflow(sessionId,action,params)
+  }
+
+  get defaultSpaceId(): string { return this.workspaceSpaceId }
+
+  spaceOfSession(sessionId: string): string {
+    return this.sessionSpaces.get(sessionId) ?? this.workspaceSpaceId
+  }
+
+  workList(spaceId = this.workspaceSpaceId) { return this.sessions.workList(spaceId) }
+  workGet(spaceId: string, workId: string, revision?: number) { return this.sessions.workGet(spaceId, workId, revision) }
+  workSave(spaceId: string, sessionId: string, input: {workId?: string; title?: string; source?: 'ai' | 'manual'}) {
+    return this.sessions.workSave(spaceId, sessionId, input)
+  }
+  workOpen(spaceId: string, workId: string, revision?: number, sessionId?: string) {
+    return this.sessions.workOpen(spaceId, workId, revision, sessionId)
+  }
+
+  /** HTTP work/share endpoints use the same Viewer ticket as the WebSocket, so
+   * a browser never gets a second ambient credential. */
+  async authorizeViewerHttp(sessionId: string, ticket: string | undefined): Promise<boolean> {
+    if (!isValidSessionId(sessionId)) return false
+    if (isControlSessionId(sessionId)) return await this.managedAccess?.allows(sessionId, ticket) ?? false
+    if (!ticket) return !this.requireViewerTicket
+    const record = this.tickets.get(ticket)
+    return Boolean(record && record.sessionId === sessionId && record.expiresAt > Date.now())
   }
 
   requiresTicket(sessionId: string): boolean {
@@ -185,6 +218,7 @@ export class MapCommandBroker {
 
   issueViewerTicket(sessionId: string, ttlMs = 8 * 60 * 60 * 1000, grant?: ViewerGrant): string {
     if (!isValidSessionId(sessionId)) throw new TypeError('Invalid sessionId for Viewer ticket')
+    if (grant) this.sessionSpaces.set(sessionId, grant.spaceId)
     if (isControlSessionId(sessionId)) {
       if (!this.managedAccess || !grant) throw new Error('Missing managed Viewer authorization')
       return this.managedAccess.issue(sessionId, grant)
@@ -335,6 +369,7 @@ export class MapCommandBroker {
     this.pending.clear(new ViewerUnavailableError('Runtime is shutting down'))
     this.managedAccess?.close()
     this.tickets.clear()
+    this.sessionSpaces.clear()
     for (const socket of this.websocketServer.clients) socket.close(1001, 'Runtime shutting down')
     this.viewers.clear()
     return new Promise(resolve => this.websocketServer.close(() => resolve()))

@@ -16,6 +16,7 @@ export * from './remote-vector.js'
 export * from './spatial-analysis.js'
 export * from './layer-patch.js'
 export * from './feature-patch.js'
+export * from './work.js'
 
 export const coordinateSchema = z.tuple([
   z.number().min(-180).max(180),

@@ -74,6 +74,7 @@ export interface ViewerChromeHandlers {
   onRedo(): void
   onOpenLayerTree(): void
   onResetView(): void
+  onOpenWorkShare(): void
 }
 
 export interface ViewerChromeOptions {
@@ -185,6 +186,13 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
             className: 'ui-btn-secondary ui-btn-wide',
             data: { 'chrome-action': 'reset-view' },
           }),
+          viewerButton({
+            id: 'chrome-work-share',
+            label: '作品与分享',
+            icon: 'file',
+            className: 'ui-btn-secondary ui-btn-wide',
+            data: { 'chrome-action': 'work-share' },
+          }),
         ].join(''),
       },
     ],
@@ -224,6 +232,7 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
     if (!target || !drawer.element.contains(target)) return
     if (target.dataset.chromeAction === 'layers') options.handlers.onOpenLayerTree()
     else if (target.dataset.chromeAction === 'reset-view') options.handlers.onResetView()
+    else if (target.dataset.chromeAction === 'work-share') options.handlers.onOpenWorkShare()
     drawer.close()
   }
   drawer.element.addEventListener('click', drawerClick)

@@ -20,7 +20,8 @@
     "ws": "^8.21.0",
     "zod": "^4.6.7",
     "@mcp-suite/map-connection": "1.0.0",
-    "@mcp-suite/control-client": "1.0.0"
+    "@mcp-suite/control-client": "1.0.0",
+    "@mcp-suite/share-contracts": "1.0.0"
   },
   "devDependencies": {
     "@types/ws": "^8.18.1"

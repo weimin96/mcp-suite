@@ -155,3 +155,25 @@ button { font: inherit; }
 #feature-snap-toggle[aria-pressed=true] { color:#1754a0; background:#eef4ff; }
 #feature-snap-toggle.snapped { background:#d0f5df; color:#166534; }
 #geometry-error[data-valid=true] { color:#166534; }
+
+/* Work versions and links shared from the Viewer. */
+#work-share { max-height:85dvh; overflow:auto; }
+#work-share h2 { margin:0; font-size:16px; }
+.work-share-save { display:flex; align-items:end; gap:8px; margin:4px 0 16px; }
+.work-share-save label { display:flex; flex:1; flex-direction:column; gap:4px; color:#475467; font-size:12px; }
+.work-share-save input, .work-share-result-row input { min-width:0; height:32px; padding:0 9px; border:1px solid #ced5df; border-radius:6px; color:#344054; background:#fff; font:inherit; font-size:12px; }
+.work-share-save button, .work-share-row-controls button, .work-share-result-row button { flex:none; min-height:32px; padding:0 10px; border:1px solid var(--border); border-radius:6px; background:#fff; color:#344054; font-size:12px; cursor:pointer; }
+.work-share-save button:hover, .work-share-row-controls button:hover, .work-share-result-row button:hover { background:#f1f4f8; }
+.work-share-list { display:flex; flex-direction:column; gap:8px; max-height:280px; overflow:auto; }
+.work-share-row { padding:9px 10px; border:1px solid var(--border); border-radius:7px; }
+.work-share-row-heading { display:flex; align-items:baseline; justify-content:space-between; gap:8px; min-width:0; }
+.work-share-row-heading strong { min-width:0; overflow:hidden; color:#1d2939; font-size:13px; font-weight:600; text-overflow:ellipsis; white-space:nowrap; }
+.work-share-row-heading span { flex:none; color:var(--muted); font-size:11px; font-variant-numeric:tabular-nums; }
+.work-share-row-controls { display:flex; align-items:center; gap:8px; margin-top:7px; }
+.work-share-row-controls select { min-width:0; height:30px; padding:0 6px; border:1px solid var(--border); border-radius:6px; background:#fff; color:#344054; font:inherit; font-size:12px; }
+#work-share-result { margin-top:14px; padding-top:12px; border-top:1px solid var(--border); }
+#work-share-result label { display:block; margin-bottom:4px; color:#475467; font-size:12px; }
+.work-share-result-row { display:flex; gap:8px; }
+.work-share-result-row input { flex:1; font-family:ui-monospace,monospace; }
+#work-share-error { margin:10px 0 0; color:#a32a1c; font-size:12px; overflow-wrap:anywhere; }
+#work-share-error:empty { display:none; }

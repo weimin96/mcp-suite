@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@mcp-suite/map-connection": "1.0.0",
+    "@mcp-suite/share-contracts": "1.0.0",
     "@mcp-suite/viewer-ui": "1.0.0",
     "@openlayers-mcp/contracts": "0.1.0",
     "@openlayers-mcp/core": "0.1.0",

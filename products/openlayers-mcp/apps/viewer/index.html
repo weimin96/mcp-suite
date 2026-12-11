@@ -122,6 +122,23 @@
         </footer>
       </form>
     </dialog>
+    <dialog id="work-share" aria-labelledby="work-share-heading" style="width:min(34rem,92vw)">
+      <header class="feature-controls"><h2 id="work-share-heading">作品与分享</h2><button type="button" id="work-share-close">关闭</button></header>
+      <section class="work-share-save">
+        <label for="work-share-title">作品标题</label>
+        <input id="work-share-title" maxlength="120" autocomplete="off">
+        <button type="button" id="work-share-save">保存当前版本</button>
+      </section>
+      <section aria-labelledby="work-share-list-title">
+        <div class="section-heading"><span id="work-share-list-title">已保存作品</span></div>
+        <div id="work-share-list" class="work-share-list"><div class="empty-state">暂无作品</div></div>
+      </section>
+      <section id="work-share-result" hidden>
+        <label for="work-share-url">分享链接</label>
+        <div class="work-share-result-row"><input id="work-share-url" readonly><button type="button" id="work-share-copy">复制</button></div>
+      </section>
+      <p id="work-share-error" role="alert"></p>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
