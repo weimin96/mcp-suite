@@ -5,6 +5,7 @@ COPY apps/control-plane/package.json ./apps/control-plane/
 COPY packages/control-contracts/package.json ./packages/control-contracts/
 RUN npm ci --workspace @mcp-suite/control-plane --include-workspace-root=false --no-audit --no-fund
 COPY packages/control-contracts ./packages/control-contracts
+COPY packages/share-contracts ./packages/share-contracts
 COPY packages/sqlite-file-backup ./packages/sqlite-file-backup
 COPY apps/control-plane ./apps/control-plane
 RUN npm run build -w @mcp-suite/control-plane && npm prune --omit=dev --workspace @mcp-suite/control-plane --include-workspace-root=false

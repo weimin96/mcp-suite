@@ -10,6 +10,7 @@ COPY package.json package-lock.json ./
 COPY products/modra ./products/modra
 COPY packages/control-client ./packages/control-client
 COPY packages/control-contracts ./packages/control-contracts
+COPY packages/share-contracts ./packages/share-contracts
 
 FROM workspace AS frontend
 RUN npm ci --no-audit --no-fund --include=dev --workspace @modra/server --workspace @modra/web --include-workspace-root

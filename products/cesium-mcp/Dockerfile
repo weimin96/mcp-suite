@@ -17,6 +17,8 @@ COPY --from=build /suite/packages/map-connection/package.json ./packages/map-con
 COPY --from=build /suite/packages/map-connection/dist ./packages/map-connection/dist
 COPY --from=build /suite/packages/viewer-ui/package.json ./packages/viewer-ui/
 COPY --from=build /suite/packages/viewer-ui/dist ./packages/viewer-ui/dist
+COPY --from=build /suite/packages/share-contracts/package.json ./packages/share-contracts/
+COPY --from=build /suite/packages/share-contracts/dist ./packages/share-contracts/dist
 RUN chmod -R a+rX /suite/packages/viewer-ui
 COPY --from=build /suite/products/cesium-mcp/packages/cesium-mcp-contracts/package.json ./products/cesium-mcp/packages/cesium-mcp-contracts/
 COPY --from=build /suite/products/cesium-mcp/packages/cesium-mcp-contracts/dist ./products/cesium-mcp/packages/cesium-mcp-contracts/dist
