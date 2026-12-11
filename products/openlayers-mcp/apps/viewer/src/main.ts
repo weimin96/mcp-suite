@@ -14,6 +14,8 @@ import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
 import type { MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
 import { isMapToolName, mapToolWrites, type LayerMetadataPatch, type MapLayerSummary, type MapToolName } from '@openlayers-mcp/contracts'
 import { shouldReconnectViewer, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/browser'
+import { parseFeatureCollection } from '@openlayers-mcp/core'
+import { mountViewerTooltip, viewerButton, viewerFileUpload, type ViewerButtonOptions } from '@mcp-suite/viewer-ui'
 
 declare const __OPENLAYERS_RUNTIME_ORIGIN__: string
 
@@ -22,6 +24,25 @@ const $ = <T extends HTMLElement>(id: string): T => {
   if (!element) throw new Error(`Missing viewer element: #${id}`)
   return element as T
 }
+
+function layerAction(options: ViewerButtonOptions): HTMLButtonElement {
+  const template = document.createElement('template')
+  template.innerHTML = viewerButton({ ...options, iconOnly: true })
+  return template.content.firstElementChild as HTMLButtonElement
+}
+
+$('layer-drawer-actions').append(
+  layerAction({ id: 'choose-feature-file', icon: 'plus', title: '添加图层' }),
+  layerAction({ id: 'refresh-layers', icon: 'refresh', title: '刷新图层' }),
+  layerAction({ id: 'collapse-all-layers', icon: 'chevronUp', title: '折叠全部' }),
+  layerAction({ id: 'layer-drawer-close', icon: 'close', title: '关闭图层树' }),
+)
+$('choose-feature-file').setAttribute('aria-haspopup', 'dialog')
+for (const id of ['layer-import', 'layer-style']) {
+  $(id + '-header').append(layerAction({ id: id + '-close', icon: 'close', title: '关闭' }))
+}
+$('layer-style-close').setAttribute('autofocus', '')
+mountViewerTooltip()
 
 const sessionId = new URLSearchParams(location.search).get('sessionId') || 'default'
 const layerToggle = $<HTMLButtonElement>('layer-toggle')
@@ -224,24 +245,65 @@ const layerImport = $<HTMLDialogElement>('layer-import')
 const importForm = $<HTMLFormElement>('layer-import-form')
 const importFields = $<HTMLFieldSetElement>('layer-import-fields')
 const importSource = $<HTMLSelectElement>('layer-import-source')
+const importName = $<HTMLInputElement>('layer-import-name')
+const importType = $<HTMLSelectElement>('layer-import-type')
 const importCatalog = $('layer-import-catalog')
+const importLocal = $('layer-import-local')
+importLocal.innerHTML = viewerFileUpload({
+  id: 'feature-file', title: '拖拽文件到此处', hint: '', buttonLabel: '选择文件',
+  accept: '.geojson,.json,.zip,application/geo+json',
+})
 const importFile = $<HTMLInputElement>('feature-file')
+const fileDropzone = $('feature-fileDropzone')
+const fileName = $('feature-fileName')
+importFile.setAttribute('aria-describedby', fileName.id)
+fileName.setAttribute('role', 'status')
 const importUrl = $<HTMLInputElement>('layer-import-url')
 const importError = $('layer-import-error')
 const importProgress = $('layer-import-progress')
 const importClose = $<HTMLButtonElement>('layer-import-close')
+const importCancel = $<HTMLButtonElement>('layer-import-cancel')
 const importSubmit = $<HTMLButtonElement>('layer-import-submit')
+let catalogSourceId = ''
+
+function syncImportSubmit(): void {
+  const ready = (importSource.value === 'file' && importFile.files?.length) ||
+    (importSource.value === 'url' && importUrl.value.trim()) ||
+    (importSource.value === 'catalog' && catalogSourceId)
+  importSubmit.disabled = importFields.disabled || !ready
+}
 
 function updateImportSource(): void {
   const local = importSource.value === 'file'
   const remote = importSource.value === 'url'
   const catalog = importSource.value === 'catalog'
-  $('layer-import-local').hidden = importFile.disabled = !local
-  $('layer-import-remote').hidden = importUrl.disabled = importSubmit.hidden = importSubmit.disabled = !remote
+  importLocal.hidden = importFile.disabled = !local
+  $('layer-import-remote').hidden = importUrl.disabled = !remote
   importCatalog.hidden = !catalog
+  importType.disabled = catalog
+  if (catalog) importType.value = ''
+  fileDropzone.classList.remove('dragging')
   importError.textContent = ''
   if (catalog) void sourcePanel.refresh()
   else sourcePanel.clearPreview()
+  syncImportSubmit()
+}
+
+function updateImportFile(): void {
+  const file = importFile.files?.[0]
+  let error = ''
+  if (file && !/\.(geojson|json|zip)$/i.test(file.name)) {
+    error = '请选择 .geojson、.json 或 Shapefile .zip 文件'
+  } else if (file && !/\.zip$/i.test(file.name) && file.size > maxGeoJsonBytes) {
+    error = 'GeoJSON 超过 10 MiB'
+  }
+  if (error) importFile.value = ''
+  const selectedFile = importFile.files?.[0]
+  fileName.textContent = selectedFile?.name ?? ''
+  fileName.title = selectedFile?.name ?? ''
+  fileName.classList.toggle('has-file', Boolean(selectedFile))
+  importError.textContent = error
+  syncImportSubmit()
 }
 
 async function fetchGeoJson(url: URL): Promise<string> {
@@ -289,12 +351,53 @@ function parseLayerJson(text: string): unknown {
   }
 }
 
-async function importLayer(source: File | URL): Promise<void> {
+const geometryTypes = new Map([
+  ['Point', 'point'], ['MultiPoint', 'point'],
+  ['LineString', 'line'], ['MultiLineString', 'line'],
+  ['Polygon', 'polygon'], ['MultiPolygon', 'polygon'],
+])
+
+function incompatibleGeometry(geometry: unknown, selectedType: string): string | undefined {
+  if (geometry === null) return
+  // The shared FeatureCollection parser already validates every geometry and collection member.
+  const { type, geometries } = geometry as { type: string; geometries?: unknown[] }
+  if (type === 'GeometryCollection') {
+    for (const member of geometries!) {
+      const incompatible = incompatibleGeometry(member, selectedType)
+      if (incompatible) return incompatible
+    }
+  } else if (geometryTypes.get(type) !== selectedType) {
+    return type
+  }
+}
+
+async function runLayerImport(progress: string, addLayer: () => Promise<string>): Promise<void> {
   if (importFields.disabled) return
   importError.textContent = ''
-  importProgress.textContent = source instanceof File ? '正在读取文件…' : '正在下载 GeoJSON…'
-  importFields.disabled = importClose.disabled = importSubmit.disabled = true
+  importProgress.textContent = progress
+  importFields.disabled = importClose.disabled = importCancel.disabled = importSubmit.disabled = true
   try {
+    const message = await addLayer()
+    layerImport.close()
+    showToast(message)
+  } catch (error) {
+    const message = editingMessage(error)
+    const detail = message === 'Expected a GeoJSON FeatureCollection' || message === 'GeoJSON must be an object'
+      ? '请选择包含 features 数组的 GeoJSON FeatureCollection'
+      : message
+    importError.textContent = `添加图层失败：${detail}`
+  } finally {
+    importProgress.textContent = ''
+    importFields.disabled = importClose.disabled = importCancel.disabled = false
+    syncImportSubmit()
+  }
+}
+
+function importLayer(source: File | URL): Promise<void> {
+  const customName = importName.value.trim()
+  const selectedType = importType.value
+  const typeLabel = importType.selectedOptions[0]?.textContent
+  return runLayerImport(source instanceof File ? '正在读取文件…' : '正在下载 GeoJSON…', async () => {
     let data: unknown
     let filename: string
     if (source instanceof File) {
@@ -302,52 +405,88 @@ async function importLayer(source: File | URL): Promise<void> {
       if (/\.zip$/i.test(filename)) {
         data = await (await import('./shapefile-import.js')).importShapefileZip(source)
       } else {
-        if (!/\.(geojson|json)$/i.test(filename)) throw new Error('请选择 .geojson、.json 或 Shapefile .zip 文件')
-        if (source.size > maxGeoJsonBytes) throw new Error('GeoJSON 超过 10 MiB')
         data = parseLayerJson(await source.text())
       }
     } else {
       filename = source.pathname.split('/').pop() || source.hostname
       data = parseLayerJson(await fetchGeoJson(source))
     }
-    const name = filename.replace(/\.(geojson|json|zip)$/i, '').trim().slice(0, 200) || '导入图层'
+    if (selectedType) {
+      const collection = parseFeatureCollection(data)
+      for (const [index, feature] of collection.features.entries()) {
+        const mismatch = incompatibleGeometry(feature.geometry, selectedType)
+        if (mismatch) throw new Error(`所选图层类型为「${typeLabel}」，第 ${index + 1} 个要素包含 ${mismatch} 几何`)
+      }
+    }
+    const name = customName || filename.replace(/\.(geojson|json|zip)$/i, '').trim().slice(0, 200) || '导入图层'
     importProgress.textContent = '正在添加到会话…'
-    const { featureCount } = await execute('add_geojson_layer', { name, data }) as { featureCount: number }
-    await renderLayers()
-    layerImport.close()
-    showToast(`已导入 ${featureCount} 个要素`)
-  } catch (error) {
-    const message = editingMessage(error)
-    const detail = message === 'Expected a GeoJSON FeatureCollection' || message === 'GeoJSON must be an object'
-      ? '请选择包含 features 数组的 GeoJSON FeatureCollection'
-      : message
-    if (layerImport.open) importError.textContent = `添加图层失败：${detail}`
-    else showToast(`添加图层失败：${detail}`)
-  } finally {
-    importProgress.textContent = ''
-    importFile.value = ''
-    importFields.disabled = importClose.disabled = false
-    importSubmit.disabled = importUrl.disabled
-  }
+    const { featureCount } = await executeLayerControl('add_geojson_layer', { name, data }) as { featureCount: number }
+    return `已导入 ${featureCount} 个要素`
+  })
+}
+
+function resetImportForm(): void {
+  importForm.reset()
+  updateImportFile()
+  sourcePanel.reset()
+  updateImportSource()
 }
 
 $('choose-feature-file').addEventListener('click', () => {
-  importForm.reset()
-  updateImportSource()
+  resetImportForm()
   layerImport.showModal()
 })
 importSource.addEventListener('change', updateImportSource)
-importUrl.addEventListener('input', () => { importError.textContent = '' })
+importUrl.addEventListener('input', () => {
+  importError.textContent = ''
+  syncImportSubmit()
+})
 importClose.addEventListener('click', () => layerImport.close())
-layerImport.addEventListener('close', () => { if (!layerImport.open) sourcePanel.clearPreview() })
+importCancel.addEventListener('click', () => layerImport.close())
+layerImport.addEventListener('close', () => { if (!layerImport.open) resetImportForm() })
 layerImport.addEventListener('cancel', event => { if (importFields.disabled) event.preventDefault() })
-importFile.addEventListener('change', () => {
-  const file = importFile.files?.[0]
-  if (file) void importLayer(file)
+importFile.addEventListener('change', updateImportFile)
+function highlightDropzone(event: DragEvent): void {
+  if (!event.dataTransfer?.types.includes('Files')) return
+  event.preventDefault()
+  const canSelect = !importFile.matches(':disabled')
+  event.dataTransfer.dropEffect = canSelect ? 'copy' : 'none'
+  fileDropzone.classList.toggle('dragging', canSelect)
+}
+fileDropzone.addEventListener('dragenter', highlightDropzone)
+fileDropzone.addEventListener('dragover', highlightDropzone)
+fileDropzone.addEventListener('dragleave', event => {
+  if (!(event.relatedTarget instanceof Node && fileDropzone.contains(event.relatedTarget))) {
+    fileDropzone.classList.remove('dragging')
+  }
+})
+fileDropzone.addEventListener('drop', event => {
+  event.preventDefault()
+  fileDropzone.classList.remove('dragging')
+  const file = event.dataTransfer?.files[0]
+  if (!file || importFile.matches(':disabled')) return
+  const selection = new DataTransfer()
+  selection.items.add(file)
+  importFile.files = selection.files
+  updateImportFile()
 })
 importForm.addEventListener('submit', event => {
   event.preventDefault()
-  if (importUrl.disabled) return
+  if (importSubmit.disabled) return
+  if (importSource.value === 'catalog') {
+    const name = importName.value.trim()
+    void runLayerImport('正在添加图层…', async () => {
+      await executeLayerControl('add_business_layer', { sourceId: catalogSourceId, ...(name ? { name } : {}) })
+      return '已添加图层'
+    })
+    return
+  }
+  if (importSource.value === 'file') {
+    const file = importFile.files?.[0]
+    if (file) void importLayer(file)
+    return
+  }
+  if (importSource.value !== 'url') return
   const url = URL.parse(importUrl.value.trim())
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     importError.textContent = '请输入不含账号或密码的 HTTP(S) URL'
@@ -363,6 +502,10 @@ async function executeLayerControl(action: MapToolName, params: Record<string, u
 }
 const sourcePanel = mountBusinessLayerPanel(importCatalog, {
   mode: 'source', execute: executeLayerControl, reload: refreshCatalog, catalogIssue: () => catalogIssue,
+  onSelectionChange: sourceId => {
+    catalogSourceId = sourceId
+    syncImportSubmit()
+  },
   preview:async(id,signal)=>{
     if(!session.ready)throw new Error('请等待会话连接后再预览')
     sourceCheck?.abort();const job=new AbortController();sourceCheck=job
@@ -371,6 +514,7 @@ const sourcePanel = mountBusinessLayerPanel(importCatalog, {
   },
 })
 clearSourcePreview = sourcePanel.clearPreview
+resetImportForm()
 
 const layerStyle = $<HTMLDialogElement>('layer-style')
 let styleTrigger = ''
@@ -548,19 +692,15 @@ async function renderLayers(): Promise<void> {
     })
     const actions = document.createElement('div')
     actions.className = 'layer-row-actions'
-    for (const [direction, delta, symbol, caption] of [
-      ['up', 1, '↑', '上移'],
-      ['down', -1, '↓', '下移'],
+    for (const [direction, delta, icon, caption] of [
+      ['up', 1, 'chevronUp', '上移'],
+      ['down', -1, 'chevronDown', '下移'],
     ] as const) {
-      const orderButton = document.createElement('button')
-      orderButton.type = 'button'
-      orderButton.className = 'icon-button layer-order'
-      orderButton.dataset.direction = direction
-      orderButton.textContent = symbol
-      orderButton.title = caption
-      orderButton.setAttribute('aria-label', `${caption} ${layer.name}`)
       const destination = index + delta
-      orderButton.disabled = destination < 0 || destination >= layers.length
+      const orderButton = layerAction({
+        icon, className: 'layer-row-action layer-order', title: caption + ' ' + layer.name,
+        data: { direction }, disabled: destination < 0 || destination >= layers.length,
+      })
       orderButton.addEventListener('click', () => void moveSessionLayer(layer.id, destination, direction))
       actions.append(orderButton)
     }
@@ -576,53 +716,44 @@ async function renderLayers(): Promise<void> {
     name.className = 'layer-name'
     name.textContent = layer.name
     name.title = layer.name
-    const count = document.createElement('span')
-    count.className = 'layer-count'
-    count.textContent = String(layer.featureCount)
-    const download = document.createElement('button')
-    download.type = 'button'
-    download.className = 'ui-btn layer-row-action'
-    download.textContent = '导出'
-    download.title = '下载 GeoJSON'
-    download.setAttribute('aria-label', '导出 ' + layer.name + ' 为 GeoJSON')
-    download.addEventListener('click', () => {
-      try {
-        downloadFeatures(adapter.exportLayer(layer.id),layer.name)
-      } catch (error) {
-        showToast(error instanceof Error ? error.message : '图层导出失败')
-      }
-    })
-    const remove = document.createElement('button')
-    remove.className = 'layer-remove'
-    remove.type = 'button'
-    remove.textContent = '×'
-    remove.title = '移除图层'
+    const remove = layerAction({ icon: 'trash', className: 'layer-row-action layer-remove', title: '移除图层 ' + layer.name })
     remove.addEventListener('click', () => {
       void execute('remove_layer', { id: layer.id }).catch(reportFailure).finally(renderLayers)
     })
     label.append(checkbox, layerIcon(), name)
-    row.append(grip,label,count)
+    row.append(grip,label)
     if(layer.type==='remote-vector'){
-      row.classList.add('viewport-row')
-      count.textContent='WFS · 只读'
-      const note=document.createElement('small');note.className='layer-viewport-status';note.setAttribute('role','status')
-      note.textContent=viewportLabel(layer.viewport)
-      row.append(note)
-      if(layer.viewport?.state==='error'){
-        const retry=document.createElement('button');retry.type='button';retry.textContent='重试'
-        retry.className='ui-btn layer-row-action'
-        retry.onclick=()=>adapter.refreshViewport(layer.id);actions.append(retry)
+      const state = layer.viewport?.state
+      if (state === 'error' || state === 'partial' || state === 'loading') {
+        row.classList.add('viewport-row')
+        const note = document.createElement('span')
+        note.className = 'layer-viewport-status'
+        note.setAttribute('role', 'status')
+        note.textContent = state === 'partial' ? '仅加载部分要素。请放大地图以缩小查询范围。' : viewportLabel(layer.viewport)
+        row.append(note)
       }
-    }else if(layer.type!=='raster'){
-      const table=document.createElement('button');table.type='button';table.className='ui-btn layer-row-action';table.textContent='属性'
-      table.setAttribute('aria-label','属性表 '+layer.name);table.onclick=()=>workflow.open(layer.id)
-      actions.append(table,download)
+      if (state === 'error') {
+        const retry = layerAction({ icon: 'refresh', className: 'layer-row-action', title: '重试加载 ' + layer.name })
+        retry.onclick = () => adapter.refreshViewport(layer.id)
+        actions.append(retry)
+      }
+    } else if (layer.type !== 'raster') {
+      const table = layerAction({ icon: 'file', className: 'layer-row-action', title: '属性表 ' + layer.name })
+      table.setAttribute('aria-haspopup', 'dialog')
+      table.onclick = () => workflow.open(layer.id)
+      const download = layerAction({
+        icon: 'download', className: 'layer-row-action', title: '导出 ' + layer.name + ' 为 GeoJSON',
+      })
+      download.addEventListener('click', () => {
+        try {
+          downloadFeatures(adapter.exportLayer(layer.id), layer.name)
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : '图层导出失败')
+        }
+      })
+      actions.append(table, download)
     }
-    const style = document.createElement('button')
-    style.type = 'button'
-    style.className = 'ui-btn layer-row-action layer-style-action'
-    style.textContent = '样式'
-    style.setAttribute('aria-label', '样式 ' + layer.name)
+    const style = layerAction({ icon: 'settings', className: 'layer-row-action layer-style-action', title: '样式 ' + layer.name })
     style.setAttribute('aria-haspopup', 'dialog')
     style.onclick = () => openSessionLayerStyle(layer.id)
     actions.append(style, remove)

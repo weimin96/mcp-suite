@@ -31,12 +31,7 @@
         <aside id="layer-drawer" class="layer-drawer" aria-label="图层树" aria-hidden="true" inert>
           <header class="drawer-heading">
             <span class="drawer-title">图层树</span>
-            <div class="drawer-actions">
-              <button id="choose-feature-file" class="ui-btn" type="button" aria-haspopup="dialog">添加图层</button>
-              <button id="refresh-layers" class="icon-button" type="button" title="刷新图层" aria-label="刷新图层"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 5.6A5.2 5.2 0 1 0 13.2 10"/><path d="M13.2 2.6v3.2H10"/></svg></button>
-              <button id="collapse-all-layers" class="icon-button" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 8h10"/></svg></button>
-              <button id="layer-drawer-close" class="icon-button" type="button" title="关闭图层树" aria-label="关闭图层树"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
-            </div>
+            <div id="layer-drawer-actions" class="drawer-actions"></div>
           </header>
           <div class="drawer-filter">
             <input id="layer-filter" type="search" placeholder="搜索图层" aria-label="按名称过滤图层" autocomplete="off">
@@ -53,20 +48,31 @@
       </main>
     </div>
     <dialog id="layer-import" class="layer-dialog" aria-labelledby="layer-import-title">
-      <h2 id="layer-import-title">添加图层</h2>
+      <header id="layer-import-header">
+        <h2 id="layer-import-title">添加图层</h2>
+      </header>
       <form id="layer-import-form">
         <fieldset id="layer-import-fields" class="business-layer-panel">
+          <label>图层名称
+            <input id="layer-import-name" name="name" type="text" maxlength="200">
+          </label>
+          <label>图层类型
+            <select id="layer-import-type" name="geometryType">
+              <option value="">自动识别</option>
+              <option value="point">点</option>
+              <option value="line">线</option>
+              <option value="polygon">面</option>
+            </select>
+          </label>
           <label>来源
             <select id="layer-import-source" name="source" autofocus>
+              <option value="">无</option>
               <option value="file">本地文件</option>
               <option value="url">GeoJSON URL</option>
               <option value="catalog">已配置图源</option>
             </select>
           </label>
-          <div id="layer-import-local">
-            <label for="feature-file">GeoJSON / JSON（≤ 10 MiB）或 Shapefile ZIP</label>
-            <input id="feature-file" type="file" accept=".geojson,.json,.zip,application/geo+json">
-          </div>
+          <div id="layer-import-local" hidden></div>
           <div id="layer-import-remote" hidden>
             <label for="layer-import-url">GeoJSON URL</label>
             <input id="layer-import-url" type="url" placeholder="https://" autocomplete="off" spellcheck="false" disabled required>
@@ -76,15 +82,14 @@
         <p id="layer-import-progress" role="status"></p>
         <p id="layer-import-error" role="alert"></p>
         <footer>
-          <button id="layer-import-close" class="ui-btn" type="button">关闭</button>
-          <button id="layer-import-submit" class="ui-btn ui-btn-primary" type="submit" hidden disabled>添加图层</button>
+          <button id="layer-import-cancel" class="ui-btn" type="button">取消</button>
+          <button id="layer-import-submit" class="ui-btn ui-btn-primary" type="submit" disabled>添加图层</button>
         </footer>
       </form>
     </dialog>
     <dialog id="layer-style" class="layer-dialog" aria-labelledby="layer-style-title">
-      <header>
+      <header id="layer-style-header">
         <h2 id="layer-style-title">图层样式</h2>
-        <button id="layer-style-close" class="ui-btn" type="button" autofocus>关闭</button>
       </header>
       <div id="layer-style-panel"></div>
     </dialog>

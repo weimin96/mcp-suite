@@ -51,6 +51,15 @@ export const VIEWER_UI_CSS = `
 .ui-btn-wide{width:100%}
 .ui-btn-compact{min-height:26px;padding:0 7px;font-size:10px}
 
+.viewer-tooltip[data-viewer-tooltip]{position:fixed;z-index:10050;display:none;max-width:min(260px,calc(100% - 28px));
+  padding:6px 8px;border-radius:6px;background:rgba(15,23,42,.94);color:#fff;font:11px/1.35 var(--font);
+  box-shadow:0 6px 18px rgba(15,23,42,.2);pointer-events:none;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.viewer-tooltip[data-viewer-tooltip].show{display:block}
+.viewer-tooltip[data-viewer-tooltip]::after{content:"";position:absolute;left:50%;width:0;height:0;
+  border:5px solid transparent;transform:translateX(-50%)}
+.viewer-tooltip[data-viewer-tooltip][data-placement="top"]::after{top:100%;border-top-color:rgba(15,23,42,.94)}
+.viewer-tooltip[data-viewer-tooltip][data-placement="bottom"]::after{bottom:100%;border-bottom-color:rgba(15,23,42,.94)}
+
 .ui-menu-item{width:100%;justify-content:flex-start;padding:8px 9px;border:0;background:transparent;color:var(--ui-text);text-align:left}
 .ui-menu-item:hover{background:var(--ui-hover)}
 .ui-menu-icon{width:24px;height:24px;display:grid;place-items:center;border-radius:7px;background:var(--ui-surface-subtle);color:var(--ui-text-secondary);flex:none}
@@ -70,6 +79,7 @@ export const VIEWER_UI_CSS = `
 .ui-upload-title{font-size:11.5px;font-weight:600;color:var(--ui-text)}
 .ui-upload-hint{margin-top:3px;font-size:9.5px;line-height:1.35;color:var(--ui-text-muted)}
 .ui-upload-file{margin-top:4px;font-size:10px;color:var(--ui-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ui-upload-file:empty{display:none}
 .ui-upload-file.has-file{color:#166534;font-weight:600}
 .ui-upload-button{cursor:pointer}
 

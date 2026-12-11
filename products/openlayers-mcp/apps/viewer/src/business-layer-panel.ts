@@ -78,6 +78,7 @@ type SourceOptions = {
   preview: OpenLayersMapAdapter['previewBusinessSource']
   reload: () => Promise<void>
   catalogIssue: () => string
+  onSelectionChange: (sourceId: string) => void
 }
 export type LayerStyleOptions = {
   mode: 'style'
@@ -100,13 +101,12 @@ function mountSources(host: HTMLElement, opts: SourceOptions) {
   const sourceField = labelled('图源', sources)
   const test = button('检测并预览')
   test.dataset.action = 'preview-source'
-  const add = button('添加图层', true)
   const reload = button('刷新图源')
   const previewOut = el('div')
   previewOut.className = 'source-preview'
   previewOut.setAttribute('role', 'status')
   const status = operationStatus()
-  const sourceActions = actions(reload, test, add)
+  const sourceActions = actions(reload, test)
   let previewURL: string | undefined
   let previewJob: AbortController | undefined
   let busy = false
@@ -114,9 +114,9 @@ function mountSources(host: HTMLElement, opts: SourceOptions) {
   function syncControls() {
     sourceField.hidden = !sources.options.length
     sources.disabled = reload.disabled = busy
-    test.hidden = add.hidden = sourceField.hidden
-    add.disabled = busy || !sources.value
+    test.hidden = sourceField.hidden
     test.disabled = busy || !sources.value || Boolean(previewJob)
+    opts.onSelectionChange(busy ? '' : sources.value)
   }
 
   function clearPreview() {
@@ -132,11 +132,11 @@ function mountSources(host: HTMLElement, opts: SourceOptions) {
     if (busy) return
     busy = true
     clearPreview()
-    const previous = sources.value
     status.show(reloadCatalog ? '正在刷新图源…' : '正在读取图源…')
     try {
       if (reloadCatalog) await opts.reload()
       const catalog = await opts.execute('list_business_sources', {}) as CatalogItem[]
+      const previous = sources.value
       sources.replaceChildren(...catalog.map(source => new Option(
         source.name + ' · ' + source.kind.toUpperCase(), source.id,
       )))
@@ -157,21 +157,6 @@ function mountSources(host: HTMLElement, opts: SourceOptions) {
     status.show('')
   })
   reload.addEventListener('click', () => { void refresh(true) })
-  add.addEventListener('click', async () => {
-    if (busy || !sources.value) return
-    busy = true
-    syncControls()
-    status.show('正在添加图层…')
-    try {
-      await opts.execute('add_business_layer', { sourceId: sources.value })
-      status.show('已添加图层')
-    } catch (error) {
-      status.fail(error)
-    } finally {
-      busy = false
-      syncControls()
-    }
-  })
   test.addEventListener('click', async () => {
     if (busy || !sources.value) return
     clearPreview()
@@ -207,7 +192,11 @@ function mountSources(host: HTMLElement, opts: SourceOptions) {
   host.classList.add('business-layer-panel')
   host.replaceChildren(sourceField, sourceActions, status.message, previewOut)
   syncControls()
-  return { refresh, clearPreview }
+  return { refresh, clearPreview, reset() {
+    sources.selectedIndex = 0
+    status.show('')
+    clearPreview()
+  } }
 }
 
 function mountStyle(host: HTMLElement, opts: LayerStyleOptions) {

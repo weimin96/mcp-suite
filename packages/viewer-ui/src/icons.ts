@@ -21,7 +21,9 @@ export type ViewerIconName =
   | 'close'
   | 'check'
   | 'edit'
+  | 'plus'
   | 'chevronDown'
+  | 'chevronUp'
   | 'chevronLeft'
   | 'hand'
   | 'undo'
@@ -52,7 +54,9 @@ const ICONS: Record<ViewerIconName, string> = {
   close: '<path d="m4 4 8 8M12 4l-8 8"/>',
   check: '<path d="m3 8 3 3 7-7"/>',
   edit: '<path d="M3 11.5 4 13l1.5-1L12 5 10 3 3 10z"/><path d="m9 4 2 2"/>',
+  plus: '<path d="M8 3v10M3 8h10"/>',
   chevronDown: '<path d="m4 6 4 4 4-4"/>',
+  chevronUp: '<path d="m4 10 4-4 4 4"/>',
   chevronLeft: '<path d="m10 3-5 5 5 5"/>',
   hand: '<path d="M5.5 8V4.2a1 1 0 0 1 2 0V8m0-4.3a1 1 0 0 1 2 0V8m0-3.6a1 1 0 0 1 2 0V8m0-2.4a1 1 0 0 1 2 0v4.2A4.7 4.7 0 0 1 6.8 14.5a4.7 4.7 0 0 1-4.6-3.7L1.8 8.6a1 1 0 0 1 1.9-.6L4.8 10"/>',
   undo: '<path d="M5 3 2 6l3 3"/><path d="M2 6h6a4 4 0 0 1 0 8H6"/>',

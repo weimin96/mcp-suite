@@ -54,17 +54,14 @@
   opacity: .65;
   cursor: not-allowed;
 }
-.layer-dialog input[type='file']::file-selector-button {
-  margin-inline-end: 8px;
-  padding: 3px 7px;
-  border: 1px solid var(--ui-line);
-  border-radius: 5px;
-  background: var(--ui-surface-subtle);
-  color: var(--ui-text-secondary);
-  font: inherit;
+.layer-dialog .ui-upload-input { min-height: 0; padding: 0; }
+.layer-dialog .ui-upload-button { display: inline-flex; }
+.layer-dialog .ui-upload-input:focus-visible ~ .ui-upload-button {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
 }
-.layer-dialog input[type='file']:not(:disabled)::file-selector-button { cursor: pointer; }
-.layer-dialog input[type='file']:not(:disabled)::file-selector-button:hover { background: var(--ui-hover); }
+.layer-dialog .ui-upload-title, .layer-dialog .ui-upload-file { font-size: 12px; }
+.layer-dialog .ui-upload-hint:empty, .layer-dialog .ui-upload-file:empty { display: none; }
 .layer-dialog input[type='color'] { width: 54px; cursor: pointer; }
 .layer-dialog textarea { resize: vertical; font: 12px/1.45 ui-monospace, monospace; }
 

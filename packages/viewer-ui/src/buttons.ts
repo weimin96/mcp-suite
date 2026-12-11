@@ -40,7 +40,7 @@ export function viewerButton(options: ViewerButtonOptions): string {
   ].filter(Boolean).join(' ')
   return '<button ' + attributes + '>' +
     (options.icon ? viewerIcon(options.icon) : '') +
-    (options.label ? '<span class="ui-btn-label">' + escapeHtml(options.label) + '</span>' : '') +
+    (options.label && !options.iconOnly ? '<span class="ui-btn-label">' + escapeHtml(options.label) + '</span>' : '') +
     '</button>'
 }
 
@@ -105,6 +105,7 @@ export interface ViewerFileUploadOptions {
   hint: string
   accept: string
   buttonLabel: string
+  showPlaceholder?: boolean
 }
 
 export function viewerFileUpload(options: ViewerFileUploadOptions): string {
@@ -114,8 +115,9 @@ export function viewerFileUpload(options: ViewerFileUploadOptions): string {
     '<div class="ui-upload-icon">' + viewerIcon('upload') + '</div>' +
     '<div class="ui-upload-copy">' +
       '<div class="ui-upload-title">' + escapeHtml(options.title) + '</div>' +
-      '<div class="ui-upload-hint">' + escapeHtml(options.hint) + '</div>' +
-      '<div class="ui-upload-file" id="' + escapeAttr(options.id + 'Name') + '">未选择文件</div>' +
+      (options.hint ? '<div class="ui-upload-hint">' + escapeHtml(options.hint) + '</div>' : '') +
+      '<div class="ui-upload-file" id="' + escapeAttr(options.id + 'Name') + '">' +
+        (options.showPlaceholder === false ? '' : '未选择文件') + '</div>' +
     '</div>' +
     '<label class="ui-btn ui-btn-secondary ui-upload-button" for="' + escapeAttr(options.id) + '" title="' + escapeAttr(uploadTooltip) + '" aria-label="' + escapeAttr(uploadTooltip) + '" data-tooltip="' + escapeAttr(uploadTooltip) + '">' +
       viewerIcon('file') +

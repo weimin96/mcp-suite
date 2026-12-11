@@ -1,5 +1,6 @@
 import {validateDefaultLayerTree, type DefaultLayerNode, type DefaultLayerTree} from '@openlayers-mcp/contracts'
 import type {OpenLayersMapAdapter} from '@openlayers-mcp/openlayers-adapter'
+import {viewerButton} from '@mcp-suite/viewer-ui'
 import {folderIcon} from './layer-icons'
 import './default-layer-tree.css'
 
@@ -40,8 +41,11 @@ export function mountDefaultTree(host:HTMLElement, layers:OpenLayersMapAdapter['
   } catch { /* storage disabled or cleared: keep in-memory overrides */ }
   const save=()=>{try{sessionStorage.setItem(storageKey,JSON.stringify([...overrides]))}catch{/* private browsing */}}
   const header=tag('div');header.className='default-header'
-  const refresh=tag('button','刷新');refresh.type='button';refresh.id='refresh-default-layers'
-  const title=tag('strong','默认图层');header.append(title,refresh)
+  const title=tag('strong','默认图层');header.append(title)
+  header.insertAdjacentHTML('beforeend',viewerButton({
+    id:'refresh-default-layers',icon:'refresh',iconOnly:true,title:'刷新默认图层',className:'layer-row-action',
+  }))
+  const refresh=header.querySelector('button')!
   const status=tag('p');status.setAttribute('role','status')
   const body=tag('div');body.className='default-nodes'
   const panel=tag('section');panel.setAttribute('aria-label','默认图层');panel.append(header,status,body)
@@ -71,10 +75,11 @@ export function mountDefaultTree(host:HTMLElement, layers:OpenLayersMapAdapter['
       }
       const row=tag('div'); row.className='default-layer-row';row.dataset.defaultLayerId=node.id;row.dataset.filterName=node.name
       const label=tag('label'), on=tag('input');on.type='checkbox';label.append(on,tag('span',node.name))
-      const style=tag('button','样式')
-      style.type='button'
-      style.className='ui-btn layer-row-action layer-style-action'
-      style.setAttribute('aria-label','样式 '+node.name)
+      row.append(label)
+      row.insertAdjacentHTML('beforeend',viewerButton({
+        icon:'settings',iconOnly:true,title:'样式 '+node.name,className:'layer-row-action layer-style-action',
+      }))
+      const style=row.querySelector('button')!
       style.setAttribute('aria-haspopup','dialog')
       const sync=()=>{
         const patch=overrides.get(node.id), visible=patch?.visible??node.visible, opacity=patch?.opacity??node.opacity
@@ -95,7 +100,7 @@ export function mountDefaultTree(host:HTMLElement, layers:OpenLayersMapAdapter['
         setOpacity: opacity => appearanceFor(node.id).setOpacity(opacity),
         reset: () => appearanceFor(node.id).reset(),
       })
-      sync();row.append(label,style);return row
+      sync();return row
     }
     body.replaceChildren(...(doc?.nodes.map(draw)??[]))
     for(const key of overrides.keys())if(!appearances.has(key))overrides.delete(key)

@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -191,9 +191,28 @@ function sqArea(g) {
   const ringArea=r=>Math.abs(r.reduce((s,[x,y],i)=>{const [u,v]=r[(i+1)%r.length];return s+x*v-u*y},0)/2)
   return (g.type==='Polygon'?[g.coordinates]:g.coordinates).reduce((a,[outer,...holes])=>a+ringArea(outer)-holes.reduce((s,r)=>s+ringArea(r),0),0)
 }
-async function uploadLayerFile(file) {
+async function uploadLayerFile(file, {name, type, rejectType} = {}) {
   await browser('click','#choose-feature-file')
+  assert.equal(await browser('eval',`(() => {
+    const dialog = document.querySelector('#layer-import[open]')
+    return dialog?.querySelector('#layer-import-source').value === ''
+      && dialog.querySelector('#layer-import-local').getClientRects().length === 0
+      && dialog.querySelector('#layer-import-submit').disabled
+  })()`),'true','with no source selected, the file picker is hidden and submit is disabled')
+  await browser('select','#layer-import[open] #layer-import-source','file')
+  if (name !== undefined) await browser('fill','#layer-import-name',name)
+  if (type !== undefined) await browser('select','#layer-import-type',rejectType ?? type)
   await browser('upload','#layer-import[open] #feature-file',file)
+  if (rejectType !== undefined) {
+    const layerCount = (await layers()).length
+    await browser('click','#layer-import[open] #layer-import-submit')
+    await browser('wait','--fn','document.querySelector("#layer-import[open] #layer-import-error")?.textContent.includes("所选图层类型")')
+    assert.equal((await layers()).length,layerCount,'a geometry mismatch must not add a session layer')
+    assert.equal(JSON.parse(await browser('eval','document.querySelector("#layer-import[open] #feature-file").files[0]?.name')),basename(file),'the selected file must remain available for retry')
+    await browser('select','#layer-import-type',type)
+  }
+  await browser('click','#layer-import[open] #layer-import-submit')
+  await browser('wait','--fn','!document.querySelector("#layer-import").open')
 }
 async function p1() {
   const file=join(tmp,'observations.geojson')
@@ -370,7 +389,8 @@ async function standaloneDefaultTree(){
   catch(error){throw new Error('Redo verification: '+JSON.stringify({state:await ok('get_runtime_status'),layers:await layers(),
     ui:await browser('eval','[document.querySelector("#map-toast").textContent,document.querySelector("#redo-edit").disabled,document.querySelector(".toolbar").inert]')}),{cause:error})}
   await writeFile(join(tmp,'private-defaults.json'),JSON.stringify({schemaVersion:1,product:'openlayers',nodes:[]}))
-  await browser('click','#layer-toggle')
+  if (await browser('get','attr','#layer-toggle','aria-expanded') !== 'true') await browser('click','#layer-toggle')
+  await browser('wait','--fn','document.querySelector("#layer-drawer")?.getAttribute("aria-hidden") === "false" && !document.querySelector("#layer-drawer").inert')
   await until('published removal',async()=>{
     await browser('click','#refresh-default-layers')
     return (await browser('get','count',checkbox))==='0'
@@ -384,9 +404,12 @@ try {
   else {
   const {pointShapefileZip}=await tsImport('../apps/viewer/src/shapefile-import-fixture.ts',import.meta.url)
   const zip=join(tmp,'projected.zip')
-  await writeFile(zip,pointShapefileZip());await uploadLayerFile(zip)
-  const shp=await until('imported projected shapefile via actual Viewer',async()=>(await layers()).find(l=>l.name==='projected' && l.featureCount===1))
+  await writeFile(zip,pointShapefileZip())
+  const shpName='验收点图层'
+  await uploadLayerFile(zip,{name:shpName,type:'point',rejectType:'polygon'})
+  const shp=await until('imported projected shapefile via actual Viewer',async()=>(await layers()).find(l=>l.name===shpName && l.featureCount===1))
   const sf=(await ok('export_layer_geojson',{id:shp.id})).features[0]
+  assert.equal(sf.geometry.type,'Point')
   assert.ok(Math.abs(sf.geometry.coordinates[0]-10)<1e-8 && Math.abs(sf.geometry.coordinates[1]-20)<1e-8)
   assert.deepEqual(sf.properties,{NAME:'sample'})
   console.log('PASS SHP: real SHP/DBF/PRJ ZIP uploaded through Viewer and reprojected from Web Mercator to WGS84 with attributes.')

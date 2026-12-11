@@ -1,8 +1,6 @@
 #default-layer-tree {color:#344054;font-size:12px;padding:0 0 4px}
 .default-header {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:30px}
 .default-header strong {font-size:12px;font-weight:600}
-#default-layer-tree button {border:0;border-radius:5px;background:transparent;color:var(--accent);cursor:pointer;font-size:12px;padding:3px 5px}
-#default-layer-tree button:hover {background:#eff4ff}
 #default-layer-tree p {margin:4px 0;font-size:12px;color:var(--muted)}
 #default-layer-tree p:empty {display:none}
 .default-nodes details {margin:0}

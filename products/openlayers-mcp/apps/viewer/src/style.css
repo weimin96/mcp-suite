@@ -34,11 +34,9 @@ button { font: inherit; }
 .drawer-heading { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; padding: 0 8px 0 11px; border-bottom: 1px solid var(--border); }
 .drawer-title { color: #1d2939; font-size: 14px; font-weight: 650; }
 .drawer-actions { display: flex; align-items: center; gap: 2px; }
-.drawer-actions .ui-btn { color: var(--accent); font-size: 12px; }
-.icon-button { display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent; color: #536074; cursor: pointer; }
-.icon-button .ui-icon { width: 16px; height: 16px; }
-.icon-button:hover { background: #f1f4f8; color: var(--accent); }
-.icon-button:focus-visible, .filter-button:focus-visible, .layer-toggle:focus-visible, .map-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.drawer-actions .ui-btn-icon { width: 28px; height: 28px; min-height: 28px; }
+#choose-feature-file { color: var(--accent); }
+.filter-button:focus-visible, .layer-toggle:focus-visible, .map-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .drawer-filter { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; padding: 7px 10px; }
 #layer-filter { appearance: none; min-width: 0; flex: 1; height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; color: #344054; background: #fff; font: inherit; font-size: 12px; }
 #layer-filter::placeholder { color: var(--ui-text-muted); }
@@ -60,18 +58,14 @@ button { font: inherit; }
 .layer-grip { flex: none; color: #667085; cursor: grab; user-select: none; }
 .layer-grip:active { cursor: grabbing; }
 .layer-row-actions { display: flex; flex: none; align-items: center; gap: 1px; }
-.layer-order { width: 20px; height: 24px; font-size: 14px; }
-.layer-order:disabled { color: #667085; opacity: .4; cursor: default; background: transparent; }
 .layer-label { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; cursor: pointer; }
 .layer-label input { flex: none; accent-color: var(--accent); margin: 0; }
 .layer-name { min-width: 0; color: #344054; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.layer-count { flex: none; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.layer-row .layer-row-action, #default-layer-tree .layer-row-action {
-  min-height: 24px; padding: 0 4px; font-size: 12px; color: var(--ui-accent);
+.layer-drawer .layer-row-action {
+  flex: none; width: 24px; height: 24px; min-height: 24px; padding: 0;
 }
-.layer-row .layer-row-action:hover, #default-layer-tree .layer-row-action:hover { background: var(--ui-accent-soft); }
-.layer-remove { width: 22px; height: 22px; border: 0; border-radius: 5px; background: transparent; color: #667085; font-size: 16px; cursor: pointer; }
-.layer-remove:hover { background: #feecec; color: #b42318; }
+.layer-drawer .layer-row-action .ui-icon { width: 15px; height: 15px; }
+.layer-drawer .layer-remove:hover { background: #feecec; color: #b42318; }
 .map-status {
   position: absolute; left: 10px; bottom: 20px;
   display: flex; align-items: center; gap: 8px; padding: 5px 9px;

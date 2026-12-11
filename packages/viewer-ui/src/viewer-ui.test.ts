@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { viewerButton, viewerFileUpload, viewerMenuButton, viewerToolButton } from './buttons.js'
 import { viewerIcon } from './icons.js'
+import { VIEWER_UI_CSS, mountViewerTooltip } from './index.js'
 import { renderViewerToolDrawer } from './tool-drawer.js'
 import { renderViewerToolbar } from './toolbar.js'
 
@@ -11,6 +12,26 @@ describe('viewer-ui primitives', () => {
     expect(icon).toContain('viewBox="0 0 16 16"')
     expect(icon).toContain('stroke="currentColor"')
     expect(icon).toContain('aria-hidden="true"')
+    expect(viewerIcon('plus')).toContain('<path')
+    expect(viewerIcon('chevronUp')).toContain('<path')
+    expect(viewerIcon('chevronUp')).not.toEqual(viewerIcon('chevronDown'))
+  })
+
+  it('renders an icon-only button with escaped accessible text and a tooltip', () => {
+    const title = '添加 <图层> "矢量"'
+    const escaped = '添加 &lt;图层&gt; &quot;矢量&quot;'
+    const button = viewerButton({ label: '添加图层', title, icon: 'plus', iconOnly: true })
+    expect(button).toContain('class="ui-btn ui-btn-icon"')
+    expect(button).toContain(viewerIcon('plus'))
+    expect(button).toContain(`aria-label="${escaped}"`)
+    expect(button).toContain(`data-tooltip="${escaped}"`)
+    expect(button).not.toContain('ui-btn-label')
+    expect(viewerButton({ label: '添加图层', icon: 'plus', iconOnly: true })).toContain('aria-label="添加图层"')
+  })
+
+  it('exports the opt-in tooltip runtime and styles its own floating element', () => {
+    expect(mountViewerTooltip).toBeTypeOf('function')
+    expect(VIEWER_UI_CSS).toContain('.viewer-tooltip[data-viewer-tooltip].show{display:block}')
   })
 
   it('renders shared button variants with accessible labels and escaped content', () => {
@@ -67,8 +88,24 @@ describe('viewer-ui primitives', () => {
     expect(upload).toContain('class="ui-upload"')
     expect(upload).toContain('class="ui-upload-input"')
     expect(upload).toContain('for="assetFile"')
-    expect(upload).toContain('id="assetFileName"')
+    expect(upload).toContain('id="assetFileName">未选择文件</div>')
     expect(upload).toContain('data-tooltip="选择文件：上传 SHP 压缩包"')
+  })
+
+  it('omits empty upload copy while retaining the input and filename targets', () => {
+    const upload = viewerFileUpload({
+      id: 'layerFile',
+      title: '上传文件',
+      hint: '',
+      accept: '.zip',
+      buttonLabel: '选择文件',
+      showPlaceholder: false,
+    })
+    expect(upload).toContain('id="layerFileDropzone"')
+    expect(upload).toContain('id="layerFile" type="file"')
+    expect(upload).toContain('id="layerFileName"></div>')
+    expect(upload).not.toContain('ui-upload-hint')
+    expect(upload).not.toContain('未选择文件')
   })
 })
 
