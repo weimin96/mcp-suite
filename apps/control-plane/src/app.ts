@@ -1,8 +1,10 @@
 import express, {type RequestHandler, type ErrorRequestHandler} from 'express';
 import {fileURLToPath} from 'node:url';
 import {controlProducts,isControlProduct,isControlUuid,type ControlProduct,type ControlIntrospection,type HeartbeatAcknowledgement} from '@mcp-suite/control-contracts';
+import {validateSharePublicBase} from '@mcp-suite/share-contracts';
 import {Fault, nameOf, grantsOf, beatOf} from './model.js';
 import {mountCatalogs} from './default-layer-routes.js';
+import {mountShares} from './share-routes.js';
 import {adapterAccess,authenticated} from './adapter-access.js';
 import type {Store} from './db.js';
 
@@ -15,7 +17,12 @@ export function config(env:NodeJS.ProcessEnv){
     const k='MCP_CONTROL_'+p.toUpperCase()+'_TOKEN',v=env[k];
     if(v!==undefined){if(!valid(v)||seen.has(v))throw new Error(k+' 必须独立，至少 24 位');tokens.set(p,v);seen.add(v);}
   }
-  return {admin:admin!,tokens};
+  let sharePublicBase:string|undefined;
+  if(env.MCP_SHARE_PUBLIC_ORIGIN!==undefined){
+    try{sharePublicBase=validateSharePublicBase(env.MCP_SHARE_PUBLIC_ORIGIN);}
+    catch{throw new Error('MCP_SHARE_PUBLIC_ORIGIN 必须是不含凭据、查询和片段的 HTTP(S) 地址');}
+  }
+  return {admin:admin!,tokens,sharePublicBase};
 }
 export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   const app=express();app.disable('x-powered-by');
@@ -30,6 +37,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   app.get('/api/admin/products',(_req,res)=>res.json({products:adapters.products}));
   mountCatalogs(app,store,adapters);
   app.use('/api',express.json({limit:'6kb',strict:true}));
+  mountShares(app,store,adapters,secrets.sharePublicBase);
   const adapter:RequestHandler=(req,res,next)=>{
     const p=req.body?.product;
     if(!isControlProduct(p))throw new Fault(400,'无效产品');
@@ -62,7 +70,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   const configured=new Set(adapters.products);
   app.get('/api/admin/monitor',async(_req,res)=>res.json(await store.monitor(configured)));
   const pub=fileURLToPath(new URL('../public/',import.meta.url));
-  app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers'],(_req,res)=>res.sendFile('index.html',{root:pub}));
+  app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers','/admin/shares'],(_req,res)=>res.sendFile('index.html',{root:pub}));
   app.use('/assets',express.static(pub,{index:false,redirect:false,fallthrough:false}));
   app.use((_req,res)=>res.status(404).json({error:'未找到'}));
   const end:ErrorRequestHandler=(e,_req,res,_next)=>{

@@ -142,7 +142,7 @@ test('restore to an older snapshot keeps the old generation: a running reader re
   }
 });
 
-test('an existing v3 database upgrades to v4 in place without re-running the earlier migrations',async t=>{
+test('an existing v3 database upgrades to the current version in place without re-running the earlier migrations',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'mcp-catalog-upgrade-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const path=join(dir,'v3.sqlite'),published=tree('openlayers','v3 已发布');
@@ -160,7 +160,7 @@ test('an existing v3 database upgrades to v4 in place without re-running the ear
     assert.deepEqual(store.catalogRelease('openlayers'),{revision:7,tree:published});
     const sql=new DatabaseSync(path,{readOnly:true});
     try{
-      assert.equal(sql.prepare('PRAGMA user_version').get()?.user_version,4);
+      assert.equal(sql.prepare('PRAGMA user_version').get()?.user_version,5);
       assert.equal(sql.prepare('SELECT count(*) AS rows FROM mcp_catalog_epoch').get()?.rows,1);
     }finally{sql.close();}
     assert.match(store.catalogEpoch().epoch,/^[0-9a-f]{32}$/);
