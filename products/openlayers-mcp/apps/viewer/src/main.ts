@@ -38,11 +38,21 @@ $('layer-drawer-actions').append(
   layerAction({ id: 'layer-drawer-close', icon: 'close', title: '关闭图层树' }),
 )
 $('choose-feature-file').setAttribute('aria-haspopup', 'dialog')
-for (const id of ['layer-import', 'layer-style']) {
-  $(id + '-header').append(layerAction({ id: id + '-close', icon: 'close', title: '关闭' }))
+for (const [dialogId, closeId] of [
+  ['layer-import', 'layer-import-close'],
+  ['layer-style', 'layer-style-close'],
+  ['feature-table', 'feature-close'],
+  ['review-dialog', 'review-close'],
+  ['viewport-inspect', 'viewport-close'],
+  ['geometry-editor', 'geometry-cancel'],
+  ['work-share', 'work-share-close'],
+] as const) {
+  $(dialogId).querySelector('.viewer-modal-heading')!.append(
+    layerAction({ id: closeId, icon: 'close', title: '关闭' }),
+  )
 }
 $('layer-style-close').setAttribute('autofocus', '')
-mountViewerTooltip()
+mountViewerTooltip(document, { normalizeTitles: true })
 
 const sessionId = new URLSearchParams(location.search).get('sessionId') || 'default'
 const layerToggle = $<HTMLButtonElement>('layer-toggle')
@@ -262,7 +272,6 @@ const importUrl = $<HTMLInputElement>('layer-import-url')
 const importError = $('layer-import-error')
 const importProgress = $('layer-import-progress')
 const importClose = $<HTMLButtonElement>('layer-import-close')
-const importCancel = $<HTMLButtonElement>('layer-import-cancel')
 const importSubmit = $<HTMLButtonElement>('layer-import-submit')
 let catalogSourceId = ''
 
@@ -375,7 +384,7 @@ async function runLayerImport(progress: string, addLayer: () => Promise<string>)
   if (importFields.disabled) return
   importError.textContent = ''
   importProgress.textContent = progress
-  importFields.disabled = importClose.disabled = importCancel.disabled = importSubmit.disabled = true
+  importFields.disabled = importClose.disabled = importSubmit.disabled = true
   try {
     const message = await addLayer()
     layerImport.close()
@@ -388,7 +397,7 @@ async function runLayerImport(progress: string, addLayer: () => Promise<string>)
     importError.textContent = `添加图层失败：${detail}`
   } finally {
     importProgress.textContent = ''
-    importFields.disabled = importClose.disabled = importCancel.disabled = false
+    importFields.disabled = importClose.disabled = false
     syncImportSubmit()
   }
 }
@@ -442,7 +451,6 @@ importUrl.addEventListener('input', () => {
   syncImportSubmit()
 })
 importClose.addEventListener('click', () => layerImport.close())
-importCancel.addEventListener('click', () => layerImport.close())
 layerImport.addEventListener('close', () => { if (!layerImport.open) resetImportForm() })
 layerImport.addEventListener('cancel', event => { if (importFields.disabled) event.preventDefault() })
 importFile.addEventListener('change', updateImportFile)

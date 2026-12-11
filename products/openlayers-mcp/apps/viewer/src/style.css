@@ -92,26 +92,27 @@ button { font: inherit; }
 .map-toast.visible { transform: translate(-50%, 0); opacity: 1; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
+.viewer-modal-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 8px; }
+.viewer-modal-heading h2 { margin: 0; font-size: 16px; }
+.viewer-modal-heading > .ui-btn-icon { flex: none; width: 28px; height: 28px; min-height: 28px; }
+
 #geometry-editor { width: min(460px, 90vw); box-sizing: border-box; max-height: 90vh; border: 1px solid var(--border); border-radius: 12px; padding: 20px; color: #344054; }
 #geometry-editor::backdrop { background: #15233566; }
-#geometry-editor h2 { margin: 0 0 5px; font-size: 18px; }
 #geometry-editor label { display: block; font-size: 13px; }
 #geometry-input { box-sizing: border-box; width: 100%; margin-top: 6px; padding: 8px; resize: vertical; font: 13px/1.45 ui-monospace, monospace; }
 #geometry-target, #geometry-help { font-size: 12px; color: #475467; overflow-wrap: anywhere; }
 #geometry-error { color: #b42318; font-size: 13px; }
 #geometry-editor footer { display: flex; gap: 8px; justify-content: flex-end; }
-#geometry-editor button { cursor: pointer; padding: 6px 11px; }
+#geometry-editor footer button { cursor: pointer; padding: 6px 11px; }
 
-#feature-table button, #feature-table input, #feature-table select {
+#feature-table :is(button:not(.ui-btn), input, select) {
   border:1px solid #ced5df; border-radius:5px; background:#fff; color:#344054; font:inherit; font-size:13px; padding:5px 8px;
 }
-#feature-table button { cursor:pointer; }
-#feature-table button:disabled { opacity:.5; cursor:default; }
+#feature-table button:not(.ui-btn) { cursor:pointer; }
+#feature-table button:not(.ui-btn):disabled { opacity:.5; cursor:default; }
 #feature-table { width:min(830px,94vw); max-height:90dvh; padding:18px; border:1px solid var(--border); border-radius:9px; color:#344054; }
 #feature-table::backdrop { background:#15233566; }
-#feature-table header, .feature-controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin:0 0 10px; }
-#feature-table header { justify-content:space-between; }
-#feature-table h2 { margin:0; font-size:18px; }
+.feature-controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin:0 0 10px; }
 .feature-controls label, #feature-edit-label, #feature-page { font-size:13px; }
 .feature-controls input { max-width:135px; }
 #feature-layer { max-width:min(320px,60vw); }
@@ -138,9 +139,9 @@ button { font: inherit; }
 /* A record editor replaces the scrollable table instead of landing below it.
    Keep the user's draft and its primary action inside the same visible viewport. */
 #feature-table { overflow:auto; }
-#feature-table[data-editing] > :not(header):not(#feature-record):not(#feature-error) { display:none; }
+#feature-table[data-editing] > :not(.viewer-modal-heading, #feature-record, #feature-error, [data-viewer-tooltip]) { display:none; }
 #feature-table[data-editing] #feature-edit-json { max-height:40dvh; }
-#feature-table[data-batching] > :not(header):not(#feature-batch):not(#feature-error) { display:none; }
+#feature-table[data-batching] > :not(.viewer-modal-heading, #feature-batch, #feature-error, [data-viewer-tooltip]) { display:none; }
 #feature-batch h3 { margin:0 0 4px; font-size:16px; }
 #feature-batch p { font-size:13px; color:#475467; }
 #feature-batch label { display:block; font-size:13px; }
@@ -153,7 +154,6 @@ button { font: inherit; }
 
 /* Work versions and links shared from the Viewer. */
 #work-share { max-height:85dvh; overflow:auto; }
-#work-share h2 { margin:0; font-size:16px; }
 .work-share-save { display:flex; align-items:end; gap:8px; margin:4px 0 16px; }
 .work-share-save label { display:flex; flex:1; flex-direction:column; gap:4px; color:#475467; font-size:12px; }
 .work-share-save input, .work-share-result-row input { min-width:0; height:32px; padding:0 9px; border:1px solid #ced5df; border-radius:6px; color:#344054; background:#fff; font:inherit; font-size:12px; }

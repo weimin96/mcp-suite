@@ -48,7 +48,7 @@
       </main>
     </div>
     <dialog id="layer-import" class="layer-dialog" aria-labelledby="layer-import-title">
-      <header id="layer-import-header">
+      <header id="layer-import-header" class="viewer-modal-heading">
         <h2 id="layer-import-title">添加图层</h2>
       </header>
       <form id="layer-import-form">
@@ -82,19 +82,18 @@
         <p id="layer-import-progress" role="status"></p>
         <p id="layer-import-error" role="alert"></p>
         <footer>
-          <button id="layer-import-cancel" class="ui-btn" type="button">取消</button>
           <button id="layer-import-submit" class="ui-btn ui-btn-primary" type="submit" disabled>添加图层</button>
         </footer>
       </form>
     </dialog>
     <dialog id="layer-style" class="layer-dialog" aria-labelledby="layer-style-title">
-      <header id="layer-style-header">
+      <header id="layer-style-header" class="viewer-modal-heading">
         <h2 id="layer-style-title">图层样式</h2>
       </header>
       <div id="layer-style-panel"></div>
     </dialog>
     <dialog id="feature-table" aria-labelledby="feature-title">
-      <header><h2 id="feature-title">属性表</h2><button type="button" id="feature-close">关闭</button></header>
+      <header class="viewer-modal-heading"><h2 id="feature-title">属性表</h2></header>
       <div class="feature-controls"><label>图层 <select id="feature-layer"></select></label><button type="button" id="feature-box">地图框选</button><button type="button" id="feature-clear-box" hidden>清除空间筛选</button></div>
       <form id="feature-filter" class="feature-controls">
         <label>字段 <input id="feature-field" placeholder="字段名" maxlength="1024"></label>
@@ -122,9 +121,9 @@
       <p id="feature-error" role="alert"></p>
     </dialog>
     <dialog id="review-dialog" aria-labelledby="review-title" style="width:min(46rem,90vw);max-height:85dvh;overflow:auto">
-      <header class="feature-controls"><h2 id="review-title">编辑审核</h2><button type="button" id="review-refresh">刷新</button><button type="button" id="review-close">关闭</button></header>
+      <header class="viewer-modal-heading"><h2 id="review-title">编辑审核</h2></header>
       <p>当前会话内复核，不区分独立审核人。</p>
-      <div class="feature-controls"><select aria-label="审核单" id="review-list"></select><button type="button" id="review-more" hidden>更多</button><button type="button" id="review-new">新草稿</button></div>
+      <div class="feature-controls"><select aria-label="审核单" id="review-list"></select><button type="button" id="review-refresh">刷新</button><button type="button" id="review-more" hidden>更多</button><button type="button" id="review-new">新草稿</button></div>
       <form id="review-form" hidden><label>标题 <input id="review-name" maxlength="120" required></label>
         <label>本地图层 ID <input id="review-layer" maxlength="128" required></label>
         <p><label for="review-json">修改项（JSON 数组）</label></p><textarea id="review-json" rows="6" required style="box-sizing:border-box;width:100%" spellcheck="false" placeholder='[{"op":"patch","featureId":7,"set":{"状态":"已核实"}}]'></textarea>
@@ -134,13 +133,13 @@
       <p id="review-error" role="alert"></p>
     </dialog>
     <dialog id="viewport-inspect" aria-labelledby="viewport-title">
-      <h2 id="viewport-title">视窗要素 · 只读</h2><p id="viewport-target"></p><p id="viewport-scope"></p>
-      <dl id="viewport-fields"></dl><footer><button id="viewport-export" type="button">仅导出此要素</button>
-      <button id="viewport-close" type="button">关闭</button></footer>
+      <header class="viewer-modal-heading"><h2 id="viewport-title">视窗要素 · 只读</h2></header>
+      <p id="viewport-target"></p><p id="viewport-scope"></p>
+      <dl id="viewport-fields"></dl><footer><button id="viewport-export" type="button">仅导出此要素</button></footer>
     </dialog>
     <dialog id="geometry-editor" aria-labelledby="geometry-title">
+      <header class="viewer-modal-heading"><h2 id="geometry-title">编辑要素几何</h2></header>
       <form id="geometry-form">
-        <h2 id="geometry-title">编辑要素几何</h2>
         <p id="geometry-target"></p>
         <label for="geometry-input">GeoJSON 几何 · WGS84 经纬度</label>
         <textarea id="geometry-input" rows="9" required spellcheck="false" aria-describedby="geometry-help"></textarea>
@@ -150,13 +149,12 @@
         <footer>
           <button type="button" id="geometry-validate">检查拓扑</button>
           <button type="button" id="geometry-reload" hidden>读取最新版本</button>
-          <button type="button" id="geometry-cancel">取消</button>
           <button type="submit" id="geometry-save">保存几何</button>
         </footer>
       </form>
     </dialog>
     <dialog id="work-share" aria-labelledby="work-share-heading" style="width:min(34rem,92vw)">
-      <header class="feature-controls"><h2 id="work-share-heading">作品与分享</h2><button type="button" id="work-share-close">关闭</button></header>
+      <header class="viewer-modal-heading"><h2 id="work-share-heading">作品与分享</h2></header>
       <section class="work-share-save">
         <label for="work-share-title">作品标题</label>
         <input id="work-share-title" maxlength="120" autocomplete="off">

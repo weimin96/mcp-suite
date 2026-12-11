@@ -13,7 +13,10 @@ function findAnchor(target: EventTarget | null): Element | null {
 }
 
 /** Mount one delegated tooltip per document. Include VIEWER_UI_CSS in the viewer. */
-export function mountViewerTooltip(doc: Document = document): ViewerTooltip {
+export function mountViewerTooltip(
+  doc: Document = document,
+  options?: { normalizeTitles?: boolean },
+): ViewerTooltip {
   const mounted = mounts.get(doc)
   if (mounted) return mounted
 
@@ -69,6 +72,46 @@ export function mountViewerTooltip(doc: Document = document): ViewerTooltip {
     tip.dataset.placement = placeAbove ? 'top' : 'bottom'
   }
 
+  let titleObserver: MutationObserver | undefined
+  if (options?.normalizeTitles) {
+    const previousTooltips = new WeakMap<Element, string | null>()
+
+    const normalizeTitle = (element: Element) => {
+      const title = element.getAttribute('title')
+      if (title === null) return
+
+      let tooltip = element.getAttribute('data-tooltip')
+      // Preserve explicit tooltips on first encounter and when the caller supplies a new value.
+      if (tooltip === null || tooltip === previousTooltips.get(element)) {
+        tooltip = title.trim() ? title : null
+        if (tooltip === null) element.removeAttribute('data-tooltip')
+        else element.setAttribute('data-tooltip', tooltip)
+      }
+      previousTooltips.set(element, tooltip)
+      element.removeAttribute('title')
+      if (element === anchor && timer === undefined) show(element)
+    }
+
+    doc.querySelectorAll('[title]').forEach(normalizeTitle)
+    titleObserver = new view.MutationObserver(records => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          const element = record.target as Element
+          if (body.contains(element)) normalizeTitle(element)
+          continue
+        }
+
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== 1 || !body.contains(node)) continue
+          const element = node as Element
+          normalizeTitle(element)
+          element.querySelectorAll('[title]').forEach(normalizeTitle)
+        }
+      }
+    })
+    titleObserver.observe(body, { subtree: true, childList: true, attributeFilter: ['title'] })
+  }
+
   const enter = (event: Event) => {
     const target = findAnchor(event.target)
     const immediate = event.type === 'focusin'
@@ -113,6 +156,7 @@ export function mountViewerTooltip(doc: Document = document): ViewerTooltip {
   const mount = {
     destroy() {
       if (mounts.get(doc) !== mount) return
+      titleObserver?.disconnect()
       listeners.abort()
       hide()
       tip.remove()
