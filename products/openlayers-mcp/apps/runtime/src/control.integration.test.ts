@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { WebSocket } from 'ws'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { RuntimeHandle } from './server.js'
 
 const serviceKey = 'adapter-fixture-token'
@@ -21,6 +21,7 @@ const grants = new Map([
 
 describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
   let runtime: RuntimeHandle
+  let fixtureEnv: NodeJS.ProcessEnv
   let id = 0
   let heartbeat: Record<string,unknown> | undefined
   let grantEnabled=true
@@ -64,19 +65,18 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     await once(control, 'listening')
     const addr = control.address()
     if (!addr || typeof addr === 'string') throw new Error('No loopback control')
-    for (const [k,v] of Object.entries({
+    fixtureEnv = {
       OPENLAYERS_HOST: '127.0.0.1', OPENLAYERS_AUTH_TOKEN: legacyKey,
       OPENLAYERS_VIEWER_ORIGIN: origin, OPENLAYERS_VIEWER_ORIGINS: origin,
       OPENLAYERS_SERVE_VIEWER: 'false', OPENLAYERS_DEFAULT_SESSION: 'default',
       MCP_CONTROL_URL: 'http://127.0.0.1:' + addr.port, MCP_CONTROL_ADAPTER_TOKEN: serviceKey,
-    })) vi.stubEnv(k, v)
-    runtime = await (await import('./server.js')).startRuntime({port:0})
+    }
+    runtime = await (await import('./server.js')).startRuntime({port:0,env:fixtureEnv})
   })
   afterAll(async () => {
     for (const socket of sockets) socket.terminate()
     await runtime?.close()
     await new Promise<void>(resolve => control.close(() => resolve()))
-    vi.unstubAllEnvs()
   })
   const rpc = (query: string, key: string, method: string, params: object, runtimeOrigin = runtime.origin) =>
     fetch(runtimeOrigin + '/mcp' + query, {
@@ -162,7 +162,7 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     const statePath = join(dir,'map.db')
     let durable: RuntimeHandle | undefined
     try {
-      durable = await (await import('./server.js')).startRuntime({port:0,statePath})
+      durable = await (await import('./server.js')).startRuntime({port:0,statePath,env:fixtureEnv})
       const query = '?sessionId=shared', endpoint = durable.origin
       const [alice,bob] = await Promise.all([readViewer(keyA,query,endpoint),readViewer(keyB,query,endpoint)])
       const store = new (await import('./session-store.js')).SessionStore(statePath)
@@ -189,7 +189,7 @@ describe('OpenLayers control contract over HTTP/MCP and WebSocket', () => {
     const dir=await mkdtemp(join(tmpdir(),'ol-p56-'))
     let app:RuntimeHandle|undefined, socket:WebSocket|undefined
     try {
-      app=await (await import('./server.js')).startRuntime({port:0,statePath:join(dir,'p56.db')})
+      app=await (await import('./server.js')).startRuntime({port:0,statePath:join(dir,'p56.db'),env:fixtureEnv})
       const endpoint=app.origin, q='?sessionId=p56', alice=await readViewer(keyA,q,endpoint)
       const call=(name:string,args:object,key=keyA)=>result(q,key,'tools/call',{name,arguments:args},endpoint)
       const tools=(await result(q,keyA,'tools/list',{},endpoint)).tools
