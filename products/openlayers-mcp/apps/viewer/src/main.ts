@@ -1,5 +1,6 @@
 import './style.css'
 import {mountEditReview} from './edit-review'
+import {mountWorkShare} from './work-share'
 import {mountViewportInspector,viewportLabel} from './viewport-inspector'
 import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
 import {editingMessage,topologyIssue} from './topology-message'
@@ -45,6 +46,7 @@ document.addEventListener('keydown', event => {
 const viewerTicket = new URLSearchParams(location.hash.slice(1)).get('ticket')
 if (viewerTicket) history.replaceState(null, '', `${location.pathname}${location.search}`)
 const runtimeOrigin = __OPENLAYERS_RUNTIME_ORIGIN__ || window.location.origin
+let workShare: ReturnType<typeof mountWorkShare> | undefined
 const chrome = mountViewerChrome({
   toolbarHost: $('viewer-toolbar-host'),
   drawerHost: $('viewer-tool-drawer-host'),
@@ -58,6 +60,7 @@ const chrome = mountViewerChrome({
     onRedo: () => { void session.history('redo').catch(reportFailure) },
     onOpenLayerTree: () => toggleLayerDrawer(layerToggle.getAttribute('aria-expanded') !== 'true'),
     onResetView: () => resetView(),
+    onOpenWorkShare: () => workShare?.open(),
   },
 })
 const connectionDot = $('connection-dot')
@@ -230,6 +233,7 @@ function execute(action: MapToolName, params: Record<string,unknown>, id = local
     : session.mutateFeaturePatch(id, apply, data => featurePatchFor(action, params, data), includeCommandResult)
 }
 const review=mountEditReview(session)
+workShare=mountWorkShare({sessionId,viewerTicket:viewerTicket??undefined,notify:showToast})
 const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.exportSelection(id,ids),afterEdit:renderLayers,notify:showToast,
   reviewRevision:()=>session.reviewEnabled?session.mapRevision:undefined,draftReview:review.draft,
   durable:()=>session.durable, revisions:(layer,ids)=>adapter.selectionRevisions(layer,ids),

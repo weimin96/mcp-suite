@@ -1,5 +1,6 @@
 import {installWorkflowTables,useWorkflowTables} from './analysis-workflow-store.js'
 import type {AnalysisWorkflowTool} from '@openlayers-mcp/contracts'
+import { randomUUID } from 'node:crypto'
 import { constants, closeSync, fstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
@@ -15,10 +16,69 @@ import { SessionQueryReader } from './session-query.js'
 import {runReview,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
 
 export type SessionStoreCode = 'INVALID_SNAPSHOT' | 'INVALID_COMMIT' | 'INVALID_PATCH' | 'REVISION_CONFLICT' | 'COMMIT_ID_REUSE' | 'NO_HISTORY'
+  | 'NO_SNAPSHOT' | 'WORK_NOT_FOUND' | 'WORK_CONFLICT' | 'WORK_INVALID'
 export class SessionStoreError extends Error {
   constructor(readonly code: SessionStoreCode, message: string, readonly currentRevision?: number) { super(message) }
 }
 export interface SessionStatus {revision: number; canUndo: boolean; canRedo: boolean}
+export type WorkSource = 'ai' | 'manual'
+/** A product-owned named lineage of immutable work versions. */
+export interface WorkRecord {
+  workId: string
+  title: string
+  spaceId: string
+  sourceSessionId: string
+  headRevision: number
+  createdAt: string
+  updatedAt: string
+}
+/** Metadata of one immutable version. Snapshot bytes stay in SQLite. */
+export interface WorkVersionRecord {
+  workId: string
+  revision: number
+  digest: string
+  source: WorkSource
+  createdAt: string
+  parentRevision?: number
+}
+export interface WorkVersion extends WorkVersionRecord {snapshot: MapSessionSnapshot}
+export interface WorkDetail {work: WorkRecord; versions: WorkVersionRecord[]}
+export interface WorkSaveResult {work: WorkRecord; version: WorkVersionRecord}
+const WORK_TITLE_MAX = 120
+const workUuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+function checkWorkId(value: unknown): string {
+  if (typeof value !== 'string' || !workUuidPattern.test(value)) throw new SessionStoreError('WORK_INVALID', 'Invalid work ID')
+  return value.toLowerCase()
+}
+function checkSpaceId(value: unknown): string {
+  if (typeof value !== 'string' || !workUuidPattern.test(value)) throw new SessionStoreError('WORK_INVALID', 'Invalid work space ID')
+  return value.toLowerCase()
+}
+function checkWorkTitle(value: unknown): string {
+  if (typeof value !== 'string' || value.length < 1 || value.length > WORK_TITLE_MAX || value.trim() !== value)
+    throw new SessionStoreError('WORK_INVALID', 'Work title must be 1-' + WORK_TITLE_MAX + ' characters without outer whitespace')
+  return value
+}
+function checkWorkSource(value: unknown): WorkSource {
+  if (value !== 'ai' && value !== 'manual') throw new SessionStoreError('WORK_INVALID', 'Invalid work version source')
+  return value
+}
+function workOfRow(row: Row): WorkRecord {
+  return {
+    workId: String(row.work_id), title: String(row.title), spaceId: String(row.space_id),
+    sourceSessionId: String(row.source_sid), headRevision: Number(row.head_revision),
+    createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+  }
+}
+function versionOfRow(row: Row): WorkVersionRecord {
+  return {
+    workId: String(row.work_id), revision: Number(row.revision), digest: String(row.digest),
+    source: String(row.source) as WorkSource, createdAt: String(row.created_at),
+    ...(row.parent_revision === null || row.parent_revision === undefined ? {} : {parentRevision: Number(row.parent_revision)}),
+  }
+}
+const WORK_COLUMNS = 'work_id,title,space_id,source_sid,head_revision,created_at,updated_at'
+const WORK_VERSION_COLUMNS = 'work_id,revision,digest,source,created_at,parent_revision'
 type Row = Record<string, SQLOutputValue>
 const APP_ID = 0x4f4c4d50 // OLMP, distinct from control-plane/auth data.
 const HISTORY_ENTRIES = 20
@@ -115,6 +175,23 @@ export class SessionStore {
       this.db.prepare('SELECT id,fingerprint,revision FROM ol_commit LIMIT 0').all()
       this.db.prepare('SELECT sid,commit_id,action,result_json FROM ol_mutation_receipt LIMIT 0').all()
       this.db.prepare('SELECT placed,direction,layers_json,layers_hash,bytes FROM ol_history LIMIT 0').all()
+      // Additive Work/Version tables. They do not change user_version, so a
+      // Runtime from before this feature can still open the same database.
+      this.tx(() => this.db.exec(`
+        CREATE TABLE IF NOT EXISTS ol_work(
+          work_id TEXT PRIMARY KEY, title TEXT NOT NULL, space_id TEXT NOT NULL, source_sid TEXT NOT NULL,
+          head_revision INTEGER NOT NULL CHECK(head_revision>=0), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS ol_work_version(
+          work_id TEXT NOT NULL REFERENCES ol_work(work_id) ON DELETE CASCADE,
+          revision INTEGER NOT NULL CHECK(revision>=1), snapshot_json TEXT NOT NULL, digest TEXT NOT NULL,
+          source TEXT NOT NULL CHECK(source IN ('ai','manual')), created_at TEXT NOT NULL, parent_revision INTEGER,
+          PRIMARY KEY(work_id,revision)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS ol_work_space_updated ON ol_work(space_id,updated_at);
+      `))
+      this.db.prepare('SELECT '+WORK_COLUMNS+' FROM ol_work LIMIT 0').all()
+      this.db.prepare('SELECT '+WORK_VERSION_COLUMNS+',snapshot_json FROM ol_work_version LIMIT 0').all()
       if (this.db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw new Error('OpenLayers sessions require a local SQLite disk with WAL support')
       this.tx(()=>installWorkflowTables(this.db))
     } catch (e) { this.close(); throw e }
@@ -128,6 +205,144 @@ export class SessionStore {
       throw e
     }
   }
+
+  /** Create an empty named work lineage. Saving the first version is a separate
+   * operation; an empty work is valid metadata but cannot be shared. */
+  createWork(input: {title: string; spaceId: string; sourceSessionId: string}): WorkRecord {
+    const title = checkWorkTitle(input.title), spaceId = checkSpaceId(input.spaceId)
+    checkSession(input.sourceSessionId)
+    return this.tx(() => {
+      const now = new Date().toISOString(), workId = randomUUID()
+      this.db.prepare('INSERT INTO ol_work(' + WORK_COLUMNS + ') VALUES(?,?,?,?,0,?,?)')
+        .run(workId, title, spaceId, input.sourceSessionId, now, now)
+      return {workId, title, spaceId, sourceSessionId: input.sourceSessionId, headRevision: 0, createdAt: now, updatedAt: now}
+    })
+  }
+
+  /** One query plus versions per work; works are small and this keeps the
+   * transport response complete enough for both MCP and the Viewer panel. */
+  listWorks(spaceId?: string): WorkDetail[] {
+    const space = spaceId === undefined ? undefined : checkSpaceId(spaceId)
+    const rows = (space === undefined
+      ? this.db.prepare('SELECT ' + WORK_COLUMNS + ' FROM ol_work ORDER BY updated_at DESC,work_id').all()
+      : this.db.prepare('SELECT ' + WORK_COLUMNS + ' FROM ol_work WHERE space_id=? ORDER BY updated_at DESC,work_id').all(space)) as Row[]
+    const versions = this.db.prepare('SELECT ' + WORK_VERSION_COLUMNS + ' FROM ol_work_version WHERE work_id=? ORDER BY revision')
+    return rows.map(row => ({
+      work: workOfRow(row),
+      versions: (versions.all(String(row.work_id)) as Row[]).map(versionOfRow),
+    }))
+  }
+
+  getWork(workId: string, spaceId?: string): WorkDetail | null {
+    const id = checkWorkId(workId)
+    const work = this.workRecord(id, spaceId === undefined ? undefined : checkSpaceId(spaceId))
+    if (!work) return null
+    const versions = this.db.prepare('SELECT ' + WORK_VERSION_COLUMNS + ' FROM ol_work_version WHERE work_id=? ORDER BY revision')
+      .all(id) as Row[]
+    return {work, versions: versions.map(versionOfRow)}
+  }
+
+  private workRecord(workId: string, spaceId?: string): WorkRecord | undefined {
+    const row = (spaceId === undefined
+      ? this.db.prepare('SELECT ' + WORK_COLUMNS + ' FROM ol_work WHERE work_id=?').get(workId)
+      : this.db.prepare('SELECT ' + WORK_COLUMNS + ' FROM ol_work WHERE work_id=? AND space_id=?').get(workId, spaceId)) as Row | undefined
+    return row ? workOfRow(row) : undefined
+  }
+
+  /** Copy the current committed session snapshot into a new immutable revision.
+   * The insert and head update share one transaction; old versions are never
+   * touched and a failed insert leaves the work head unchanged. */
+  saveWork(input: {
+    workId?: string; spaceId: string; sessionId: string; title?: string; source: 'ai' | 'manual'
+  }): WorkSaveResult {
+    const spaceId = checkSpaceId(input.spaceId)
+    checkSession(input.sessionId)
+    const source = checkWorkSource(input.source)
+    const requestedTitle = input.title === undefined ? undefined : checkWorkTitle(input.title)
+    const requestedWorkId = input.workId === undefined ? undefined : checkWorkId(input.workId)
+    return this.tx(() => {
+      const state = this.load(input.sessionId)
+      if (!state.snapshot) throw new SessionStoreError('NO_SNAPSHOT', 'Session has no committed snapshot to save')
+      const snapshotJson = canonical(state.snapshot), digest = sha(snapshotJson), now = new Date().toISOString()
+      let work: WorkRecord
+      if (requestedWorkId === undefined) {
+        if (requestedTitle === undefined) throw new SessionStoreError('WORK_INVALID', 'A title is required when creating a work')
+        work = {workId: randomUUID(), title: requestedTitle, spaceId, sourceSessionId: input.sessionId,
+          headRevision: 0, createdAt: now, updatedAt: now}
+        this.db.prepare('INSERT INTO ol_work(' + WORK_COLUMNS + ') VALUES(?,?,?,?,0,?,?)')
+          .run(work.workId, work.title, spaceId, input.sessionId, now, now)
+      } else {
+        const found = this.workRecord(requestedWorkId, spaceId)
+        if (!found) throw new SessionStoreError('WORK_NOT_FOUND', 'Work not found')
+        work = requestedTitle === undefined ? found : {...found, title: requestedTitle}
+      }
+      const revision = work.headRevision + 1
+      const parentRevision = work.headRevision > 0 ? work.headRevision : undefined
+      this.db.prepare('INSERT INTO ol_work_version(work_id,revision,snapshot_json,digest,source,created_at,parent_revision) VALUES(?,?,?,?,?,?,?)')
+        .run(work.workId, revision, snapshotJson, digest, source, now, parentRevision ?? null)
+      this.db.prepare('UPDATE ol_work SET title=?,head_revision=?,updated_at=? WHERE work_id=?')
+        .run(work.title, revision, now, work.workId)
+      return {
+        work: {...work, headRevision: revision, updatedAt: now},
+        version: {workId: work.workId, revision, digest, source, createdAt: now,
+          ...(parentRevision === undefined ? {} : {parentRevision})},
+      }
+    })
+  }
+
+  /** Read one exact stored version. Missing work/version returns null so callers
+   * can distinguish a 404 from invalid input or corrupt storage. */
+  readWorkVersion(workId: string, revision?: number, spaceId?: string): (WorkVersion & {work: WorkRecord}) | null {
+    const id = checkWorkId(workId)
+    const work = this.workRecord(id, spaceId === undefined ? undefined : checkSpaceId(spaceId))
+    if (!work) return null
+    const wanted = revision === undefined ? work.headRevision : revision
+    if (!Number.isSafeInteger(wanted) || wanted < 1) throw new SessionStoreError('WORK_INVALID', 'Invalid work revision')
+    const row = this.db.prepare('SELECT ' + WORK_VERSION_COLUMNS + ',snapshot_json FROM ol_work_version WHERE work_id=? AND revision=?')
+      .get(id, wanted) as Row | undefined
+    if (!row) return null
+    let snapshot: MapSessionSnapshot
+    try { snapshot = parseSessionSnapshot(JSON.parse(String(row.snapshot_json))) }
+    catch { throw new SessionStoreError('WORK_INVALID', 'Stored work snapshot is unavailable') }
+    return {work, ...versionOfRow(row), snapshot}
+  }
+
+  /** Materialize an exact immutable version into a fresh durable session. The new
+   * session is independent: later edits never modify the work version. */
+  openWork(workId: string, revision?: number, spaceId?: string, sessionId?: string) {
+    const version = this.readWorkVersion(workId, revision, spaceId)
+    if (!version) throw new SessionStoreError('WORK_NOT_FOUND', 'Work version not found')
+    const durableSessionId = sessionId ?? ('work-' + randomUUID())
+    checkSession(durableSessionId)
+    this.commit(durableSessionId, 0, 'work-open-' + randomUUID(), version.snapshot)
+    return {
+      sessionId: durableSessionId, sessionRevision: 1, work: version.work,
+      version: {workId: version.workId, revision: version.revision, digest: version.digest,
+        source: version.source, createdAt: version.createdAt,
+        ...(version.parentRevision === undefined ? {} : {parentRevision: version.parentRevision})},
+    }
+  }
+
+  /** Copy one immutable version into a new work lineage at revision 1. */
+  forkWork(input: {workId: string; revision?: number; spaceId: string; title?: string}): WorkSaveResult {
+    const spaceId = checkSpaceId(input.spaceId)
+    const source = this.readWorkVersion(input.workId, input.revision, spaceId)
+    if (!source) throw new SessionStoreError('WORK_NOT_FOUND', 'Work version not found')
+    const title = checkWorkTitle(input.title ?? (source.work.title + ' 副本'))
+    const now = new Date().toISOString(), workId = randomUUID()
+    const snapshotJson = canonical(source.snapshot)
+    return this.tx(() => {
+      this.db.prepare('INSERT INTO ol_work(' + WORK_COLUMNS + ') VALUES(?,?,?,?,1,?,?)')
+        .run(workId, title, spaceId, source.work.sourceSessionId, now, now)
+      this.db.prepare('INSERT INTO ol_work_version(work_id,revision,snapshot_json,digest,source,created_at,parent_revision) VALUES(?,?,?,?,?,?,NULL)')
+        .run(workId, 1, snapshotJson, source.digest, source.source, now)
+      return {
+        work: {workId, title, spaceId, sourceSessionId: source.work.sourceSessionId, headRevision: 1, createdAt: now, updatedAt: now},
+        version: {workId, revision: 1, digest: source.digest, source: source.source, createdAt: now},
+      }
+    })
+  }
+
   close() {
     if (!this.closed) { this.closed=true; this.db.close() }
   }
