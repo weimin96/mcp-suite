@@ -3,6 +3,8 @@ import {latestRead} from './latest-read.js';
 
 const $=id=>document.getElementById(id);
 const labels={modra:'Modra',cesium:'Cesium',openlayers:'OpenLayers'};
+const shareStatusLabels={active:'有效',revoked:'已撤销',expired:'已过期'};
+const shareCapabilityLabels={view:'查看',interact:'交互',download:'下载',embed:'嵌入'};
 const text=(tag,value)=>Object.assign(document.createElement(tag),{textContent:value});
 const formError=error=>{$('status').textContent=error.message||'请求失败';};
 let session,view,login;
@@ -13,6 +15,10 @@ function hideIssued(){
   $('plain').value='';
   $('issued').hidden=true;
 }
+function hideShareIssued(){
+  $('share-link').value='';
+  $('share-issued').hidden=true;
+}
 function leaveView(){
   const previous=view;
   view=undefined;
@@ -20,8 +26,10 @@ function leaveView(){
   previous?.read?.abort();
   editor.close();
   hideIssued();
+  hideShareIssued();
   $('records').replaceChildren();
   $('runtimes').replaceChildren();
+  $('share-records').replaceChildren();
   $('monitor-status').textContent='';
   $('monitor-sample').hidden=true;
   $('monitor-sampled-at').textContent='';
@@ -130,6 +138,87 @@ function renderKeys(scope,records){
     root.append(article);
   }
 }
+const shareWhen=value=>value?new Date(value).toLocaleString():'—';
+function localInput(value){
+  if(!value)return '';
+  const date=new Date(value),pad=number=>String(number).padStart(2,'0');
+  return date.getFullYear()+'-'+pad(date.getMonth()+1)+'-'+pad(date.getDate())+'T'+pad(date.getHours())+':'+pad(date.getMinutes());
+}
+function revealShare(scope,result){
+  if(!hasView(scope)||scope.page!=='shares')return false;
+  $('share-link').value=result.publicUrl;
+  $('share-issued').hidden=false;
+  return true;
+}
+function renderShares(scope,records){
+  const root=$('share-records');
+  root.replaceChildren();
+  if(!records.length){
+    root.append(text('p','暂无分享链接'));
+    return;
+  }
+  for(const record of records){
+    const article=document.createElement('article');
+    article.append(
+      text('h3',record.title+' · '+(shareStatusLabels[record.status]??record.status)),
+      text('p',labels[record.product]+' · 修订 '+record.revision+' · 浏览 '+record.viewCount),
+      text('p','能力：'+record.capabilities.map(capability=>shareCapabilityLabels[capability]??capability).join('、')),
+      text('small','创建：'+shareWhen(record.createdAt)+' · 过期：'+shareWhen(record.expiresAt)+' · 最近访问：'+shareWhen(record.lastViewedAt)),
+      text('code','Work '+record.workId+' · Space '+record.spaceId)
+    );
+    const form=document.createElement('form');
+    const titleLabel=text('label','标题'),titleInput=document.createElement('input');
+    titleInput.required=true;titleInput.maxLength=120;titleInput.value=record.title;
+    titleLabel.append(titleInput);
+    const expiryLabel=text('label','过期时间（留空为永久）'),expiryInput=document.createElement('input');
+    expiryInput.type='datetime-local';expiryInput.value=localInput(record.expiresAt);
+    expiryLabel.append(expiryInput);
+    const capabilities=document.createElement('fieldset'),legend=text('legend','分享能力'),capabilityBoxes=document.createElement('div');
+    for(const [capability,label] of Object.entries(shareCapabilityLabels)){
+      const choice=text('label',label),checkbox=document.createElement('input');
+      checkbox.type='checkbox';checkbox.value=capability;checkbox.checked=record.capabilities.includes(capability);
+      choice.prepend(checkbox);capabilityBoxes.append(choice);
+    }
+    capabilities.append(legend,capabilityBoxes);
+    const save=text('button','保存');
+    save.type='submit';
+    form.append(titleLabel,expiryLabel,capabilities,save);
+    form.onsubmit=event=>{
+      event.preventDefault();
+      const current=view;
+      void action(current,event.submitter,async()=>{
+        const selected=[...capabilityBoxes.querySelectorAll('input:checked')].map(input=>input.value);
+        await request(current,'/api/admin/shares/'+record.id,'PATCH',{
+          title:titleInput.value,
+          capabilities:selected,
+          expiresAt:expiryInput.value?new Date(expiryInput.value).toISOString():null
+        });
+        await refresh(current);
+      });
+    };
+    const actions=document.createElement('div');
+    actions.className='share-actions';
+    if(record.status==='revoked'){
+      actions.append(actionButton(scope,'恢复',async()=>{
+        await request(scope,'/api/admin/shares/'+record.id+'/restore','POST');
+        await refresh(scope);
+      }));
+    }else{
+      actions.append(actionButton(scope,'撤销',async()=>{
+        if(!confirm('撤销后公开访问立即失效。继续？'))return;
+        await request(scope,'/api/admin/shares/'+record.id+'/revoke','POST');
+        await refresh(scope);
+      }));
+      actions.append(actionButton(scope,'轮换链接',async()=>{
+        if(!confirm('轮换后旧链接立即失效，新链接只显示一次。继续？'))return;
+        const result=await request(scope,'/api/admin/shares/'+record.id+'/rotate','POST');
+        if(revealShare(scope,result))await refresh(scope);
+      }));
+    }
+    article.append(form,actions);
+    root.append(article);
+  }
+}
 function renderMonitor(scope,runtimes,stale=false){
   const cards=runtimes.filter(r=>scope.session.products.includes(r.product)).map(runtime=>{
     const article=document.createElement('article');
@@ -146,12 +235,14 @@ function renderMonitor(scope,runtimes,stale=false){
 }
 async function refresh(scope){
   if(!hasView(scope)||scope.page==='catalog')return;
+  const endpoint={keys:'/api/admin/keys',monitor:'/api/admin/monitor',shares:'/api/admin/shares'}[scope.page];
+  if(!endpoint)return;
   clearTimeout(scope.timer);
   const read=latestRead(scope,()=>hasView(scope));
   const monitoring=scope.page==='monitor';
   const signal=monitoring?AbortSignal.any([read.signal,AbortSignal.timeout(10000)]):read.signal;
   try{
-    const data=await request(scope,monitoring?'/api/admin/monitor':'/api/admin/keys','GET',undefined,signal);
+    const data=await request(scope,endpoint,'GET',undefined,signal);
     if(!read.active())return;
     if(monitoring){
       signal.throwIfAborted();
@@ -162,6 +253,9 @@ async function refresh(scope){
       $('monitor-sampled-at').textContent=sampledAt.toLocaleString();
       $('monitor-sample').hidden=false;
       $('monitor-status').textContent='';
+    }else if(scope.page==='shares'){
+      renderShares(scope,data);
+      $('status').textContent='';
     }else renderKeys(scope,data);
   }catch(error){
     if(!read.active())return;
@@ -183,8 +277,8 @@ async function route(){
   leaveView();
   $('status').textContent='';
   lastPath=location.pathname;
-  const page=lastPath==='/admin/monitor'?'monitor':lastPath==='/admin/default-layers'?'catalog':'keys';
-  const path={monitor:'/admin/monitor',catalog:'/admin/default-layers',keys:'/admin/keys'}[page];
+  const page=lastPath==='/admin/monitor'?'monitor':lastPath==='/admin/default-layers'?'catalog':lastPath==='/admin/shares'?'shares':'keys';
+  const path={monitor:'/admin/monitor',catalog:'/admin/default-layers',shares:'/admin/shares',keys:'/admin/keys'}[page];
   document.querySelectorAll('nav a').forEach(link=>{
     if(link.pathname===path)link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
@@ -195,6 +289,7 @@ async function route(){
   $('keys').hidden=page!=='keys';
   $('monitor').hidden=page!=='monitor';
   $('catalog').hidden=page!=='catalog';
+  $('shares').hidden=page!=='shares';
   $('login').hidden=true;
   $('signout').hidden=false;
   if(page==='catalog'){
@@ -202,6 +297,7 @@ async function route(){
     catch(error){if(hasView(scope))formError(error);}
   }else{
     if(page==='monitor')$('monitor-status').textContent='正在采样…';
+    if(page==='shares')$('status').textContent='正在加载分享链接…';
     await refresh(scope);
   }
 }
@@ -241,6 +337,19 @@ $('create').onsubmit=event=>{
 $('dismiss').onclick=hideIssued;
 $('signout').onclick=()=>{reset();$('status').textContent='';};
 $('refresh').onclick=()=>refresh(view);
+$('share-refresh').onclick=()=>refresh(view);
+$('share-dismiss').onclick=hideShareIssued;
+$('share-copy').onclick=async()=>{
+  const input=$('share-link');
+  if(!input.value)return;
+  try{
+    await navigator.clipboard.writeText(input.value);
+    $('status').textContent='已复制公开链接';
+  }catch{
+    input.select();
+    $('status').textContent='请手动复制已选中的链接';
+  }
+};
 document.querySelectorAll('nav a').forEach(link=>link.onclick=event=>{
   event.preventDefault();
   if(link.pathname===location.pathname||!editor.canLeave())return;

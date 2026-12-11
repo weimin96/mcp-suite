@@ -2,10 +2,12 @@ import {constants,closeSync,fstatSync,mkdirSync,openSync,readFileSync} from 'nod
 import {dirname,isAbsolute} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import type {ControlProduct,DefaultLayerTree,MapProduct,RuntimeHeartbeat} from '@mcp-suite/control-contracts';
+import type {ShareCreateRequest,ShareProduct,ShareUpdateRequest} from '@mcp-suite/share-contracts';
 import {CatalogRepository} from './default-layers.js';
 import {Fault,type Key} from './model.js';
 import {RegistryRepository} from './registry.js';
 import {RuntimeObservationRepository} from './runtime-observations.js';
+import {ShareRepository} from './shares.js';
 
 const APP_ID=0x4d435053; // MCPS. Do not initialize or migrate an unrelated SQLite database.
 export function sqlitePath(env:NodeJS.ProcessEnv):string {
@@ -37,9 +39,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5)) {
           this.checkState();
-          if(version===4)return;
+          if(version===5)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -50,7 +52,8 @@ export class Store {
         if(version<2)db.exec(readFileSync(new URL('../sql/002-default-layers.sql',import.meta.url),'utf8'));
         if(version<3)db.exec(readFileSync(new URL('../sql/003-spaces.sql',import.meta.url),'utf8'));
         if(version<4)db.exec(readFileSync(new URL('../sql/004-catalog-epoch.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=4');
+        if(version<5)db.exec(readFileSync(new URL('../sql/005-shares.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=5');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -108,4 +111,15 @@ export class Store {
     this.tx(()=>this.observations.record(product,heartbeat));
   }
   async monitor(configured:ReadonlySet<ControlProduct>){return this.observations.read(configured);}
+
+  private get shares(){return new ShareRepository(this.db);}
+  async listShares(){return this.tx(()=>this.shares.list(),true);}
+  async getShare(id:string){return this.tx(()=>this.shares.get(id),true);}
+  async createShare(input:ShareCreateRequest,publicBase:string){return this.write(()=>this.shares.create(input,publicBase));}
+  async updateShare(id:string,patch:ShareUpdateRequest){return this.write(()=>this.shares.update(id,patch));}
+  async revokeShare(id:string){return this.write(()=>this.shares.revoke(id));}
+  async restoreShare(id:string){return this.write(()=>this.shares.restore(id));}
+  async rotateShare(id:string){return this.write(()=>this.shares.rotate(id));}
+  async recordShareView(id:string){return this.tx(()=>this.shares.recordView(id));}
+  async resolveShareByToken(product:ShareProduct,token:string){return this.tx(()=>this.shares.resolveByToken(product,token));}
 }
