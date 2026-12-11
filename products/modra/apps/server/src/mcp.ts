@@ -9,6 +9,7 @@ import {
 } from '@modra/shared';
 import {commandSchema,objectSchema,towerFloorOverridesSchema,towerLayersSchema,towerSchema} from './domain.js';
 import type {ScopedModraService} from './worker-commands.js';
+import {modelExecute,modelExecuteInput} from './model-execute.js';
 import {instanceCommandsSchema} from './native-instances.js';
 import {comparisonInput,validateComparison} from './version-comparison.js';
 import type {RuntimeMonitor} from './monitor.js';
@@ -390,6 +391,9 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
     projectId,baseRevision:revision,groupId:z.string().uuid(),preview:z.boolean().default(true)
   },({projectId,baseRevision,groupId,preview})=>
     commandsResult(projectId,baseRevision,[{op:'group_remove',id:groupId}],preview));
+  tool('model_execute','按顺序执行 1–80 条 v1 建模命令，支持本次调用内的对象别名。默认预览，提交须显式指定 commit',{
+    projectId,baseRevision:revision,...modelExecuteInput
+  },({projectId,baseRevision,...input})=>modelExecute(service,projectId,baseRevision,input));
   tool('model_preview','预演一组建模命令，进行几何校验，不会保存修改',{
     projectId,baseRevision:revision,commands:z.array(commandSchema).min(1).max(80)
   },async({projectId,baseRevision,commands})=>{

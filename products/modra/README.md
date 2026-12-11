@@ -149,6 +149,7 @@ curl -X POST http://127.0.0.1:3211/api/admin/keys \
 | `model_brep_shell_topology` | 返回跨曲面的面/环/半边/共享边/顶点关联图及数值实体候选验证 |
 | `model_brep_shell_export` | 使用 Rust f64 共享边约束 NURBS 剖分（含凹形修剪与内孔）、内部自适应细分和独立质量门禁，返回 GLB/OBJ/STL 下载地址 |
 | `model_group_create` / `model_group_move` / `model_group_remove` | 分组、整体平移与解除分组 |
+| `model_execute` | 使用带局部别名的 JSON 命令批量建模，默认预览，可显式提交 |
 | `model_preview` | 批量建模预览（不落盘） |
 | `model_commit` | 将预览或命令原子提交到新版本 |
 | `model_export` | 导出当前模型；链接有版本守卫，编辑后下载返回 409 |
@@ -167,6 +168,28 @@ curl -X POST http://127.0.0.1:3211/api/admin/keys \
 模型预览仅保存在服务端内存 20 分钟；浏览器关掉不影响已提交项目和 MCP 使用。API 操作必须带项目当前版本，版本冲突返回 HTTP 409；MCP 返回明确工具错误。
 
 Web 编辑器的布尔操作遵循相同的预览与提交协议。取消预览不会修改项目；选中目标对象可移除布尔特征，原工具会重新作为普通实体显示。
+
+### 批量建模 `model_execute`
+
+传入项目 `projectId`、当前版本 `baseRevision` 及 1–80 条按顺序执行的 `commands`。例如，在已有立方体上切孔：
+
+```json
+{
+  "projectId": "00000000-0000-4000-8000-000000000001",
+  "baseRevision": 1,
+  "commands": [
+    {"op": "add", "kind": "cylinder", "alias": "cutter", "params": {"radius": 7, "height": 60}, "position": [4, 20, 0]},
+    {"op": "update", "id": {"alias": "cutter"}, "patch": {"name": "切孔工具"}},
+    {"op": "boolean", "targetId": "00000000-0000-4000-8000-000000000002", "toolId": {"alias": "cutter"}, "operation": "subtract"}
+  ]
+}
+```
+
+- `add` 使用该类型的默认参数。可传 `name`、`params` 和 `position`，其中 `params` 覆盖提供的字段。每条 `add` 都提供唯一 `alias`，由 1–32 个英文字母、数字或下划线组成，首字符不能为数字。
+- `update` 使用对象更新命令的 `patch`，其中 `params` 如有提供则为完整参数。用 `{"op":"remove","id":{"alias":"cutter"}}` 删除对象时仍受几何依赖限制。
+- `boolean` 支持 `subtract`、`union` 和 `intersect`。`update` 与 `remove` 的 `id`、`boolean` 的 `targetId` 与 `toolId` 可用项目对象 UUID 或本批次前面已创建的 `{"alias":"名称"}`。
+- 默认 `mode: "preview"` 并返回 `previewId`，可交给现有 `model_commit` 保存同一预览。调用时显式传 `mode: "commit"` 则整批保存为一个新版本并返回 `revision`。两种模式均返回别名映射 `aliases`、命令涉及的唯一对象 ID `changedIds`、新建布尔特征 ID `featureIds` 及几何质量摘要 `quality`。
+- 命令仅适用于 v1 主格式。未知或重复别名、版本冲突、非法命令及校验失败均会拒绝整批写入。
 
 ### 跨对象几何依赖
 

@@ -457,13 +457,13 @@ export class ModraService {
     if(this.previews.size>=32)throw new Error('待提交的预览数量已达上限');
     this.requireRevision(current.revision,revision);
     const candidate=applyCommands(current,commands);
-    const {mesh}=this.verify(candidate);
+    const {mesh,quality}=this.verify(candidate);
     const entry:Preview={
       id:crypto.randomUUID(),projectId:id,baseRevision:revision,
       candidate,mesh,createdAt:Date.now()
     };
     this.previews.set(entry.id,entry);
-    return {previewId:entry.id,baseRevision:revision,project:candidate,mesh};
+    return {previewId:entry.id,baseRevision:revision,project:candidate,mesh,quality};
   }
   commit(id:string,revision:number,source:string,options:{previewId?:string;commands?:unknown}){
     const current=this.writableLegacyHead(id);
