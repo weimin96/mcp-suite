@@ -15,7 +15,8 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@mcp-suite/control-contracts": "1.0.0"
+    "@mcp-suite/control-contracts": "1.0.0",
+    "@mcp-suite/share-contracts": "1.0.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
