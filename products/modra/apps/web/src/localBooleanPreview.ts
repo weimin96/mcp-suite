@@ -1,5 +1,6 @@
-import type {MeshResult,ModelCommand,ModelObject,Project} from '@modra/shared';
+import type {MeshResult,ModelCommand,Project} from '@modra/shared';
 import wasmUrl from 'virtual:modra-preview-wasm';
+import {planBooleanPreview} from './booleanPreviewPlan';
 
 type WorkerReply={id:number;ready?:boolean;response?:{version:number;mesh?:MeshResult;error?:unknown};error?:unknown};
 
@@ -18,18 +19,13 @@ export function warmLocalBooleanPreview(){
   void loadModule()?.catch(()=>{});
 }
 
-// Only the dialog's new-tool intent on a single standalone solid is projected.
-// Domain validation, feature state and the candidate project belong to the server.
+// The planner projects the full scene and rejects anything the portable
+// kernel cannot evaluate. Domain validation, feature state and the candidate
+// project belong to the server.
 export async function localBooleanPreview(project:Project,commands:ModelCommand[],signal:AbortSignal){
-  const [add,feature]=commands;
-  const [target]=project.objects;
-  if(!wasmUrl||project.objects.length!==1||!target.visible||target.modifiers?.length||
-    target.profileRef||target.pathRef||target.loftRefs?.length||project.brepShells?.length||
-    commands.length!==2||add.op!=='add'||feature.op!=='add_boolean'||
-    feature.targetId!==target.id||feature.toolId!==add.object.id||target.id===add.object.id)return;
-  const objects:ModelObject[]=[{...target,modifiers:[
-    {id:feature.featureId,toolId:feature.toolId,operation:feature.operation}
-  ]},add.object];
+  if(!wasmUrl)return;
+  const objects=planBooleanPreview(project,commands);
+  if(!objects||signal.aborted)return;
   const module=await loadModule();
   if(!module||signal.aborted)return;
   const worker=new Worker(new URL('../../../scripts/modra-wasm-worker.mjs',import.meta.url),{type:'module'});
