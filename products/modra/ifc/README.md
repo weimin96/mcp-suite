@@ -124,11 +124,13 @@ MODRA_IFC_TIMEOUT_MS=120000
 - 源字节和解析结果按 SHA-256 存放在项目目录的 `ifc/<digest>.ifc`、`ifc/<digest>.json`、`ifc/<digest>.meta.json`。已提交快照只保存参考模型元数据（ID、摘要、文件名、计数、包围盒等），不内嵌顶点或属性数组。
 - `model_ifc_reference_inspect` / `GET .../ifc-references/:referenceId` 分页返回空间层级、构件、属性集、类型对象和数量；`GET .../mesh.bin` 返回真实剖分网格；`GET .../source` 原样下载源字节。
 - 参考模型是只读叠加层，不是参数化对象：不会进入原生网格、对象选择、质量检查或 GLB/OBJ/STL/IFC 导出。删除或撤销参考模型会生成新的项目版本，历史版本和不可变源文件继续保留。
-- 目前只在 v1 项目中可用。包含参考模型的项目禁止切换为 v2 主格式和创建匿名分享，均返回明确错误而不是产生不完整结果。
+- v1/v2 主格式均支持参考模型。匿名分享暂不包含 IFC 参考附件，包含参考模型的项目禁止创建匿名分享，避免产生不完整结果。
 
 ## IFC 源语义编辑 CLI（v1）
 
 `ifc_editor.py` 使用同一隔离 Python 和真实 IfcOpenShell 对 IFC4 源 STEP 文件做有界、全有或全无的语义编辑。它只接受 stdin 上的 JSON envelope，不接受文件路径、命令或临时目录，不修改源字节，也不从名称、属性或类型参数生成几何。
+
+服务端通过 `apps/server/src/ifc-editor.ts` 的 `editIfcBytes(bytes, operations)` 调用该 CLI；操作类型来自 `@modra/shared` 的 `IfcEditOperation`。适配器复用 `ifc-process.ts` 的有界子进程边界，不从请求获取脚本路径、解释器或临时目录。
 
 ```sh
 "$MODRA_IFC_VALIDATION_PYTHON" products/modra/ifc/ifc_editor.py < request.json
@@ -260,15 +262,15 @@ MODRA_IFC_TIMEOUT_MS=120000
 
 达到上限返回 `rejected` / `limit_exceeded`、`request_too_large` 或 `source_too_large`。
 
-### 服务端版本化附件更新合同
+### 服务端版本化附件更新
 
-后续服务端接入时，编辑入口必须固定为仓库中的 `products/modra/ifc/ifc_editor.py`，解释器只能来自服务端配置（如 `MODRA_IFC_PYTHON`），请求中的任何名称、路径或命令都不参与进程启动。
+服务端适配器 `apps/server/src/ifc-editor.ts` 已实现该合同中的编辑与校验部分；版本化附件写入和 HTTP 路由由服务层接入。`editIfcBytes(bytes, operations)` 接受当前不可变附件的精确字节和 `@modra/shared` 中的类型化操作，经 `ifc-process.ts` 的同一有界子进程边界运行固定编辑器；解释器仍只来自服务端配置（如 `MODRA_IFC_PYTHON`），请求中的任何名称、路径或命令都不参与进程启动。
 
-1. 服务端从当前不可变 IFC 附件读取源字节，计算并核对 SHA-256；把源字节 Base64、该摘要和经过 DTO/Zod 校验的操作列表写入 envelope，通过有界 stdin 启动子进程，stdout 同样有界并设置超时。
+1. 适配器计算源字节 SHA-256，把源字节 Base64、该摘要、字节数和 1–64 项经过严格 Zod 校验的操作写入 envelope；未知字段、未知操作 kind、缺少属性集定位和非法类型名在启动进程前拒绝。
 2. 只接受 `format=modra-ifc-editor`、`version=1`、`ok=true`、`outcome=edited`；必须校验 `source.sha256` 等于当前附件摘要，并校验 `source.bytes`。失败响应不能写入附件。
-3. 解码 `edited.ifcBase64`，核对 `edited.sha256` 和 `edited.bytes`，再运行既有解析器做服务端侧复核；不得只信任子进程自报的 `preservation`。
-4. 编辑结果作为新的不可变附件按新摘要写入（旧源文件和历史版本继续保留），随后在同一个项目版本提交中更新附件引用。写文件、版本提交或校验任一步失败时保持原附件与版本不变，不产生部分更新。
-5. 编辑只改变源 IFC 语义，不进入 Modra 原生参数化对象、网格或导出链路；浏览器/MCP 只展示服务端返回的版本化附件元数据。
+3. 解码 `edited.ifcBase64`，核对 `edited.sha256`、`edited.bytes` 和 schema，再调用 `parseIfcBytes` 复解析实际编辑字节；同时核对操作顺序与目标、编辑构件集合和汇总计数。不得只信任子进程自报的 `preservation`。
+4. 版本化更新入口为 `PATCH /api/projects/:id/ifc-references/:referenceId`，JSON body 为 `{baseRevision, operations}`，成功返回 `{projectId, revision, reference}`；版本冲突返回 409，调用方重新读取权威 revision。编辑结果作为新的不可变附件按新摘要写入（旧源文件和历史版本继续保留），随后在同一个项目版本提交中更新附件引用。
+5. 浏览器在 IFC 参考面板中编辑 Name、Description、Tag 和该元素直接属性集中既有的标量 `IfcPropertySingleValue`。共享属性集、类型对象属性集、带单位或非标量属性不可编辑。编辑只改变源 IFC 语义，不进入 Modra 原生参数化对象、网格或导出链路。
 
 ## 测试
 
@@ -290,6 +292,14 @@ MODRA_IFC_VALIDATION_PYTHON="${MODRA_IFC_VALIDATION_PYTHON:-$HOME/Library/Caches
 cd products/modra/apps/server
 MODRA_IFC_PYTHON="${MODRA_IFC_PYTHON:-$HOME/Library/Caches/modra/ifc-validation/bin/python}" \
   node --import tsx --test src/ifc-import.test.ts
+```
+
+服务端编辑器适配器测试使用真实 `valid-IFC4.ifc` 和 `edit-rejections-IFC4.ifc` 验证 Name/Description/Tag、多个标量属性、源字节不变、空间与计数保持、Python 语义拒绝、严格请求、超时、不可用和篡改响应的摘要/字节校验：
+
+```sh
+cd products/modra/apps/server
+MODRA_IFC_PYTHON="${MODRA_IFC_PYTHON:-$HOME/Library/Caches/modra/ifc-validation/bin/python}" \
+  node --import tsx --test src/ifc-editor.test.ts
 ```
 
 fixtures 由 IfcOpenShell API 生成；重新生成：

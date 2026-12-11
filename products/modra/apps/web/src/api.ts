@@ -1,5 +1,5 @@
 import type {ControlProduct,RuntimeSummary} from '@mcp-suite/control-contracts';
-import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type IfcReferenceDetail,type IfcReferenceSummary,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary,type RevisionObjectComparison,type WorkbenchSnapshot} from '@modra/shared';
+import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type IfcEditOperation,type IfcEditResponse,type IfcReferenceDetail,type IfcReferenceSummary,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary,type RevisionObjectComparison,type WorkbenchSnapshot} from '@modra/shared';
 import {decodeExactCadView,exactCadStepFileName,type ExactCadFeaturePatch} from './exactCad';
 
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
@@ -136,6 +136,10 @@ export const api={
   ifcRemove:(id:string,baseRevision:number,referenceId:string)=>
     request<{projectId:string;revision:number;removed:true}>(
       `/api/projects/${id}/ifc-references/${referenceId}?revision=${baseRevision}`,{method:'DELETE'}),
+  ifcEdit:(id:string,referenceId:string,baseRevision:number,operations:IfcEditOperation[])=>
+    request<IfcEditResponse>(`/api/projects/${id}/ifc-references/${referenceId}`,{
+      method:'PATCH',body:JSON.stringify({baseRevision,operations})
+    }),
   createShare:(id:string,revision:number)=>post<ShareCreateResponse>(`/api/projects/${id}/share`,{revision}),
   get:(id:string)=>request<Project>(`/api/projects/${id}`),
   /** One revision-bound workbench read. The mesh is deferred to `mesh(id,revision)`. */

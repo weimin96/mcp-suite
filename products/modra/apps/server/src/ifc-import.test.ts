@@ -189,6 +189,17 @@ test('HTTP raw IFC upload commits a revision and round-trips exact source bytes'
     'POST',token,bytes);
   assert.equal(stale.status,409);
   assert.equal((await stale.json() as {code?:string}).code,'ifc_reference_duplicate');
+  const wallId=(await (await request(`/api/projects/${project.id}/ifc-references/${imported.reference.id}?revision=2`, 'GET',token)).json() as {elements:{items:Array<{globalId:string;ifcClass:string}>}}).elements.items.find(item=>item.ifcClass==='IfcWall')!.globalId;
+  const editPath=`/api/projects/${project.id}/ifc-references/${imported.reference.id}`;
+  const edit=await request(editPath,'PATCH',token,{baseRevision:2,operations:[{kind:'setElementAttribute',globalId:wallId,attribute:'Name',value:'HTTP edited wall'}]});
+  assert.equal(edit.status,200,await edit.clone().text());
+  const edited=await edit.json() as {revision:number;reference:{digest:string}};
+  assert.equal(edited.revision,3);
+  assert.notEqual(edited.reference.digest,imported.reference.digest);
+  const changed=await request(editPath+'/source?revision=3','GET',token);
+  assert.match(Buffer.from(await changed.arrayBuffer()).toString(),/HTTP edited wall/);
+  assert.equal((await request(editPath,'PATCH',token,{baseRevision:2,operations:[{kind:'setElementAttribute',globalId:wallId,attribute:'Name',value:'stale'}]})).status,409);
+
 });
 
 test('MCP IFC import and inspection use the scoped worker and preserve source bytes',{
@@ -227,6 +238,9 @@ test('MCP IFC import and inspection use the scoped worker and preserve source by
   assert.ok(!source.isError,JSON.stringify(source));
   const sourceValue=JSON.parse((source.content as {text:string}[])[0]!.text);
   assert.match(sourceValue.downloadPath,/revision=2$/);
+  const edited=await client.callTool({name:'model_ifc_reference_edit',arguments:{projectId:project.id,baseRevision:2,referenceId:importedValue.reference.id,operations:[{kind:'setElementAttribute',globalId:detail.elements.items.find((item:{ifcClass:string})=>item.ifcClass==='IfcWall').globalId,attribute:'Name',value:'MCP edited wall'}]}});
+  assert.ok(!edited.isError,JSON.stringify(edited));
+  assert.equal(JSON.parse((edited.content as {text:string}[])[0]!.text).revision,3);
   const scoped=await other.ifcReferenceDetail(project.id,importedValue.reference.id,2,0,10)
     .then(()=>'resolved',error=>String(error));
   assert.match(scoped,/项目不存在/);
@@ -241,4 +255,35 @@ test('IFC parsing cannot overwrite a competing project commit', {skip,timeout:12
   assert.equal(service.get(project.id).revision,saved.revision);
   assert.equal(service.get(project.id).name,'Competing edit');
   assert.equal(service.get(project.id).ifcReferences,undefined);
+});
+
+
+test('IFC semantic edits use immutable v1/v2 snapshots and native history',{skip,timeout:120_000},async t=>{
+  const root=rootFor(t), service=new ModraService(new ProjectRepository(root));
+  const project=service.createProject(crypto.randomUUID(),'IFC v2');
+  const original=readFileSync(fixture);
+  const imported=await service.ifcImport(project.id,1,'fixture.ifc',original);
+  const id=imported.reference.id;
+  const wall=service.ifcReferenceDetail(project.id,id,2,0,50).elements.items.find(item=>item.ifcClass==='IfcWall')!;
+  const branch=service.nativeCreate(project.id);
+  const head=service.activatePrimaryV2(project.id,2,branch.document.metadata.revision);
+  const beforeMesh=service.ifcReferenceMesh(project.id,id,head.revision);
+  const edited=await service.ifcEdit(project.id,head.revision,id,[{kind:'setElementAttribute',globalId:wall.globalId,attribute:'Name',value:'Native edited wall'}]);
+  assert.equal(edited.revision,head.revision+1);
+  assert.equal(edited.reference.id,id);
+  assert.notEqual(edited.reference.digest,imported.reference.digest);
+  assert.equal(service.ifcReferenceDetail(project.id,id,edited.revision,0,50).elements.items.find(item=>item.globalId===wall.globalId)?.name,'Native edited wall');
+  assert.equal(service.ifcReferenceMesh(project.id,id,edited.revision).triangles,beforeMesh.triangles);
+  assert.deepEqual(readFileSync(join(root,project.id,'ifc',imported.reference.digest+'.ifc')),original);
+  await assert.rejects(()=>service.ifcEdit(project.id,head.revision,id,[{kind:'setElementAttribute',globalId:wall.globalId,attribute:'Name',value:'stale'}]));
+  const undone=service.nativeTravel(project.id,edited.revision,'undo');
+  assert.equal(service.get(project.id).ifcReferences?.[0]?.digest,imported.reference.digest);
+  const redone=service.nativeTravel(project.id,undone.document.metadata.revision,'redo');
+  assert.equal(service.get(project.id).ifcReferences?.[0]?.digest,edited.reference.digest);
+  assert.equal(service.ifcReferenceSource(project.id,id,redone.document.metadata.revision).reference.digest,edited.reference.digest);
+  const restarted=new ModraService(new ProjectRepository(root));
+  assert.equal(restarted.get(project.id).ifcReferences?.[0]?.digest,edited.reference.digest);
+  const removed=restarted.ifcRemoveReference(project.id,redone.document.metadata.revision,id);
+  const reimport=await restarted.ifcImport(project.id,removed.revision,'fixture.ifc',original);
+  assert.equal(reimport.reference.digest,imported.reference.digest);
 });

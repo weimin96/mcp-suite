@@ -34,7 +34,8 @@ import {afterRevisionCommit,planRevisionTravel,type RevisionHistory} from './ver
 import {
   IfcImportError,parseIfcBytes,readIfcReferenceMesh,readIfcReferenceMeta,safeIfcFileName
 } from './ifc-import.js';
-import type {IfcReferenceDetail,IfcReferenceSummary} from '@modra/shared';
+import type {IfcReferenceDetail,IfcReferenceSummary,IfcEditOperation} from '@modra/shared';
+import {editIfcBytes} from './ifc-editor.js';
 
 import {compileModelCommands,modelDiff,modelExecuteSchema,summarizeQuality,type ModelExecuteInput} from './model-execute.js';
 
@@ -90,9 +91,6 @@ export class ModraService {
   }
   activatePrimaryV2(id:string,expectedLegacyRevision:number,expectedNativeRevision:number){
     const legacy=this.repo.get(id),branch=this.instanceRepo.read(id);
-    if(legacy.ifcReferences?.length)
-      throw new IfcImportError('ifc_reference_primary_v2',
-        '包含 IFC 参考模型的项目暂不支持切换为 v2 主格式；请先移除参考模型',409);
     if(legacy.revision!==expectedLegacyRevision||
       branch.document.metadata.revision!==expectedNativeRevision)
       throw new ConflictError(branch.document.metadata.revision);
@@ -885,11 +883,8 @@ export class ModraService {
    * digest, while the committed snapshot carries only immutable metadata. */
   private ifcReferenceProject(id:string,revision?:number){
     const head=this.activeHead(id);
-    if(head.format!=='v1')
-      throw new IfcImportError('ifc_reference_unsupported_format',
-        '该项目使用 v2 主格式，IFC 参考模型只读视图不可用；请回滚为 v1 后查看',409);
     this.requireRevision(head.revision,revision);
-    return head.project;
+    return head.format==='v2'?this.nativeAsProject(head.branch):head.project;
   }
   private findIfcReference(project:Project,referenceId:string){
     const reference=project.ifcReferences?.find(item=>item.id===referenceId);
@@ -920,47 +915,69 @@ export class ModraService {
     return {reference,revision:project.revision,
       buffer:this.repo.readIfcReferenceSource(id,reference.digest,reference.byteLength)};
   }
+  private ifcWriteHead(id:string,revision:number,format?:'v1'|'v2'){
+    const head=this.activeHead(id);
+    if(format!==undefined&&head.format!==format)throw new ConflictError(head.revision);
+    this.requireRevision(head.revision,revision);
+    return head;
+  }
+  private persistIfcReferences(id:string,head:ReturnType<ModraService['activeHead']>,
+    references:IfcReferenceSummary[],source:string){
+    if(head.format==='v2'){
+      const candidate=structuredClone(head.branch);
+      if(references.length)candidate.document.metadata.ifcReferences=references;
+      else delete candidate.document.metadata.ifcReferences;
+      return this.publishNative(id,'v2',head.revision,candidate,source).document.metadata.revision;
+    }
+    const candidate:Project={...head.project,revision:head.revision+1,
+      updatedAt:new Date().toISOString(),...afterRevisionCommit(head.project,head.revision)};
+    if(references.length)candidate.ifcReferences=references;
+    else delete candidate.ifcReferences;
+    return this.publishLegacy(candidate,source).revision;
+  }
   async ifcImport(id:string,baseRevision:number,fileName:string|undefined,bytes:Uint8Array){
     if(!(bytes instanceof Uint8Array))throw new IfcImportError('ifc_import_invalid_body',
       'IFC 导入需要原始文件字节',400);
-    const before=this.writableLegacyHead(id);
-    this.requireRevision(before.revision,baseRevision);
+    const before=this.ifcWriteHead(id,baseRevision);
     const parsed=await parseIfcBytes(bytes);
-    // Parsing yields to the event loop. Recheck authority and revision before
-    // writing any attachment or candidate snapshot.
-    const current=this.writableLegacyHead(id);
-    this.requireRevision(current.revision,baseRevision);
+    const head=this.ifcWriteHead(id,baseRevision,before.format);
+    const references=(head.format==='v2'?head.branch.document.metadata:head.project).ifcReferences??[];
     const digest=parsed.summary.digest;
-    const references=current.ifcReferences??[];
     if(references.some(item=>item.digest===digest))
       throw new IfcImportError('ifc_reference_duplicate','该 IFC 文件内容已附加为参考模型',409);
     if(references.length>=16)
       throw new IfcImportError('ifc_reference_limit','每个项目最多附加 16 个 IFC 参考模型',409);
-    const reference:IfcReferenceSummary={
-      id:crypto.randomUUID(),fileName:safeIfcFileName(fileName,digest),
-      importedAt:new Date().toISOString(),...parsed.summary
-    };
-    // The immutable content record must be durable before the snapshot that
-    // refers to it becomes visible.
+    const reference:IfcReferenceSummary={id:crypto.randomUUID(),fileName:safeIfcFileName(fileName,digest),
+      importedAt:new Date().toISOString(),...parsed.summary};
     this.repo.saveIfcReference(id,digest,Buffer.from(bytes),parsed.document,parsed.metaDocument);
-    const candidate:Project={...current,ifcReferences:[...references,reference],
-      revision:current.revision+1,updatedAt:new Date().toISOString(),
-      ...afterRevisionCommit(current,current.revision)};
-    const saved=this.publishLegacy(candidate,'ifc-import');
-    return {projectId:id,revision:saved.revision,reference};
+    const revision=this.persistIfcReferences(id,head,[...references,reference],'ifc-import');
+    return {projectId:id,revision,reference};
+  }
+  async ifcEdit(id:string,baseRevision:number,referenceId:string,operations:IfcEditOperation[]){
+    const before=this.ifcWriteHead(id,baseRevision);
+    const original=this.findIfcReference(this.ifcReferenceProject(id,baseRevision),referenceId);
+    const source=this.repo.readIfcReferenceSource(id,original.digest,original.byteLength);
+    const {bytes,parsed}=await editIfcBytes(source,operations);
+    const head=this.ifcWriteHead(id,baseRevision,before.format);
+    const references=(head.format==='v2'?head.branch.document.metadata:head.project).ifcReferences??[];
+    if(references.find(item=>item.id===referenceId)?.digest!==original.digest)
+      throw new ConflictError(head.revision);
+    const digest=parsed.summary.digest;
+    if(references.some(item=>item.id!==referenceId&&item.digest===digest))
+      throw new IfcImportError('ifc_reference_duplicate','编辑结果与另一参考模型内容重复',409);
+    const reference:IfcReferenceSummary={...original,...parsed.summary};
+    this.repo.saveIfcReference(id,digest,Buffer.from(bytes),parsed.document,parsed.metaDocument);
+    const revision=this.persistIfcReferences(id,head,references.map(item=>
+      item.id===referenceId?reference:item),'ifc-reference-edit');
+    return {projectId:id,revision,reference};
   }
   ifcRemoveReference(id:string,baseRevision:number,referenceId:string){
-    const current=this.writableLegacyHead(id);
-    this.requireRevision(current.revision,baseRevision);
-    const references=current.ifcReferences??[];
+    const head=this.ifcWriteHead(id,baseRevision);
+    const references=(head.format==='v2'?head.branch.document.metadata:head.project).ifcReferences??[];
     if(!references.some(item=>item.id===referenceId))throw new Error('IFC 参考模型不存在');
-    const remaining=references.filter(item=>item.id!==referenceId);
-    const candidate:Project={...current,revision:current.revision+1,
-      updatedAt:new Date().toISOString(),...afterRevisionCommit(current,current.revision)};
-    if(remaining.length)candidate.ifcReferences=remaining;
-    else delete candidate.ifcReferences;
-    const saved=this.publishLegacy(candidate,'ifc-reference-remove');
-    return {projectId:id,revision:saved.revision,removed:true};
+    const revision=this.persistIfcReferences(id,head,references.filter(item=>item.id!==referenceId),
+      'ifc-reference-remove');
+    return {projectId:id,revision,removed:true};
   }
   migrateRevisionV2(id:string,revision:number){
     return this.repo.migrateVersionV2(id,revision);

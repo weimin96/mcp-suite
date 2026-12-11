@@ -1,3 +1,4 @@
+import {operationsSchema} from './ifc-editor.js';
 import {artifactOptions,artifactTypes,headSource,snapshotDigest} from './artifact-contract.js';
 import {GeometryUnavailableError} from './geometry-capability.js';
 import {IfcImportError,IFC_IMPORT_MAX_BYTES} from './ifc-import.js';
@@ -337,6 +338,10 @@ app.get('/api/projects/:id/ifc-references/:referenceId/source',modelRoute(async(
     'Content-Disposition':`attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(result.reference.fileName)}`});
   res.send(result.buffer);
 }));
+app.patch('/api/projects/:id/ifc-references/:referenceId',modelRoute(async(service,req,res)=>
+  res.set('Cache-Control','no-store').json(await service.ifcEdit(projectId(req),
+    revisionSchema.parse(req.body.baseRevision),z.string().uuid().parse(req.params.referenceId),
+    operationsSchema.parse(req.body.operations)))));
 app.delete('/api/projects/:id/ifc-references/:referenceId',modelRoute(async(service,req,res)=>
   res.json(await service.ifcRemoveReference(projectId(req),
     revisionSchema.parse(z.coerce.number().parse(req.query.revision)),

@@ -1,9 +1,7 @@
 import {createHash} from 'node:crypto';
-import {spawn} from 'node:child_process';
-import {existsSync} from 'node:fs';
-import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {z} from 'zod';
+import {configuredIfcPython,IfcProcessError,runIfcProcess} from './ifc-process.js';
 import type {
   IfcReferenceElement,IfcReferenceSpatial,IfcReferenceSummary,MeshResult,Vec3
 } from '@modra/shared';
@@ -15,11 +13,6 @@ export const IFC_IMPORT_MAX_BYTES=32*1024*1024;
 /** The MCP request body is JSON, so its inline Base64 payload has a smaller
  * explicit limit than the raw HTTP upload route. */
 export const IFC_MCP_BASE64_MAX=1_500_000;
-const MAX_OUTPUT_BYTES=64*1024*1024;
-const MAX_STDERR_BYTES=64*1024;
-const MIN_TIMEOUT_MS=100;
-const MAX_TIMEOUT_MS=600_000;
-const DEFAULT_TIMEOUT_MS=120_000;
 const MAX_ELEMENTS=2_000;
 const MAX_SPATIAL_NODES=2_000;
 const MAX_VERTICES=500_000;
@@ -192,32 +185,6 @@ export type ParsedIfcReference={
   metaDocument:string;
 };
 
-function unavailable(message='IFC 导入不可用：未配置 MODRA_IFC_PYTHON 或解析环境无效'):IfcImportError{
-  return new IfcImportError('ifc_import_unavailable',message,503);
-}
-function configuredPython():string{
-  const value=process.env.MODRA_IFC_PYTHON;
-  if(!value||!value.trim()){
-    throw unavailable('IFC 导入不可用：未配置 MODRA_IFC_PYTHON');
-  }
-  if(!value.startsWith('/')){
-    throw unavailable('IFC 导入不可用：MODRA_IFC_PYTHON 必须是绝对路径');
-  }
-  if(!existsSync(value)){
-    throw unavailable('IFC 导入不可用：MODRA_IFC_PYTHON 指向的解释器不存在');
-  }
-  return value;
-}
-function configuredTimeout():number{
-  const raw=process.env.MODRA_IFC_TIMEOUT_MS;
-  if(raw===undefined||raw==='')return DEFAULT_TIMEOUT_MS;
-  const value=Number(raw);
-  if(!Number.isInteger(value)||value<MIN_TIMEOUT_MS||value>MAX_TIMEOUT_MS){
-    throw new IfcImportError('ifc_import_config_invalid',
-      `MODRA_IFC_TIMEOUT_MS 必须是 ${MIN_TIMEOUT_MS}–${MAX_TIMEOUT_MS} 之间的整数`,503);
-  }
-  return value;
-}
 function invalidResult(message:string):IfcImportError{
   return new IfcImportError('ifc_import_invalid_result',message,502);
 }
@@ -249,80 +216,27 @@ function failureMessage(code:string,fallback:string):string{
   };
   return messages[code]??fallback;
 }
+const parserProcessCodes:Record<string,string>={
+  ifc_process_unavailable:'ifc_import_unavailable',
+  ifc_process_timeout:'ifc_import_timeout',
+  ifc_process_output_limit:'ifc_import_output_limit',
+  ifc_process_config_invalid:'ifc_import_config_invalid'
+};
+function fromProcessError(error:IfcProcessError):IfcImportError{
+  return new IfcImportError(parserProcessCodes[error.code]??'ifc_import_unavailable',
+    error.message,error.status);
+}
 
-/** Run the trusted parser in a bounded child process. It receives bytes on
- * stdin only: no request-controlled path, shell or temporary file is used. */
-function runParser(python:string,input:Uint8Array):Promise<Buffer>{
-  if(!existsSync(IFC_PARSER_PATH)){
-    return Promise.reject(unavailable('IFC 导入不可用：解析脚本不存在'));
+/** Run the trusted parser in the shared bounded child-process boundary. It
+ * receives bytes on stdin only: no request-controlled path, shell or
+ * temporary file is used. */
+async function runParser(python:string,input:Uint8Array):Promise<Buffer>{
+  try{
+    return await runIfcProcess(python,IFC_PARSER_PATH,input);
+  }catch(error){
+    if(error instanceof IfcProcessError)throw fromProcessError(error);
+    throw error;
   }
-  const timeout=configuredTimeout();
-  return new Promise((resolve,reject)=>{
-    let settled=false;
-    const finish=(error?:Error,output?:Buffer)=>{
-      if(settled)return;
-      settled=true;
-      clearTimeout(timer);
-      if(error)reject(error);else resolve(output??Buffer.alloc(0));
-    };
-    const child=spawn(python,[IFC_PARSER_PATH],{
-      shell:false,
-      // A separate process group lets the timeout kill the interpreter and
-      // any child workers it started, instead of only the wrapper process.
-      detached:process.platform!=='win32',
-      cwd:dirname(IFC_PARSER_PATH),
-      env:{
-        PATH:process.env.PATH??'',
-        PYTHONIOENCODING:'utf-8',
-        PYTHONDONTWRITEBYTECODE:'1',
-        PYTHONNOUSERSITE:'1',
-        LANG:'C.UTF-8'
-      },
-      stdio:['pipe','pipe','pipe']
-    });
-    const chunks:Buffer[]=[];
-    let outputBytes=0;
-    let stderrBytes=0;
-    const stderr:Buffer[]=[];
-    let failure:IfcImportError|undefined;
-    const fail=(error:IfcImportError)=>{
-      if(failure||settled)return;
-      failure=error;
-      try{
-        if(process.platform!=='win32'&&child.pid)process.kill(-child.pid,'SIGKILL');
-        else child.kill('SIGKILL');
-      }catch{/* The process may already have exited. */}
-      child.stdout.destroy();child.stderr.destroy();child.stdin.destroy();
-      child.unref();
-      finish(error);
-    };
-    const timer=setTimeout(()=>fail(new IfcImportError('ifc_import_timeout',
-      `IFC 解析超时（${Math.round(timeout/1000)} 秒）`,504)),timeout);
-    child.stdout.on('data',(chunk:Buffer)=>{
-      outputBytes+=chunk.length;
-      if(outputBytes>MAX_OUTPUT_BYTES){
-        fail(new IfcImportError('ifc_import_output_limit',
-          `IFC 解析输出超过 ${MAX_OUTPUT_BYTES/1024/1024} MiB 上限`,502));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    child.stderr.on('data',(chunk:Buffer)=>{
-      if(stderrBytes>=MAX_STDERR_BYTES)return;
-      stderrBytes+=chunk.length;
-      stderr.push(chunk.subarray(0,MAX_STDERR_BYTES));
-    });
-    child.on('error',()=>finish(unavailable('IFC 导入不可用：无法启动解析进程')));
-    child.stdin.on('error',()=>{/* A parsing failure is reported through exit/stdout. */});
-    child.on('close',(code)=>{
-      if(failure){finish(failure);return;}
-      if(stderr.length&&code!==0)console.error('IFC parser stderr:',Buffer.concat(stderr).toString('utf8').slice(0,2_000));
-      const output=Buffer.concat(chunks);
-      if(!output.length)finish(invalidResult('IFC 解析进程没有返回结果'));
-      else finish(undefined,output);
-    });
-    child.stdin.end(Buffer.from(input));
-  });
 }
 
 function invalid(message:string):never{
@@ -440,7 +354,12 @@ export async function parseIfcBytes(bytes:Uint8Array):Promise<ParsedIfcReference
   if(bytes.length>IFC_IMPORT_MAX_BYTES)
     throw new IfcImportError('input_too_large',
       `IFC 文件超过 ${IFC_IMPORT_MAX_BYTES/1024/1024} MiB 上限`,413);
-  const python=configuredPython();
+  let python:string;
+  try{python=configuredIfcPython();}
+  catch(error){
+    if(error instanceof IfcProcessError)throw fromProcessError(error);
+    throw error;
+  }
   const output=await runParser(python,bytes);
   const failure=decodeFailure(output);
   if(failure){

@@ -1,12 +1,14 @@
 import {useEffect,useState} from 'react';
 import {Download,FileBox,FolderOpen,Trash2} from 'lucide-react';
 import type {
-  IfcReferenceDetail,IfcReferenceElement,IfcReferencePropertySet,IfcReferenceQuantitySet,
-  IfcReferenceSummary,IfcReferenceTypeObject
+  IfcEditOperation,IfcEditResponse,IfcReferenceDetail,IfcReferenceElement,IfcReferenceProperty,
+  IfcReferencePropertySet,IfcReferenceQuantitySet,IfcReferenceSummary,IfcReferenceTypeObject
 } from '@modra/shared';
 import {api} from './api';
 
 const pageSize=50;
+const fieldInputStyle={width:'100%',boxSizing:'border-box' as const,background:'#172431',
+  border:'1px solid #3d5063',borderRadius:4,color:'#dce8f4',fontSize:12,padding:'4px 6px'};
 function formatValue(value:unknown):string{
   if(value===null||value===undefined)return '—';
   if(typeof value==='string')return value;
@@ -20,9 +22,42 @@ function AttributeRow({name,value}:{name:string;value:string}){
     <span style={{color:'#dce8f4',textAlign:'right',overflowWrap:'anywhere'}}>{value}</span>
   </div>;
 }
-function PropertySets({sets,quantities,typeObject}:{
+function propertyKey(setGlobalId:string,name:string,index:number){
+  return `${setGlobalId}\u0000${name}\u0000${index}`;
+}
+function editableProperty(property:IfcReferenceProperty){
+  return property.ifcClass==='IfcPropertySingleValue'&&Boolean(property.valueType)&&
+    !property.unit&&property.valueStatus!=='unsupported'&&
+    (typeof property.value==='string'||typeof property.value==='number'||
+      typeof property.value==='boolean');
+}
+type EditableProperty={key:string;set:IfcReferencePropertySet;property:IfcReferenceProperty};
+type PropertyEditor={
+  disabled:boolean;values:Record<string,string>;
+  onChange:(key:string,value:string)=>void;
+};
+function EditablePropertyRow({property,value,disabled,onChange}:{
+  property:IfcReferenceProperty;value:string;disabled:boolean;
+  onChange:(value:string)=>void;
+}){
+  const numeric=typeof property.value==='number';
+  const common={disabled,'aria-label':property.name,style:fieldInputStyle};
+  return <label style={{display:'grid',gridTemplateColumns:'minmax(0,1fr) 130px',gap:8,
+    alignItems:'center',padding:'4px 0',fontSize:12,color:'#9db1c5'}}>
+    <span style={{overflowWrap:'anywhere'}}>{property.name}
+      <span style={{color:'#72879d'}}> · {property.valueType}</span></span>
+    {typeof property.value==='boolean'
+      ?<select {...common} value={value}
+        onChange={event=>onChange(event.currentTarget.value)}>
+        <option value="true">true</option><option value="false">false</option>
+      </select>
+      :<input {...common} type={numeric?'number':'text'} step={numeric?'any':undefined}
+        value={value} onChange={event=>onChange(event.currentTarget.value)}/>}
+  </label>;
+}
+function PropertySets({sets,quantities,typeObject,editor}:{
   sets:IfcReferencePropertySet[];quantities:IfcReferenceQuantitySet[];
-  typeObject:IfcReferenceTypeObject|null;
+  typeObject:IfcReferenceTypeObject|null;editor?:PropertyEditor;
 }){
   const empty=!sets.length&&!quantities.length&&!typeObject;
   if(empty)return <div style={{fontSize:12,color:'#71869b',padding:'6px 0'}}>无属性集</div>;
@@ -31,9 +66,16 @@ function PropertySets({sets,quantities,typeObject}:{
       <summary style={{cursor:'pointer',fontSize:12,color:'#c5d6e7'}}>
         {set.name??set.ifcClass} <span style={{color:'#72879d'}}>({set.properties.length})</span>
       </summary>
-      {set.properties.map((property,propertyIndex)=><AttributeRow key={property.name+propertyIndex}
-        name={`${property.name}${property.valueType?` · ${property.valueType}`:''}`}
-        value={`${formatValue(property.value)}${property.valueStatus==='unsupported'?' · 不支持':''}`}/>)}
+      {set.properties.map((property,propertyIndex)=>{
+        const key=propertyKey(set.globalId,property.name,propertyIndex);
+        if(editor&&editableProperty(property))
+          return <EditablePropertyRow key={key} property={property}
+            value={editor.values[key]??''} disabled={editor.disabled}
+            onChange={value=>editor.onChange(key,value)}/>;
+        return <AttributeRow key={property.name+propertyIndex}
+          name={`${property.name}${property.valueType?` · ${property.valueType}`:''}`}
+          value={`${formatValue(property.value)}${property.valueStatus==='unsupported'?' · 不支持':''}`}/>;
+      })}
     </details>)}
     {quantities.map((set,index)=><details key={set.globalId+index} style={{padding:'4px 0'}}>
       <summary style={{cursor:'pointer',fontSize:12,color:'#c5d6e7'}}>
@@ -51,7 +93,73 @@ function PropertySets({sets,quantities,typeObject}:{
     </details>}
   </>;
 }
-function ElementRow({element}:{element:IfcReferenceElement}){
+function ElementRow({element,disabled,onEdit}:{
+  element:IfcReferenceElement;disabled:boolean;
+  onEdit:(operations:IfcEditOperation[])=>Promise<IfcEditResponse>;
+}){
+  const [editing,setEditing]=useState(false);
+  const [attributes,setAttributes]=useState({Name:'',Description:'',Tag:''});
+  const [values,setValues]=useState<Record<string,string>>({});
+  const [saving,setSaving]=useState(false);
+  const [editError,setEditError]=useState('');
+  const fields:EditableProperty[]=element.propertySets.flatMap(set=>
+    set.properties.flatMap((property,index)=>editableProperty(property)
+      ?[{key:propertyKey(set.globalId,property.name,index),set,property}]:[]));
+  const beginEdit=()=>{
+    setAttributes({
+      Name:element.name??'',Description:element.description??'',Tag:element.tag??''
+    });
+    setValues(Object.fromEntries(fields.map(field=>[field.key,String(field.property.value)])));
+    setEditError('');setEditing(true);
+  };
+  const buildOperations=():{operations:IfcEditOperation[];error?:string}=>{
+    const operations:IfcEditOperation[]=[];
+    const attribute=(name:'Name'|'Description'|'Tag',value:string)=>{
+      const next=value===''?null:value;
+      const previous=name==='Name'?element.name??null:name==='Description'?
+        element.description??null:element.tag??null;
+      if(next!==previous)
+        operations.push({kind:'setElementAttribute',globalId:element.globalId,
+          attribute:name,value:next});
+    };
+    attribute('Name',attributes.Name);
+    attribute('Description',attributes.Description);
+    attribute('Tag',attributes.Tag);
+    for(const field of fields){
+      const draft=values[field.key]??String(field.property.value);
+      const previous=field.property.value;
+      let next:string|number|boolean;
+      if(typeof previous==='number'){
+        next=Number(draft);
+        if(!draft.trim()||!Number.isFinite(next)||(field.property.valueType==='IfcInteger'&&!Number.isInteger(next)))
+          return {operations:[],error:`${field.property.name} 需要有效数值`};
+      }else if(typeof previous==='boolean'){
+        if(draft!=='true'&&draft!=='false')
+          return {operations:[],error:`${field.property.name} 需要 true 或 false`};
+        next=draft==='true';
+      }else next=draft;
+      if(next!==previous)
+        operations.push({kind:'setElementProperty',globalId:element.globalId,
+          propertySetGlobalId:field.set.globalId,property:field.property.name,
+          valueType:field.property.valueType!,value:next});
+    }
+    return {operations};
+  };
+  const {operations,error}=buildOperations();
+  const save=async()=>{
+    if(disabled||saving)return;
+    if(error){setEditError(error);return;}
+    if(!operations.length){setEditing(false);return;}
+    setSaving(true);setEditError('');
+    try{
+      await onEdit(operations);
+      setEditing(false);
+    }catch(reason){
+      setEditError((reason as Error).message);
+    }finally{
+      setSaving(false);
+    }
+  };
   return <details style={{borderBottom:'1px solid #2d3948',padding:'7px 0'}}>
     <summary style={{cursor:'pointer',fontSize:12,color:'#d7e4f1',overflowWrap:'anywhere'}}>
       {element.name??'未命名构件'} <span style={{color:'#7b91a7'}}>· {element.ifcClass}</span>
@@ -62,14 +170,39 @@ function ElementRow({element}:{element:IfcReferenceElement}){
       {element.containerGlobalId&&<div>空间容器：{element.containerGlobalId}</div>}
       {element.spatialPath.length>0&&<div>空间路径：{element.spatialPath.join(' / ')}</div>}
     </div>
+    {editing&&<div style={{padding:'2px 0 6px'}}>
+      {(['Name','Description','Tag'] as const).map(attribute=>
+        <label key={attribute} style={{display:'grid',gridTemplateColumns:'90px minmax(0,1fr)',
+          gap:8,alignItems:'center',padding:'4px 0',fontSize:12,color:'#9db1c5'}}>
+          <span>{attribute}</span>
+          <input aria-label={attribute} value={attributes[attribute]} disabled={disabled||saving}
+            style={fieldInputStyle} onChange={event=>{const value=event.currentTarget.value;
+              setAttributes(previous=>({...previous,[attribute]:value}));}}/>
+        </label>)}
+    </div>}
     <PropertySets sets={element.propertySets} quantities={element.quantities}
-      typeObject={element.typeObject}/>
+      typeObject={element.typeObject}
+      editor={editing?{disabled:disabled||saving,values,
+        onChange:(key,value)=>setValues(previous=>({...previous,[key]:value}))}:undefined}/>
+    {editing?<div style={{display:'flex',alignItems:'center',gap:8,paddingTop:6}}>
+      {(editError||error)&&<span role="alert" style={{fontSize:12,color:'#e3a5ad',flex:1}}>
+        {editError||error}</span>}
+      <button type="button" className="property-add"
+        style={{width:'auto',marginTop:0,padding:'0 12px'}} disabled={disabled||saving||!operations.length}
+        onClick={()=>void save()}>{saving?'保存中…':'保存'}</button>
+      <button type="button" className="property-add"
+        style={{width:'auto',marginTop:0,padding:'0 12px'}} disabled={saving}
+        onClick={()=>{setEditing(false);setEditError('');}}>取消</button>
+    </div>:<button type="button" className="property-add"
+      style={{width:'auto',marginTop:6,padding:'0 12px'}} disabled={disabled}
+      onClick={beginEdit}>编辑</button>}
   </details>;
 }
 
-export function IfcReferencePanel({projectId,revision,reference,disabled,onRemove}:{
+export function IfcReferencePanel({projectId,revision,reference,disabled,onRemove,onEdit}:{
   projectId:string;revision:number;reference:IfcReferenceSummary;disabled:boolean;
   onRemove:(referenceId:string)=>void;
+  onEdit:(operations:IfcEditOperation[])=>Promise<IfcEditResponse>;
 }){
   const [detail,setDetail]=useState<IfcReferenceDetail|null>(null);
   const [offset,setOffset]=useState(0);
@@ -133,7 +266,8 @@ export function IfcReferencePanel({projectId,revision,reference,disabled,onRemov
         <div className="section-title">构件与属性<span>{total}</span></div>
         {error&&<div role="alert" style={{fontSize:12,color:'#e3a5ad',paddingBottom:8}}>{error}</div>}
         {loading&&!detail&&<div style={{fontSize:12,color:'#72879d'}}>正在读取构件…</div>}
-        {detail?.elements.items.map(element=><ElementRow key={element.globalId} element={element}/>)}
+        {detail?.elements.items.map(element=><ElementRow key={detail.revision+':'+element.globalId} element={element}
+          disabled={disabled||loading||detail.revision!==revision} onEdit={onEdit}/>)}
         {!loading&&detail&&detail.elements.items.length===0&&
           <div className="sidebar-empty">没有可显示的构件</div>}
         <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,

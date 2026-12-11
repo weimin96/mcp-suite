@@ -1,4 +1,4 @@
-import {lazy,Suspense,useCallback,useEffect,useRef,useState} from 'react';
+import {lazy,Suspense,useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import {Box,ChevronDown,ChevronUp,Copy,Download,Link2,Plus,RefreshCcw,RotateCcw,RotateCw,Trash2,Unlink,X} from 'lucide-react';
 import {asNativeStructuralCommand,createObject,placeNewObject,versionExportPath,
   type BooleanOperation,type GroupTransform,type InstanceBranch,type InstanceCommand,type MeshResult,
@@ -68,13 +68,17 @@ function VectorFields({title,prefix,value,revision,disabled,step,min,max,onChang
  * model. Both states use the same persistent branch and history.
  */
 export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
-  onBusyChange,onCommitted,presentation='modal'}:{
+  onBusyChange,onCommitted,referenceMeshes,referenceControls,referencePanel,externalBusy=false,presentation='modal'}:{
   projectId:string;onClose?:()=>void;onPrimaryChanged:(head:{format:'v1'|'v2';revision:number})=>void;
   onBusyChange?:(value:boolean)=>void;
   onCommitted?:(revision:number,name:string)=>void;
   /** A primary v2 project owns the workspace; legacy v1 projects can open
    * the exact same editor as a temporary branch dialog. */
   presentation?:'modal'|'workspace';
+  externalBusy?:boolean;
+  referenceMeshes?:Array<{id:string;name:string;mesh:MeshResult}>;
+  referenceControls?:ReactNode;
+  referencePanel?:ReactNode;
 }){
   const [branch,setBranch]=useState<InstanceBranch|null>(null);
   const [checked,setChecked]=useState(false);
@@ -93,7 +97,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   const [reading,setReading]=useState(true);
   const [readError,setReadError]=useState('');
   const [savedRevision,setSavedRevision]=useState<number|null>(null);
-  const busy=saving||reading||Boolean(readError);
+  const busy=externalBusy||saving||reading||Boolean(readError);
   const [error,setError]=useState('');
   const [mode,setMode]=useState<'translate'|'rotate'|'scale'|null>(null);
   const [fitToken,setFitToken]=useState(0);
@@ -228,7 +232,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   },[projectId,refresh]);
   const submit=async(action:()=>Promise<InstanceBranch|{format:'v1'|'v2';revision:number}>,
     plan?:NativeV2PreviewPlan)=>{
-    if(projectionPending.current)return false;
+    if(externalBusy||projectionPending.current)return false;
     // A second action can arrive before React commits the disabled controls.
     if(busyRef.current){
       setError('上一项编辑仍在保存，请完成后重试');
@@ -449,6 +453,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     </div>:
     <div className="native-body">
       <aside className="native-list">
+        {referenceControls}
         <div className="native-section-title">项目名称</div>
         <input className="native-project-name" aria-label="项目名称"
           key={branch.document.metadata.revision+'-'+branch.document.metadata.name}
@@ -528,7 +533,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
       <section className="native-view">
         <Suspense fallback={<div className="native-prompt">加载三维视口…</div>}>
           <Viewport mesh={displayMesh} ghostMesh={null} objects={displayObjects}
-            nativePlan={displayPlan}
+            nativePlan={displayPlan} referenceMeshes={referenceMeshes}
             selectedId={selectedId} selectedComponent={null} selectedFloor={null}
             mode={busy||(booleanSteps.length>0&&mode!=='translate')?null:mode}
             projectId={projectId+':native'} fitToken={fitToken}
@@ -548,7 +553,8 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
           <div className="preview-label">本地 WASM 预览 · 等待服务端确认</div>
         </div>}
       </section>
-      <aside className="native-properties">
+      {referencePanel&&<aside className="native-properties">{referencePanel}</aside>}
+      <aside className="native-properties" style={referencePanel?{display:'none'}:undefined}>
         <div className="native-section-title">{selectedGroup?'分组变换':'实例属性'}</div>
         {selectedGroup?<div className="native-edit">
           <strong className="native-group-heading">{selectedGroup.name}</strong>

@@ -7,7 +7,8 @@ import {
 import {
   cantonTowerDefaults,createObject,createTowerFromTemplate,placeNewObject,
   towerLayerDefaults,towerLayerKinds,towerLayerNames,towerTemplates,versionExportPath,
-  type FeatureGraph,type GeometryStatus,type MeshResult,type ModelCommand,type ModelObject,type PrimitiveKind,type Project,
+  type FeatureGraph,type GeometryStatus,type IfcEditOperation,type IfcEditResponse,
+  type MeshResult,type ModelCommand,type ModelObject,type PrimitiveKind,type Project,
   type TowerFloorOverride,type TowerLayerKind,type TowerLayerStyle,type TowerParams,type TowerTemplateId,
   type VersionSummary,type WorkbenchSnapshot
 } from '@modra/shared';
@@ -631,6 +632,7 @@ export function App(){
       const next={...current.current,revision,name};
       current.current=next;setProject(next);
     }
+    refreshProject(id,false,revision,true);
     void reloadList();
   };
   useEffect(()=>{
@@ -686,7 +688,7 @@ export function App(){
   // exact project revision. They are never merged into the native MeshResult,
   // so object selection, quality checks and exports keep their v1 semantics.
   useEffect(()=>{
-    if(!project||primaryFormat!=='v1'||!project.ifcReferences?.length){
+    if(!project||!project.ifcReferences?.length){
       setIfcMeshes([]);setIfcMeshError('');return;
     }
     const id=project.id,revision=project.revision,items=project.ifcReferences;
@@ -740,12 +742,12 @@ export function App(){
   },[refreshProject]);
   const importIfc=async(file:File)=>{
     const item=current.current;
-    if(!item||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return;
+    if(!item||writing.current||modelPending.current||pendingPreview||nativeBusy)return;
     if(file.size>32*1024*1024){setError('IFC 文件超过 32 MiB 上限');return;}
     writing.current=true;setIfcBusy(true);setBusy(true);setError('');
     try{
       const result=await api.ifcImport(item.id,item.revision,file.name,await file.arrayBuffer());
-      if(active.current!==item.id||primaryRef.current!=='v1')return;
+      if(active.current!==item.id)return;
       headRevision.current=Math.max(headRevision.current,result.revision);
       refreshProject(item.id,false,result.revision,true);
     }catch(error){
@@ -757,7 +759,7 @@ export function App(){
   };
   const removeIfcReference=async(referenceId:string)=>{
     const item=current.current;
-    if(!item||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return;
+    if(!item||writing.current||modelPending.current||pendingPreview||nativeBusy)return;
     if(!window.confirm('从当前项目移除该 IFC 参考模型？历史版本和原始文件仍会保留。'))return;
     writing.current=true;setIfcBusy(true);setBusy(true);setError('');
     try{
@@ -773,6 +775,25 @@ export function App(){
         refreshProject(item.id);
     }finally{writing.current=false;setIfcBusy(false);setBusy(false);}
   };
+  const editIfcReference=useCallback(async(referenceId:string,operations:IfcEditOperation[]):
+    Promise<IfcEditResponse>=>{
+    const item=current.current;
+    if(!item||writing.current||modelPending.current||pendingPreview||nativeBusy)
+      throw new Error('当前状态不允许编辑 IFC 参考模型');
+    writing.current=true;setIfcBusy(true);setBusy(true);
+    try{
+      const result=await api.ifcEdit(item.id,referenceId,item.revision,operations);
+      if(active.current===item.id){
+        headRevision.current=Math.max(headRevision.current,result.revision);
+        refreshProject(item.id,false,result.revision,true);
+      }
+      return result;
+    }catch(error){
+      if(active.current===item.id&&(error instanceof RevisionChangedError||
+        (error as Error).message.includes('版本')))refreshProject(item.id);
+      throw error;
+    }finally{writing.current=false;setIfcBusy(false);setBusy(false);}
+  },[pendingPreview,refreshProject,nativeBusy]);
   const command=useCallback(async(commands:ModelCommand[])=>{
     const item=current.current;
     if(!item||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return false;
@@ -930,6 +951,32 @@ export function App(){
     <button className="primary-button" type="submit">进入工作台</button>
   </form></div>;
 
+  const ifcReferenceControls=<div style={{padding:'0 9px 10px',borderBottom:'1px solid #334254',marginBottom:'9px'}}>
+            <div style={{display:'flex',alignItems:'center',gap:7,color:'#9bb1c6',fontSize:12}}>
+              <FileBox size={14}/><span>IFC 参考模型</span>
+              <span style={{marginLeft:'auto',color:'#7990a5'}}>{displayProject?.ifcReferences?.length??0}</span>
+              <button type="button" className="icon-button" title="导入 IFC4 参考模型"
+                aria-label="导入 IFC4 参考模型" disabled={(primaryFormat==='v1'?editDisabled:loading||busy||nativeBusy)||ifcBusy||Boolean(pendingPreview)}
+                onClick={()=>ifcInput.current?.click()}><Plus size={14}/></button>
+            </div>
+            {displayProject?.ifcReferences?.map(reference=>
+              <button type="button" key={reference.id} title={reference.fileName}
+                onClick={()=>{setIfcRefId(reference.id);if(window.innerWidth<=900)setInspectorOpen(true);}}
+                style={{display:'flex',alignItems:'center',gap:7,width:'100%',border:0,textAlign:'left',
+                  background:reference.id===ifcRefId?'#2a3f53':'transparent',borderRadius:6,cursor:'pointer',
+                  color:reference.id===ifcRefId?'#f2f8ff':'#b8cadb',fontSize:12,padding:'6px 4px'}}>
+                <FileBox size={13}/>
+                <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
+                  {reference.fileName}</span>
+                <span style={{marginLeft:'auto',color:'#7990a5'}}>{reference.counts.elements}</span>
+              </button>)}
+            <input ref={ifcInput} type="file" accept=".ifc,application/x-step" style={{display:'none'}}
+              onChange={event=>{
+                const file=event.currentTarget.files?.[0];
+                event.currentTarget.value='';
+                if(file)void importIfc(file);
+              }}/>
+          </div>;
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><div className="brand-symbol"><Box size={19} strokeWidth={2.1}/></div><span>Modra</span></div>
@@ -977,8 +1024,9 @@ export function App(){
               </div>}
             </div>
           </div>
+          <IconButton label="精确 CAD 特征" onClick={()=>setExactCadOpen(true)} disabled={loading||busy||nativeBusy||!project}><DraftingCompass size={17}/></IconButton>
           <IconButton label="分享当前版本" onClick={()=>setShareOpen(true)}
-            disabled={loading||!project||nativeBusy}>
+            disabled={loading||!project||nativeBusy||Boolean(project?.ifcReferences?.length)}>
             <Share2 size={18}/>
           </IconButton>
           <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}>
@@ -1096,7 +1144,7 @@ export function App(){
         else loadMesh(project.id,project.revision,openGeneration.current);
       }}>重试网格刷新</button>
     </div>}
-    {ifcMeshError&&primaryFormat==='v1'&&<div className="projection-status native-error" role="alert">
+    {ifcMeshError&&<div className="projection-status native-error" role="alert">
       <span>{ifcMeshError}</span>
       <button type="button" disabled={modelRead!==null} onClick={()=>{
         if(project)refreshProject(project.id,false,project.revision,true);
@@ -1116,6 +1164,12 @@ export function App(){
     </div>:primaryFormat==='v2'&&project?
       <NativeInstancesWorkbench key={project.id} projectId={project.id}
         presentation="workspace" onBusyChange={setNativeBusy}
+        externalBusy={busy} referenceMeshes={ifcMeshes} referenceControls={ifcReferenceControls}
+        referencePanel={selectedIfcReference?<><button type="button" onClick={()=>setIfcRefId(null)}>返回实例属性</button>
+          <IfcReferencePanel key={selectedIfcReference.id} projectId={project.id} revision={project.revision}
+            reference={selectedIfcReference} disabled={busy||nativeBusy||ifcBusy}
+            onRemove={referenceId=>void removeIfcReference(referenceId)}
+            onEdit={operations=>editIfcReference(selectedIfcReference.id,operations)}/></>:null}
         onCommitted={(revision,name)=>nativeCommitted(project.id,revision,name)}
         onPrimaryChanged={head=>primaryChanged(project.id,head)}/>:
     <div className="workspace">
@@ -1140,32 +1194,7 @@ export function App(){
           <button className={panel==='history'?'active':''} onClick={()=>setPanel('history')}><History size={16}/>历史</button>
         </div>
         {panel==='objects'?<div className="tree-content">
-          <div style={{padding:'0 9px 10px',borderBottom:'1px solid #334254',marginBottom:'9px'}}>
-            <div style={{display:'flex',alignItems:'center',gap:7,color:'#9bb1c6',fontSize:12}}>
-              <FileBox size={14}/><span>IFC 参考模型</span>
-              <span style={{marginLeft:'auto',color:'#7990a5'}}>{displayProject?.ifcReferences?.length??0}</span>
-              <button type="button" className="icon-button" title="导入 IFC4 参考模型"
-                aria-label="导入 IFC4 参考模型" disabled={editDisabled||ifcBusy||Boolean(pendingPreview)}
-                onClick={()=>ifcInput.current?.click()}><Plus size={14}/></button>
-            </div>
-            {displayProject?.ifcReferences?.map(reference=>
-              <button type="button" key={reference.id} title={reference.fileName}
-                onClick={()=>{setIfcRefId(reference.id);if(window.innerWidth<=900)setInspectorOpen(true);}}
-                style={{display:'flex',alignItems:'center',gap:7,width:'100%',border:0,textAlign:'left',
-                  background:reference.id===ifcRefId?'#2a3f53':'transparent',borderRadius:6,cursor:'pointer',
-                  color:reference.id===ifcRefId?'#f2f8ff':'#b8cadb',fontSize:12,padding:'6px 4px'}}>
-                <FileBox size={13}/>
-                <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
-                  {reference.fileName}</span>
-                <span style={{marginLeft:'auto',color:'#7990a5'}}>{reference.counts.elements}</span>
-              </button>)}
-            <input ref={ifcInput} type="file" accept=".ifc,application/x-step" style={{display:'none'}}
-              onChange={event=>{
-                const file=event.currentTarget.files?.[0];
-                event.currentTarget.value='';
-                if(file)void importIfc(file);
-              }}/>
-          </div>
+          {ifcReferenceControls}
           <div className="tree-heading"><span>场景集合</span>
             <button className="tree-group-action" type="button" disabled={editDisabled||Boolean(pendingPreview)}
               onClick={()=>setGroupOpen(true)}><Layers3 size={14}/>分组 ({displayProject?.groups?.length??0})</button>
@@ -1271,7 +1300,7 @@ export function App(){
         :<div className="history-content">
           {versions.map(v=><div className="version-row" key={v.revision}>
             <div className="version-number">v{v.revision}</div>
-            <div className="version-details"><strong>{v.source==='mcp'?'MCP 更新':v.source==='restore'?'版本恢复':v.source==='undo'?'撤销':v.source==='redo'?'重做':v.source==='create'?'项目创建':v.source==='ifc-import'?'IFC 参考导入':v.source==='ifc-reference-remove'?'IFC 参考移除':'手动编辑'}</strong>
+            <div className="version-details"><strong>{v.source==='mcp'?'MCP 更新':v.source==='restore'?'版本恢复':v.source==='undo'?'撤销':v.source==='redo'?'重做':v.source==='create'?'项目创建':v.source==='ifc-import'?'IFC 参考导入':v.source==='ifc-reference-remove'?'IFC 参考移除':v.source==='ifc-reference-edit'?'IFC 语义编辑':'手动编辑'}</strong>
               <span>{new Date(v.updatedAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} · {v.objectCount} 个对象</span>
             </div>
             {project&&<a className="icon-button" download title={`导出 v${v.revision} GLB`} aria-label={`导出 v${v.revision} GLB`}
@@ -1363,7 +1392,8 @@ export function App(){
           projectId={displayProject!.id} revision={project?.revision??0}
           reference={selectedIfcReference}
           disabled={editDisabled||Boolean(pendingPreview)||ifcBusy}
-          onRemove={referenceId=>void removeIfcReference(referenceId)}/>:
+          onRemove={referenceId=>void removeIfcReference(referenceId)}
+          onEdit={operations=>editIfcReference(selectedIfcReference.id,operations)}/>:
         <Inspector project={displayProject} object={selected} revision={project?.revision??0}
           selectedComponent={selectedComponent} selectedFloor={selectedFloor}
           disabled={editDisabled||Boolean(pendingPreview)}
@@ -1397,11 +1427,11 @@ export function App(){
       onSelectObject={id=>{chooseObject(id);setShellOpen(false);}}/>}
     {shareOpen&&project&&<ShareDialog projectId={project.id} revision={project.revision}
       onClose={()=>setShareOpen(false)}/>}
-    {exactCadOpen&&primaryFormat==='v1'&&project&&<ExactCadWorkbench key={project.id}
+    {exactCadOpen&&project&&<ExactCadWorkbench key={project.id}
       projectId={project.id} projectRevision={project.revision}
       onClose={()=>setExactCadOpen(false)}
       onRevisionChanged={revision=>{
-        if(active.current!==project.id||primaryRef.current!=='v1')return;
+        if(active.current!==project.id)return;
         headRevision.current=Math.max(headRevision.current,revision);
         refreshProject(project.id,false,revision,true);
       }}/>}

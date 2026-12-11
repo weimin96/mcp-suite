@@ -312,6 +312,32 @@ export type IfcReferenceDetail = {
   spatial:IfcReferenceSpatial;
   elements:{total:number;offset:number;items:IfcReferenceElement[]};
 };
+/** The only IFC element attributes exposed by the bounded editor. */
+export type IfcEditableElementAttribute = 'Name'|'Description'|'Tag';
+export type IfcEditScalarValue = string|number|boolean;
+/** Replace or clear one IfcRoot/IfcElement source attribute. */
+export type IfcSetElementAttributeOperation = {
+  kind:'setElementAttribute';
+  globalId:string;
+  attribute:IfcEditableElementAttribute;
+  value:string|null;
+};
+/** Replace the typed scalar nominal value of an existing
+ * IfcPropertySingleValue that is attached directly and only to the element. */
+export type IfcSetElementPropertyOperation = {
+  kind:'setElementProperty';
+  globalId:string;
+  propertySetGlobalId?:string;
+  propertySetName?:string;
+  property:string;
+  valueType:string;
+  value:IfcEditScalarValue;
+};
+export type IfcEditOperation = IfcSetElementAttributeOperation|IfcSetElementPropertyOperation;
+export type IfcEditRequest = {baseRevision:number;operations:IfcEditOperation[]};
+export type IfcEditResponse = {
+  projectId:string;revision:number;reference:IfcReferenceSummary;
+};
 /** One exact output measured by a real OCCT replay. It is deliberately not a
  * render mesh: the normal parametric scene is a separate representation. */
 export type ExactCadOutputMetadata = {

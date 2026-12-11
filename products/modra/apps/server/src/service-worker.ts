@@ -1,5 +1,6 @@
 import {ExactCadError} from './exact-cad.js';
 import {GeometryUnavailableError} from './geometry-capability.js';
+import {IfcEditError} from './ifc-editor.js';
 import {IfcImportError} from './ifc-import.js';
 import {parentPort,workerData} from 'node:worker_threads';
 import {resolve} from 'node:path';
@@ -40,7 +41,7 @@ port.on('message',(request:WorkerRequest)=>{
       ...(error instanceof GeometryUnavailableError?{code:error.code,type:'geometry_unavailable' as const}:{}),
       ...(error instanceof ExactCadError?{code:error.code,status:error.status,details:error.details,
         type:'exact_cad' as const}:{}),
-      ...(error instanceof IfcImportError?{code:error.code,status:error.status,details:error.details,
+      ...((error instanceof IfcImportError||error instanceof IfcEditError)?{code:error.code,status:error.status,details:error.details,
         type:'ifc' as const}:{}),
       ...(error instanceof ConflictError?{actualRevision:error.actualRevision}:{})
     }});

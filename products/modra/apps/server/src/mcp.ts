@@ -1,3 +1,4 @@
+import {operationsSchema} from './ifc-editor.js';
 import {artifactPath,svgView,tileSize,type ProjectArtifact} from './artifact-contract.js';
 import {cadCommands,cadStepInput,cadSelector,cadIntersection} from './cad-kernel.js';
 import {GeometryUnavailableError} from './geometry-capability.js';
@@ -465,6 +466,13 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
     return {reference:result.reference,revision:result.revision,byteLength:result.reference.byteLength,
       downloadPath:'/api/projects/'+projectId+'/ifc-references/'+result.reference.id+
         '/source?revision='+result.revision};
+  });
+  tool('model_ifc_reference_edit','修改 IFC 构件名称、描述、标记和已有标量属性；保持几何、实体身份及空间结构，并提交新版本',{
+    projectId,baseRevision:revision,referenceId:z.string().uuid(),operations:operationsSchema
+  },async({projectId,baseRevision,referenceId,operations})=>{
+    const result=await service.ifcEdit(projectId,baseRevision,referenceId,operations);
+    return {...result,downloadPath:'/api/projects/'+projectId+'/ifc-references/'+referenceId+
+      '/source?revision='+result.revision};
   });
   tool('model_ifc_reference_remove','从项目当前版本移除 IFC 参考模型并提交新版本；历史版本和不可变源文件保留',{
     projectId,baseRevision:revision,referenceId:z.string().uuid()
