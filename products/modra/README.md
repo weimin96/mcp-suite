@@ -185,11 +185,23 @@ Web 编辑器的布尔操作遵循相同的预览与提交协议。取消预览�
 }
 ```
 
-- `add` 使用该类型的默认参数。可传 `name`、`params` 和 `position`，其中 `params` 覆盖提供的字段。每条 `add` 都提供唯一 `alias`，由 1–32 个英文字母、数字或下划线组成，首字符不能为数字。
-- `update` 使用对象更新命令的 `patch`，其中 `params` 如有提供则为完整参数。用 `{"op":"remove","id":{"alias":"cutter"}}` 删除对象时仍受几何依赖限制。
-- `boolean` 支持 `subtract`、`union` 和 `intersect`。`update` 与 `remove` 的 `id`、`boolean` 的 `targetId` 与 `toolId` 可用项目对象 UUID 或本批次前面已创建的 `{"alias":"名称"}`。
-- 默认 `mode: "preview"` 并返回 `previewId`，可交给现有 `model_commit` 保存同一预览。调用时显式传 `mode: "commit"` 则整批保存为一个新版本并返回 `revision`。两种模式均返回别名映射 `aliases`、命令涉及的唯一对象 ID `changedIds`、新建布尔特征 ID `featureIds` 及几何质量摘要 `quality`。
-- 命令仅适用于 v1 主格式。未知或重复别名、版本冲突、非法命令及校验失败均会拒绝整批写入。
+- `add` 使用该类型的默认参数，`params` 覆盖提供的字段，`geometry` 可提供草图、路径等几何字段。每条 `add` 和 `instantiate` 都提供唯一 `alias`，由 1–32 个英文字母、数字或下划线组成，首字符不能为数字。
+- 对象引用可使用 UUID、批次前面创建的 `{"alias":"cutter"}`，或 `{"select":{"name":"立方体","kind":"box"}}`。选择器针对 `baseRevision` 的对象快照，提供的条件必须同时满足。`name` 区分大小写并做精确比较。`near` 形如 `{"position":[0,20,0],"radius":5}`，按对象世界坐标原点的欧氏距离筛选。多个匹配时返回按 UUID 排序的候选，零匹配时明确报错。选择器支持对象级定位。
+- `add` 和 `update.patch` 的 `profileRef`、`pathRef` 以及 `loftRefs[].profileId` 使用同一对象引用规则。`update.patch` 可用 `null` 解除绑定。批次内新建对象使用别名引用。
+- 服务以当前权威格式执行，客户端可通过 `format` 和 `baseRevision` 同时校验格式与版本。v1 的 `update.patch.params` 如有提供则为完整参数。v2 的 `update` 修改场景属性和源引用，`geometry_update` 按 `geometryId` 更新共享几何，`instantiate` 创建共享实例，`detach` 为指定实例解除几何共享。一次 v2 更新同时修改场景和引用时占两条原生命令，展开后最多 80 条。删除、布尔运算和共享几何更新遵循当前格式的原生限制。
+- 默认 `mode: "preview"`，运行实际几何校验期间不写入项目版本。v1 返回可交给 `model_commit` 的 `previewId`。v2 预览只返回校验结果，提交时以原版本重新发送批次并指定 `mode: "commit"`。提交将整批保存为一个新版本并返回 `revision`，预览与提交的临时对象 UUID 可以不同。
+- 两种模式均返回别名映射、命令涉及的对象 ID、新建布尔特征 ID、候选差异和网格摘要。`diff.objects` 表示最终对象的新增、删除和更新，v2 另给出场景、几何定义和布尔特征差异。`quality.status` 为 `valid`、`invalid` 或 `incomplete`，返回诊断总数及前八项。检查预算用尽时可能允许保存草稿，认证导出仍受现有质量门禁约束。未知或重复别名、版本冲突、非法命令和阻断性几何错误均拒绝整批写入。
+
+`model_agent_inspect` 分页读取当前权威版本、对象 ID、世界坐标与 v2 几何定义 ID。`model_validate` 校验当前权威模型的几何质量，`model_describe` 列出 Agent 合同。默认 `tools/list` 保留完整工具目录。HTTP 客户端可在 `tools/list` 请求中设置 `X-Modra-Tool-Profile: compact`，获取由项目发现、创建和 Agent 操作组成的六个工具；此请求头只影响发现结果。
+
+从仓库根目录运行固定切孔任务的基准：
+
+```sh
+npm run build:kernel:modra
+MODRA_KERNEL_BIN="$PWD/products/modra/crates/modra-kernel/target/release/modra-kernel" node --import tsx products/modra/scripts/benchmark-agent.mts
+```
+
+基准通过进程内 MCP JSON-RPC 连接分别运行三个独立编辑调用和一次批量调用，在临时项目中校验实际提交及生成的网格。它记录工具调用数、工具输入 Schema 的 UTF-8 JSON 字节数、发现与编辑的序列化请求和响应字节数，以及编辑阶段耗时。耗时受本机和缓存影响。该脚本不测量 HTTP 开销、模型调用或 token。
 
 ### 跨对象几何依赖
 

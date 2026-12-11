@@ -9,7 +9,7 @@ import {
 } from '@modra/shared';
 import {commandSchema,objectSchema,towerFloorOverridesSchema,towerLayersSchema,towerSchema} from './domain.js';
 import type {ScopedModraService} from './worker-commands.js';
-import {modelExecute,modelExecuteInput} from './model-execute.js';
+import {describeAgentContract,modelExecuteInput} from './model-execute.js';
 import {instanceCommandsSchema} from './native-instances.js';
 import {comparisonInput,validateComparison} from './version-comparison.js';
 import type {RuntimeMonitor} from './monitor.js';
@@ -22,9 +22,13 @@ const jsonResult=(data:ToolValue):CallToolResult=>({
 type ToolValue=unknown;
 export type ShareToolContext={product:ProductShareService;request:Request};
 
-export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,shareContext?:ShareToolContext){
+const compactTools=new Set(['project_list','project_create','model_execute','model_agent_inspect',
+  'model_validate','model_describe']);
+export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,shareContext?:ShareToolContext,
+  compact=false){
   const server=new McpServer({name:'modra',version:'0.1.0'});
   const tool=<T extends Record<string,z.ZodTypeAny>>(name:string,description:string,inputSchema:T,handler:(args:z.infer<z.ZodObject<T>>)=>ToolValue|Promise<ToolValue>)=>{
+    if(compact&&!compactTools.has(name))return;
     const shape:Record<string,z.ZodTypeAny>=inputSchema;
     server.registerTool(name,{description,inputSchema:shape},async (args):Promise<CallToolResult>=>{
       const values=args as z.infer<z.ZodObject<T>>;
@@ -391,9 +395,17 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
     projectId,baseRevision:revision,groupId:z.string().uuid(),preview:z.boolean().default(true)
   },({projectId,baseRevision,groupId,preview})=>
     commandsResult(projectId,baseRevision,[{op:'group_remove',id:groupId}],preview));
-  tool('model_execute','按顺序执行 1–80 条 v1 建模命令，支持本次调用内的对象别名。默认预览，提交须显式指定 commit',{
+  tool('model_execute','在当前权威格式中原子执行建模批次。选择器针对基准版本，新对象使用批次别名。默认预览，显式 commit 才持久化',{
     projectId,baseRevision:revision,...modelExecuteInput
-  },({projectId,baseRevision,...input})=>modelExecute(service,projectId,baseRevision,input));
+  },({projectId,baseRevision,...input})=>service.agentExecute(projectId,baseRevision,input));
+  tool('model_agent_inspect','分页读取权威版本和对象标识、名称、类型及世界坐标。v2 包含几何定义 ID',{
+    projectId,offset:z.number().int().min(0).max(200).default(0),
+    limit:z.number().int().min(1).max(100).default(30)
+  },({projectId,offset,limit})=>service.agentInspect(projectId,offset,limit));
+  tool('model_validate','检查当前权威模型的几何质量，可指定版本',{
+    projectId,revision:revision.optional()
+  },({projectId,revision})=>service.agentValidate(projectId,revision));
+  tool('model_describe','查询批次操作、格式差异、对象选择器及限制',{},describeAgentContract);
   tool('model_preview','预演一组建模命令，进行几何校验，不会保存修改',{
     projectId,baseRevision:revision,commands:z.array(commandSchema).min(1).max(80)
   },async({projectId,baseRevision,commands})=>{
@@ -454,7 +466,8 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
 // SDK-provided Streamable HTTP transport; no custom JSON-RPC implementation.
 // Stateless requests share the durable project store, not protocol sessions.
 export async function handleMcp(service:ScopedModraService,req:Request,res:Response,monitor?:RuntimeMonitor,shareContext?:ShareToolContext){
-  const server=mcpServer(service,monitor,shareContext);
+  const compact=req.body?.method==='tools/list'&&req.get('x-modra-tool-profile')==='compact';
+  const server=mcpServer(service,monitor,shareContext,compact);
   const transport=new StreamableHTTPServerTransport({
     sessionIdGenerator:undefined,
     enableJsonResponse:true

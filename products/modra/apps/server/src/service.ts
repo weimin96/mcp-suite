@@ -22,6 +22,8 @@ import type {InstanceCommand,InstanceBranch} from '@modra/shared';
 import {compareSnapshots,validateComparison,type ComparisonInput} from './version-comparison.js';
 import {afterRevisionCommit,planRevisionTravel,type RevisionHistory} from './version-travel.js';
 
+import {compileModelCommands,modelDiff,modelExecuteSchema,summarizeQuality,type ModelExecuteInput} from './model-execute.js';
+
 type Preview={id:string;projectId:string;baseRevision:number;candidate:Project;mesh:MeshResult;createdAt:number};
 type ExportFormat='glb'|'obj'|'stl';
 type ExportComponent={objectId:string;component:TowerLayerKind;floor?:number};
@@ -143,10 +145,17 @@ export class ModraService {
   }
   private publishNative(id:string,format:'v1'|'v2',revision:number,candidate:InstanceBranch,
     source:string,history?:RevisionHistory){
-    const projected=this.nativeAsProject(candidate);
-    this.checkEstimatedComplexity(projected);
-    const rendered=this.nativeTemplates.render(candidate)??this.instanceCache.render(projected);
+    this.verifyNative(candidate);
+    return this.saveNative(id,format,revision,candidate,source,history);
+  }
+  private verifyNative(candidate:InstanceBranch,project=this.nativeAsProject(candidate)){
+    this.checkEstimatedComplexity(project);
+    const rendered=this.nativeTemplates.render(candidate)??this.instanceCache.render(project);
     this.checkRenderedQuality(rendered.mesh,rendered.quality);
+    return rendered;
+  }
+  private saveNative(id:string,format:'v1'|'v2',revision:number,candidate:InstanceBranch,
+    source:string,history?:RevisionHistory){
     const committed=this.instanceRepo.commit(id,revision,candidate,source,history);
     this.notifyNativeChange(id,format,committed.document.metadata.revision,source);
     return committed;
@@ -411,7 +420,9 @@ export class ModraService {
     return result;
   }
   private publishLegacy(project:Project,source:string){
-    const rendered=this.verify(project);
+    return this.saveLegacy(project,source,this.verify(project));
+  }
+  private saveLegacy(project:Project,source:string,rendered:ReturnType<ModraService['verify']>){
     this.repo.save(project,source);
     this.recordRender(project,rendered);
     this.discardPreviews(project.id);
@@ -450,6 +461,59 @@ export class ModraService {
       throw new Error(`几何质量检查失败：「${issue.objectName}」(${issue.objectId})：${issue.description}，数量 ${issue.count}${
         pair?`，例如三角面 ${pair[0]} / ${pair[1]}`:''}`);
     }
+  }
+  agentInspect(id:string,offset:number,limit:number){
+    const head=this.activeHead(id);
+    const project=head.format==='v2'?this.nativeAsProject(head.branch):head.project;
+    const geometryIds=head.format==='v2'?
+      new Map(head.branch.document.scene.map(node=>[node.id,node.geometryId])):null;
+    return {projectId:id,name:project.name,format:head.format,revision:head.revision,
+      total:project.objects.length,offset,objects:project.objects.slice(offset,offset+limit)
+        .map(({id,name,kind,position,visible})=>({id,name,kind,position,visible,geometryId:geometryIds?.get(id)}))};
+  }
+  agentValidate(id:string,revision?:number){
+    const head=this.activeHead(id);
+    this.requireRevision(head.revision,revision);
+    return {projectId:id,format:head.format,revision:head.revision,
+      quality:summarizeQuality(this.headQuality(head).quality)};
+  }
+  agentExecute(id:string,baseRevision:number,input:ModelExecuteInput){
+    const {commands,mode,format}=modelExecuteSchema.parse(input);
+    const head=this.activeHead(id);
+    if(format!==undefined&&format!==head.format)
+      throw new Error('权威模型格式已变化，当前格式为 '+head.format);
+    this.requireRevision(head.revision,baseRevision);
+    const before=head.format==='v2'?this.nativeAsProject(head.branch):head.project;
+    const {legacy,native,aliases,changedIds,featureIds}=compileModelCommands(commands,head.format,before.objects);
+    const summary={projectId:id,baseRevision,mode,format:head.format,aliases,changedIds,featureIds};
+    const summarize=(project:Project,mesh:MeshResult,quality:MeshQualityReport)=>({
+      ...summary,diff:{objects:modelDiff(before.objects,project.objects)},
+      mesh:{triangles:mesh.triangles,bounds:mesh.bounds},quality:summarizeQuality(quality)
+    });
+    if(head.format==='v2'){
+      const candidate=applyInstanceCommands(head.branch,instanceCommandsSchema.parse(native));
+      const project=this.nativeAsProject(candidate);
+      const {mesh,quality}=this.verifyNative(candidate,project);
+      const result=summarize(project,mesh,quality);
+      const original=head.branch.document,draft=candidate.document;
+      const diff={...result.diff,scene:modelDiff(original.scene,draft.scene),
+        geometry:modelDiff(original.geometry,draft.geometry),
+        booleans:modelDiff(original.features.booleans,draft.features.booleans)};
+      if(mode==='preview')return {...result,diff};
+      const committed=this.saveNative(id,head.format,baseRevision,candidate,'mcp');
+      return {...result,diff,revision:committed.document.metadata.revision};
+    }
+    if(mode==='preview'){
+      const {previewId,project,mesh,quality}=this.preview(id,baseRevision,legacy);
+      return {...summarize(project,mesh,quality),previewId};
+    }
+    const candidate=applyCommands(before,legacy);
+    const project={...candidate,revision:baseRevision+1,updatedAt:new Date().toISOString(),
+      ...afterRevisionCommit(before,baseRevision)};
+    const rendered=this.verify(project);
+    const result=summarize(project,rendered.mesh,rendered.quality);
+    this.saveLegacy(project,'mcp',rendered);
+    return {...result,revision:project.revision};
   }
   preview(id:string,revision:number,commands:unknown){
     const current=this.writableLegacyHead(id);

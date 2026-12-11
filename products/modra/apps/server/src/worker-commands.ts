@@ -10,7 +10,7 @@ export const projectCommands=[
   'get','createProject','deleteProject','mesh','quality','versions','getVersion','legacyVersion','primaryStatus',
   'activatePrimaryV2','rollbackPrimaryV1','nurbsPoint','brep',
   'brepShell','brepShellTopology','brepShellMesh','brepShellMeshSummary','exportBrepShell',
-  'preview','commit','restore','travel','exportCurrent','describeVersionExport','exportVersion','compareVersions','inspect','objectMesh',
+  'agentExecute','agentInspect','agentValidate','preview','commit','restore','travel','exportCurrent','describeVersionExport','exportVersion','compareVersions','inspect','objectMesh',
   'dependencies','featureGraph','featureRebuildPlan','modelDocument','sceneHierarchy','workbenchSnapshot',
   'migrateRevisionV2','readMigrationV2','rollbackMigrationV2',
   'nativeCreate','nativeRead','nativeHistory','nativeCommit','nativeRestore','nativeTravel',
