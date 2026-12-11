@@ -289,6 +289,7 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
 
   function renderLayers(layers) {
     if (!layerListEl) return
+    syncAttributeTable(layers)
     sessionLayerCount = layers.length
     updateTreeCount()
     if (!layers.length) {
@@ -313,6 +314,11 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
         html += '<button type="button" class="layer-edit-geometry" data-act="edit-geometry" data-id="' + id + '"' +
           ' title="编辑点线面顶点" data-tooltip="编辑点线面顶点">编辑</button>'
       }
+      if (getAttributeSnapshot(l.id)) {
+        html += UI_TEMPLATES.layerAttributes.replace(/__LAYER_ID__|__LAYER_NAME__/g, function (part) {
+          return part === '__LAYER_ID__' ? id : escapeHtml(l.name || l.id)
+        })
+      }
       html += UI_TEMPLATES.layerAdjust.replace('__LAYER_ID__', id)
       html += '</span>'
       html += '</div>'
@@ -329,6 +335,12 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
       var button = e.target && e.target.closest ? e.target.closest('button[data-act]') : null
       if (!button) return
       var id = button.getAttribute('data-id')
+      if (button.getAttribute('data-act') === 'attributes') {
+        var row = button.closest('.layer-tree-row')
+        if (openAttributeTable({ id: id, name: row.querySelector('.layer-tree-name').textContent,
+          visible: row.querySelector('[data-act="toggle"]').checked })) closeLayerPopover()
+        return
+      }
       if (button.getAttribute('data-act') === 'edit-geometry') {
         void openDrawingEditor(id)
         return
@@ -369,7 +381,10 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
         var visible = input.checked
         bridge.execute({ action: 'setLayerVisibility', params: { id: id, visible: visible } })
           .then(function (result) { return ensureBridgeMutation(result, 'setLayerVisibility') })
-          .then(function () { return syncLayerEvent('layer.visibilityChanged', { layerId: id, visible: visible }) })
+          .then(function () {
+            syncAttributeVisibility(id, visible)
+            return syncLayerEvent('layer.visibilityChanged', { layerId: id, visible: visible })
+          })
           .then(function () { log('info', (visible ? '已显示图层 ' : '已隐藏图层 ') + id) })
           .catch(function (err) {
             input.checked = !visible

@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { once } from 'node:events'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createServer, type Server } from 'node:http'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -58,11 +59,11 @@ try {
   }))
   let runtime = ''
   const version = '2026-07-28'
-  async function rpc(token:string, name:string, args:Record<string,unknown> = {}) {
+  async function rpc(token:string, name:string, args:Record<string,unknown> = {}, sessionId = 'same-thread') {
     const resource = name === 'ui://cesium/viewer', method = resource ? 'resources/read' : 'tools/call'
     const r = await fetch(runtime + '/mcp?toolsets=deerflow,entity,layer', {method:'POST',headers:{
       authorization:'Bearer ' + token, 'content-type':'application/json', accept:'application/json, text/event-stream',
-      'X-Cesium-Session-Id':'same-thread', 'MCP-Protocol-Version':version,'Mcp-Method':method,'Mcp-Name':name,
+      'X-Cesium-Session-Id':sessionId, 'MCP-Protocol-Version':version,'Mcp-Method':method,'Mcp-Name':name,
     }, body:JSON.stringify({id:1,jsonrpc:'2.0',method,params:{
       ...(resource ? {uri:name} : {name,arguments:args}),_meta:{
         'io.modelcontextprotocol/protocolVersion':version,
@@ -73,19 +74,23 @@ try {
     const text = await r.text()
     const data = text.split(/\r?\n/).find(x => x.startsWith('data:'))
     const reply = JSON.parse(data ? data.slice(5) : text)
-    assert.equal(r.status,200); assert.ok(!reply.error && !reply.result?.isError, 'MCP failed: ' + name)
+    assert.equal(r.status,200)
+    assert.ok(!reply.error && !reply.result?.isError, `MCP failed: ${name}: ${String(reply.error?.message ?? reply.result?.content?.[0]?.text ?? '').slice(0, 400)}`)
     return reply.result
   }
   const staticRoot = resolve(dirname(createRequire(import.meta.url).resolve('cesium/package.json')), 'Build/Cesium')
   const pages = new Map<string,string>()
+  const simplifiedPreviews = new Set<string>()
   // Substitute only presentation asset locations. The real runtime owns all WS, tools and state.
   const preview = await listen(createServer(async (req,res) => {
     try {
       const url = new URL(req.url!, 'http://localhost')
-      if(url.pathname === '/host') {
-        res.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><style>iframe{width:47vw;height:85vh}</style>
+      if (url.pathname === '/host' || url.pathname === '/table-host') {
+        const table = url.pathname === '/table-host'
+        res.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><style>${table
+          ? 'html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block}' : 'iframe{width:47vw;height:85vh}'}</style>
 <script>addEventListener('message',e=>{if(e.origin===location.origin&&e.data?.method==='ui/initialize')e.source.postMessage({jsonrpc:'2.0',id:e.data.id,result:{}},e.origin)})</script>
-<iframe src="/app/legacy"></iframe><iframe src="/app/central"></iframe>`)
+${table ? '<iframe src="/app/table"></iframe>' : '<iframe src="/app/legacy"></iframe><iframe src="/app/central"></iframe>'}`)
       } else if (pages.has(url.pathname)) {
         res.writeHead(200,{'content-type':'text/html'}).end(pages.get(url.pathname))
       } else if (url.pathname === '/') {
@@ -97,6 +102,16 @@ try {
         assert.ok(!req.headers.authorization, 'No MCP/service credentials on tile requests')
         tileRequests.add(url.pathname)
         res.writeHead(200,{'content-type':'image/png','access-control-allow-origin':'*'}).end(tile)
+      } else if (/^\/api\/assets\/[^/]+\/data\.geojson$/.test(url.pathname)) {
+        const headers = new Headers()
+        if (req.headers.authorization) headers.set('authorization', req.headers.authorization)
+        const response = await fetch(runtime + url.pathname + url.search, { headers })
+        const simplified = response.headers.get('X-Cesium-Preview-Simplified')
+        if (response.ok && simplified === 'true') simplifiedPreviews.add(url.pathname)
+        res.writeHead(response.status, {
+          'content-type': response.headers.get('content-type') ?? 'application/json',
+          'X-Cesium-Preview-Simplified': simplified ?? 'false',
+        }).end(Buffer.from(await response.arrayBuffer()))
       } else if (url.pathname === '/bridge.js') {
         const r = await fetch(runtime + '/bridge.js')
         res.writeHead(r.status,{'content-type':'application/javascript'}).end(await r.text())
@@ -144,7 +159,6 @@ try {
     await exit
     chrome = undefined
   }
-  await openViewers()
   async function camera(token:string) {
     const result = await rpc(token,'getView')
     const parsed = JSON.parse(result.content[0].text)
@@ -152,18 +166,133 @@ try {
     assert.ok(Number.isFinite(view.longitude) && Number.isFinite(view.latitude) && view.height > 0)
     return view
   }
+  async function tool(token:string, name:string, args:Record<string,unknown>, sessionId?:string) {
+    const response = await rpc(token, name, args, sessionId)
+    const value = JSON.parse(response.content[0].text)
+    assert.notEqual(value.success, false, name + ': ' + value.error)
+    return value.data ?? value
+  }
+  if (process.argv.includes('--attribute-table')) {
+    const sessionId = 't4-attribute-table'
+    const call = (name: string, args: Record<string, unknown> = {}) => tool(key, name, args, sessionId)
+    const exec = promisify(execFile)
+    const {stdout: browserId} = await exec('agent-browser', ['session', 'id', '--scope', 'worktree', '--prefix', 't4-attribute'])
+    const browser = async (...args: string[]) => {
+      const {stdout} = await exec('agent-browser', ['--session', browserId.trim() + '-' + process.pid,
+        '--allowed-domains', '127.0.0.1', '--args', '--use-mock-keychain,--enable-unsafe-swiftshader,--use-angle=swiftshader', ...args],
+      {timeout: 35_000})
+      return stdout.trim()
+    }
+    const features = [
+      {type:'Feature',id:0,properties:{name:'Numeric <img src=x onerror=alert(1)>','<field>':{nested:[1,null,true]},
+        ...Object.fromEntries(Array.from({length:14}, (_,i) => [`field-${i}`, i]))},geometry:{type:'Point',coordinates:[113.8,22.8,75]}},
+      {type:'Feature',properties:null,geometry:{type:'Point',coordinates:[112.5,22.5]}},
+      {type:'Feature',id:'line',properties:{name:'Dense original'},geometry:{type:'LineString',coordinates:Array.from({length:100_001}, (_,i) => [114 + i / 1_000_000, 23])}},
+      ...Array.from({length:23}, (_,i) => ({type:'Feature',id:`filler-${i}`,properties:{name:`Filler ${i}`},geometry:{type:'Point',coordinates:[111.5+i/100,21]}})),
+      {type:'Feature',id:'0',properties:{name:'Multipart'},geometry:{type:'MultiPoint',coordinates:[[114,22.9],[114.15,22.9]]}},
+    ]
+    const collection = {type:'FeatureCollection',features}
+    const layerId = 'attribute-table-fixture'
+    const layerName = 'T-4 <fixture> & $&'
+    async function waitForAttributeLayer() {
+      await browser('wait', '--fn', `Boolean(document.querySelector('[data-act="attributes"][data-id="${layerId}"]'))`)
+    }
+    async function openBrowser() {
+      pages.set('/app/table', (await rpc(key, 'ui://cesium/viewer', {}, sessionId)).contents[0].text)
+      await browser('open', `${preview}/table-host`)
+      await browser('wait', '--fn', `Boolean(document.querySelector('iframe')?.contentDocument?.querySelector('#viewer')?.src)`)
+      // Open the Viewer minted by the MCP App as the top document, keeping its ticket and session.
+      // This gives native pointer input and downloads the same viewport origin as the canvas.
+      const [viewerUrl] = JSON.parse(await browser('eval', `[document.querySelector('iframe').contentDocument.querySelector('#viewer').src]`))
+      await browser('open', viewerUrl)
+      await waitForAttributeLayer()
+    }
+    async function openTable() {
+      await browser('click', '#layerToggle')
+      await browser('click', `[data-act="attributes"][data-id="${layerId}"]`)
+      await browser('wait', '#attributeTable:not([hidden])')
+    }
+    try {
+      const loaded = await call('addGeoJsonLayer', {id:layerId,name:layerName,data:collection,autoFlyTo:false})
+      assert.equal(loaded.id, layerId)
+      await openBrowser()
+      await browser('set', 'viewport', '1440', '900')
+      assert.ok(simplifiedPreviews.has(`/api/assets/${loaded.dataRefId}/data.geojson`), 'Runtime must serve a simplified preview')
+      await openTable()
+      assert.equal(await browser('get', 'text', '#attributeTableTitle'), '属性表 · ' + layerName)
+      assert.equal(await browser('get', 'count', '#attributeTableRows tr'), '25')
+      assert.equal(await browser('get', 'count', '#attributeTableHead th'), '16')
+      await browser('select', '#attributeTableFields', '12')
+      assert.match(await browser('get', 'text', '#attributeTableHead'), /field-13/)
+      await browser('select', '#attributeTableFields', '0')
+      assert.equal(await browser('get', 'count', '#attributeTableRows img, #attributeTableHead field'), '0')
+      assert.match(await browser('get', 'text', '#attributeTableRows [data-feature-index="0"]'), /<img src=x onerror=alert\(1\)>/)
+      await browser('fill', '#attributeTableFilter', 'does not exist')
+      assert.equal(await browser('get', 'text', '#attributeTablePage'), '没有匹配的要素')
+      await browser('fill', '#attributeTableFilter', '')
+      await browser('click', '#attributeTableNext')
+      assert.equal(await browser('get', 'text', '#attributeTablePage'), '26–27 / 27')
+      await browser('click', '#attributeTablePrev')
+      await browser('focus', '[data-feature-index="0"] button')
+      await browser('press', 'Enter')
+      let centered = false
+      for (let i = 0; i < 30; i++) {
+        const view = await call('getView')
+        if (Math.abs(view.longitude - 113.8) < .002 && Math.abs(view.latitude - 22.8) < .002) { centered = true; break }
+        await sleep(100)
+      }
+      assert.ok(centered, 'Keyboard locate must move the real camera to the numeric ID feature')
+      for (const index of [0, 1, 2]) await browser('check', `[data-feature-index="${index}"] input`)
+      await browser('fill', '#attributeTableFilter', 'Numeric')
+      // Center the second member of the multipart feature. Pick through the real Cesium canvas.
+      await call('flyTo', {longitude:114.15,latitude:22.9,height:1600,pitch:-90,duration:0})
+      const [x,y] = JSON.parse(await browser('eval', `(() => { const r = document.querySelector('#c canvas').getBoundingClientRect(); return [Math.round(r.left+r.width/2),Math.round(r.top+r.height/2-6)] })()`))
+      await browser('mouse', 'move', String(x), String(y))
+      await browser('mouse', 'down', 'left')
+      await browser('mouse', 'up', 'left')
+      await browser('wait', '[data-feature-index="26"][data-current] input:checked')
+      assert.equal(await browser('get', 'value', '#attributeTableFilter'), '')
+      assert.equal(await browser('get', 'text', '#attributeTablePage'), '26–27 / 27')
+      for (const width of [680, 390]) {
+        await browser('set', 'viewport', String(width), '800')
+        assert.equal(await browser('eval', `(() => {
+          const panel = document.querySelector('#attributeTable').getBoundingClientRect();
+          const map = document.querySelector('#c canvas').getBoundingClientRect();
+          const action = document.querySelector('#attributeTableExport').getBoundingClientRect();
+          return panel.right <= innerWidth && map.height > 400 && Math.abs(map.bottom - panel.top) < 2 && action.right <= panel.right;
+        })()`), 'true')
+      }
+      const download = join(profile, 'attribute-selection.geojson')
+      await browser('download', '#attributeTableExport', download)
+      assert.deepEqual(JSON.parse(await readFile(download, 'utf8')), {
+        type:'FeatureCollection', features:[features[0], features[1], features[2], features[26]],
+      })
+      await browser('focus', '#attributeTableFilter')
+      await browser('press', 'Escape')
+      await browser('wait', '--fn', `document.querySelector('#attributeTable').hidden && document.activeElement.id === 'layerToggle'`)
+      await openTable()
+      assert.equal(await browser('get', 'text', '#attributeTableCount'), '已选 0')
+      await browser('check', '[data-feature-index="0"] input')
+      const replacement = await call('addGeoJsonLayer', {id:layerId,name:'Replacement',data:{type:'FeatureCollection',features:[features[0]]},autoFlyTo:false})
+      assert.equal(replacement.id, layerId)
+      assert.notEqual(replacement.dataRefId, loaded.dataRefId)
+      await browser('wait', '--fn', `document.querySelector('#attributeTable').hidden`)
+      await openTable()
+      assert.equal(await browser('get', 'text', '#attributeTableTitle'), '属性表 · Replacement')
+      assert.equal(await browser('get', 'count', '#attributeTableRows tr'), '1')
+      assert.equal(await browser('get', 'text', '#attributeTableCount'), '已选 0')
+      await call('removeLayer', {id:layerId})
+      await browser('wait', '--fn', `document.querySelector('#attributeTable').hidden`)
+      console.log('PASS: real Cesium GeoJSON table restored staged data, filtered/paged, located by keyboard and revealed a multipart map pick, downloaded exact typed IDs/attributes/original geometry, resized and cleared stale state on replacement/removal.')
+    } finally { await browser('close') }
+  } else {
+  await openViewers()
   const before = await camera(service)
   await rpc(key,'flyTo',{longitude:114, latitude:23, height:12000, pitch:-90, duration:0})
   const after = await camera(key), legacy = await camera(service)
   console.log('camera check', JSON.stringify({before:[before.longitude,before.latitude],after:[after.longitude,after.latitude],legacy:[legacy.longitude,legacy.latitude]}))
   assert.ok(Math.abs(after.longitude - 114) < 0.001 && Math.abs(after.latitude - 23) < 0.001)
   assert.ok(Math.abs(legacy.longitude - before.longitude) < 0.001 && Math.abs(legacy.latitude - before.latitude) < 0.001)
-  async function tool(token:string, name:string, args:Record<string,unknown>) {
-    const response = await rpc(token, name, args)
-    const value = JSON.parse(response.content[0].text)
-    assert.notEqual(value.success, false, name + ': ' + value.error)
-    return value.data ?? value
-  }
   // A northern close-up (23 N) must fetch a real inverted row in TMS, not just resolve {y}.
   function hasMirroredTile() {
     for (const path of tileRequests) {
@@ -245,6 +374,7 @@ try {
   for (const {entityId, style} of shapes) await assertShape(entityId,style)
   console.log('PASS: MCP tools reshaped a line and polygon in real Chromium; vertices, styles, stable IDs, tenant isolation and full Viewer reopen checked.')
   console.log('PASS: legacy + managed MCP App mounted in isolated Chromium; 2 ready; real getView/flyTo; legacy camera unchanged.')
+  }
 } finally {
   if (chrome?.pid && chrome.exitCode === null) {const exit = once(chrome,'exit');chrome.kill('SIGTERM');await exit}
   for (const server of servers.reverse()) await new Promise<void>(ok=>server.close(()=>ok()))

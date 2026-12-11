@@ -11,6 +11,7 @@ import type {
 } from '../types'
 import { parseColor } from '../utils'
 import { geoJsonFeatureName } from './layer-name'
+import { indexGeoJsonAttributes, type GeoJsonAttributes } from './geojson-attributes'
 import { boundInspectableValue } from '../result-bounds'
 import { BASEMAP_PRESETS } from './basemap-presets'
 import { awaitOperation, checkOperation, discardResource } from '../operation'
@@ -64,6 +65,7 @@ interface CesiumRefs {
   imageryLayer?: Cesium.ImageryLayer
   styleEntities?: Cesium.Entity[]
   polygonOutlines?: Map<Cesium.Entity, Cesium.Entity[]>
+  geoJsonAttributes?: GeoJsonAttributes
   clusterStyling?: {
     style: ClusterLayerStyle
     fallbackColor: string
@@ -208,7 +210,22 @@ export class LayerManager {
 
     const cesiumColor = parseColor(color).withAlpha(opacity)
 
-    const ds = await awaitOperation(Cesium.GeoJsonDataSource.load(url ?? data, {
+    // Resolve URL input once so the original feature collection can index its
+    // attributes. Unit tests use a minimal Cesium stub without Resource, so
+    // retain the original URL-loading path when the constructor is unavailable.
+    let source = data
+    let loadInput: Record<string, unknown> | string = url ?? data!
+    const resourceCtor = (Cesium as unknown as {
+      Resource?: { createIfNeeded?: (value: string) => { fetchJson(): Promise<unknown>; getUrlComponent(): string } }
+    }).Resource
+    if (url && resourceCtor?.createIfNeeded) {
+      const resource = resourceCtor.createIfNeeded(url)
+      source = await awaitOperation(resource.fetchJson()!, signal) as Record<string, unknown>
+      loadInput = resource.getUrlComponent()
+    }
+    checkOperation(signal)
+    const ds = await awaitOperation(Cesium.GeoJsonDataSource.load(source ?? loadInput, {
+      ...(source && typeof loadInput === 'string' ? { sourceUri: loadInput } : {}),
       stroke: cesiumColor,
       fill: cesiumColor.withAlpha(opacity * 0.4),
       strokeWidth: 3,
@@ -390,6 +407,8 @@ export class LayerManager {
       dataSource: ds,
       styleEntities,
       polygonOutlines,
+      ...(source ? { geoJsonAttributes: indexGeoJsonAttributes(source, styleEntities, polygonOutlines,
+        params.renderPreview ? dataRefId : undefined) } : {}),
       ...(clusterStyling ? { clusterStyling } : {}),
     })
     this.registerLayer(info)

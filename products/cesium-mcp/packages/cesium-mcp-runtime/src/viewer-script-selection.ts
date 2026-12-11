@@ -164,6 +164,7 @@ export const VIEWER_SELECTION_SCRIPT = `  // ---------- 8. 选区 ----------
   }
 
   function inspectIdentifiedEntity(entity, clickAnchor, requestId) {
+    revealAttributeEntity(entity)
     var entityId = String(entity.id)
     var layerContext = identifyEntityLayer(entity)
     var anchorCartesian = pickAt(clickAnchor)

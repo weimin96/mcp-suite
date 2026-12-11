@@ -3,6 +3,7 @@ import type { McpHttpHandler } from '@modelcontextprotocol/server'
 import { cesiumBrowserToolContracts } from 'cesium-mcp-contracts'
 
 import { createCesiumMcpHttpHandler } from './index.js'
+import { createRuntimeToolRegistry } from './runtime-tool-registry.js'
 
 const MODERN_VERSION = '2026-07-28'
 const LEGACY_VERSION = '2025-11-25'
@@ -621,6 +622,18 @@ describe('MCP SDK v2 dual-era HTTP handler', () => {
       isError: true,
     })
     expect(JSON.stringify(payload.result)).toContain('longitude')
+  })
+
+  it('keeps internal preview metadata out of the addGeoJsonLayer MCP envelope', async () => {
+    const registry = createRuntimeToolRegistry('en', () => undefined)
+    const layer = { id: 'roads', name: 'Roads', type: 'LineString', visible: true, color: '#000000', dataRefId: 'asset-roads' }
+    const browserResult = { success: true, data: layer, simplifiedPreview: true }
+    registry.registerSharedBrowserForwarders(async () => browserResult)
+    const result = await registry.toolDefs.get('addGeoJsonLayer')!.invoke({})
+    const publicResult = { success: true, data: layer }
+    expect(result.structuredContent).toEqual(publicResult)
+    expect(result.content).toEqual([{ type: 'text', text: JSON.stringify(publicResult) }])
+    expect(browserResult.simplifiedPreview).toBe(true)
   })
 
   it('returns canonical structured output while preserving text content', async () => {
