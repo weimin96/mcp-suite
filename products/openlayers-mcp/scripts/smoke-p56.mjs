@@ -91,6 +91,15 @@ const feat=(id,geometry,properties)=>({type:'Feature',id,geometry,properties})
 const coll=features=>({type:'FeatureCollection',features})
 const center=async()=>JSON.parse(await browser('eval','(()=>{const b=document.querySelector("#map").getBoundingClientRect();return [Math.round(b.left+b.width/2),Math.round(b.top+b.height/2)]})()'))
 const uiReady=()=>browser('wait','--fn','!document.querySelector("main").inert && !document.querySelector(".toolbar").inert')
+async function openLayerDrawer(){
+  await uiReady()
+  await browser('click','#layer-toggle[aria-expanded="false"]')
+  // While the drawer slides in, its row buttons can still be outside the viewport.
+  await browser('wait','--fn',`(() => {
+    const drawer = document.querySelector('#layer-drawer[aria-hidden="false"]:not([inert])')
+    return drawer && drawer.getAnimations().every(animation => animation.playState !== 'running')
+  })()`)
+}
 async function clickMap(dx,dy){
  const [x,y]=await center()
  await browser('mouse','move',String(x+dx),String(y+dy));await browser('mouse','down','left');await browser('mouse','up','left')
@@ -153,7 +162,8 @@ async function p5(){
   await stopRuntime();await startRuntime()
   assert.deepEqual(await exp(saved.layerId),expected)
   assert.equal((await ok('query_saved_features',{layerId,fields:[],limit:1})).total,2048)
-  await connect();await browser('click','button[aria-label="导出 buffer500 为 GeoJSON"]')
+  await connect();await openLayerDrawer()
+  await browser('click','button[aria-label="导出 buffer500 为 GeoJSON"]')
   await until('download from restored browser (not an MCP export)',async()=>{assert.deepEqual(JSON.parse(await readFile(join(tmp,'buffer500.geojson'),'utf8')),expected);return true})
   await until('buffer rendered after restart',async()=>Number(await browser('eval',vectorAlpha))>0)
   await ok('set_layer_visibility',{id:saved.layerId,visible:false})
@@ -205,6 +215,7 @@ async function p6(){
   await rejected('apply_batch_attributes',bad)
   await rejected('apply_batch_attributes',{...patch,targets:[targets[0],{featureId:'absent',expectedRevision:randomUUID()}]})
   assert.equal(await rev(),stable);assert.deepEqual(await exp(layerId),data)
+  await openLayerDrawer()
   await browser('click','button[aria-label="属性表 Survey"]')
   await browser('wait','#feature-table[open] #feature-rows tr')
   await browser('check','#feature-rows input[aria-label="选择 0"]')
