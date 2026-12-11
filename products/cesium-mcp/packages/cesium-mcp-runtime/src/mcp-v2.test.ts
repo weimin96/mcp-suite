@@ -125,7 +125,7 @@ describe('MCP SDK v2 dual-era HTTP handler', () => {
     }, { modern: true })
 
     const names = (payload.result?.tools as Array<{ name: string }>).map(tool => tool.name)
-    expect(names).toHaveLength(35)
+    expect(names).toHaveLength(40)
     expect(names).toEqual(expect.arrayContaining([
       'showMap',
       'addMarker',
@@ -145,6 +145,11 @@ describe('MCP SDK v2 dual-era HTTP handler', () => {
       'getMapContext',
       'getMapAssetResource',
       'exportMapArtifact',
+      'work_list',
+      'work_get',
+      'work_save',
+      'work_open',
+      'work_share',
       'listSessions',
     ]))
     expect(names).not.toContain('addHeatmap')

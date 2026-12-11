@@ -108,6 +108,13 @@ const EXPECTED_TOOLSETS = {
     'exportMapArtifact',
     'requestMapInteraction',
   ],
+  work: [
+    'work_list',
+    'work_get',
+    'work_save',
+    'work_open',
+    'work_share',
+  ],
   deerflow: [
     'showMap',
     'addMarker',
@@ -143,6 +150,11 @@ const EXPECTED_TOOLSETS = {
     'loadAssetLayer',
     'exportMapArtifact',
     'requestMapInteraction',
+    'work_list',
+    'work_get',
+    'work_save',
+    'work_open',
+    'work_share',
   ],
 } as const
 
@@ -157,7 +169,7 @@ describe('map session compatibility baseline', () => {
   it('pins the current runtime toolset inventory', () => {
     expect(cesiumRuntimeToolsets).toEqual(EXPECTED_TOOLSETS)
     const browserToolNames = Object.entries(EXPECTED_TOOLSETS)
-      .filter(([name]) => name !== 'map-session' && name !== 'deerflow')
+      .filter(([name]) => name !== 'map-session' && name !== 'work' && name !== 'deerflow')
       .flatMap(([, names]) => names)
       .filter(name => name !== 'setIonToken')
     expect(cesiumRuntimeCommandToolNames).toEqual(
@@ -168,6 +180,7 @@ describe('map session compatibility baseline', () => {
         'addVisualization',
         'manageLayer',
         ...EXPECTED_TOOLSETS['map-session'],
+        ...EXPECTED_TOOLSETS.work,
       ],
     )
     expect(cesiumRuntimeMetaToolNames).toEqual(EXPECTED_META_TOOLS)

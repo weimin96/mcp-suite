@@ -32,3 +32,7 @@ export function createSandboxServer() {
   return createRuntimeApp({ env: {}, policy: createNetworkPolicy({}) })
     .buildMcpServer({ toolsets: Object.keys(TOOLSETS) })
 }
+
+export { WorkStore, WorkStoreError } from './work-store.js'
+export type { WorkMetadata, WorkVersionMetadata, WorkSummary, WorkVersionDetail } from './work-store.js'
+export { WorkService } from './work-service.js'

@@ -91,6 +91,12 @@ import {
   readJsonRequestBody,
 } from './runtime-http-io.js'
 import { createSceneHttpHandler } from './runtime-scene-http.js'
+import { WorkStore, WorkStoreError } from './work-store.js'
+import { WorkService } from './work-service.js'
+import { createShareHttpHandler } from './share-http.js'
+import {
+  registerRuntimeWorkToolDefinitions,
+} from './runtime-work-tools.js'
 
 declare const __VERSION__: string
 const RUNTIME_VERSION = typeof __VERSION__ === 'string' ? __VERSION__ : '0.0.0-dev'
@@ -225,6 +231,26 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     getViewerSessionCredential,
     flushScene,
   } = runtimeSessionServices
+  // Work/share state is product-owned and deliberately independent from session TTLs.
+  // Without CESIUM_STATE_DIR there is no durable Work store, and Work tools report that limitation.
+  const workStore = stateDirectory
+    ? new WorkStore({ directory: join(stateDirectory, 'works'), assetStore })
+    : undefined
+  const workService = workStore
+    ? new WorkService({
+        workStore,
+        mapSessions,
+        assetStore,
+        control: networkPolicy.control,
+        flushScene,
+        ...(env.CESIUM_MCP_PUBLIC_ORIGIN?.trim() ? { publicBase: env.CESIUM_MCP_PUBLIC_ORIGIN.trim() } : {}),
+      })
+    : undefined
+  const handleShareHttpRequest = createShareHttpHandler({
+    ...(workStore ? { workStore } : {}),
+    control: networkPolicy.control,
+    ...(env.CESIUM_TIANDITU_TOKEN?.trim() ? { tiandituToken: env.CESIUM_TIANDITU_TOKEN.trim() } : {}),
+  })
 
   const runtimeLifecycle = new RuntimeLifecycle(mapSessions, { flushAndClose: closeRuntimeResources }, {
     cleanupIntervalMs: sessionCleanupIntervalMs,
@@ -242,6 +268,14 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
   const _httpSessionStore = new AsyncLocalStorage<MapRequestContext>()
   const controlContext = new AsyncLocalStorage<ManagedRequestContext>()
   const registry = createRuntimeToolRegistry(env.CESIUM_LOCALE, () => controlContext.getStore()?.sessionId)
+
+  function resolveWorkSpaceId(): string {
+    const grant = controlContext.getStore()?.grant
+    if (grant?.spaceId) return grant.spaceId
+    if (!workStore) throw new WorkStoreError(503, '作品持久化未配置：需要设置 CESIUM_STATE_DIR')
+    const configuredSpace = env.CESIUM_WORK_SPACE_ID?.trim()
+    return configuredSpace || workStore.localSpaceId
+  }
   const { toolDefs: _toolDefs } = registry
   const { sets: _configuredToolsets, all: allToolsets } = readToolsets(env.CESIUM_TOOLSETS)
   const configuredToolState = createToolState(_configuredToolsets)
@@ -969,7 +1003,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     }
     const catalogRequest = requestPath === '/api/default-layers'
     const scopedViewerTokens: string[] = []
-    if (catalogRequest || requestPath.startsWith('/api/assets/') || requestPath.startsWith('/api/sessions/')) {
+    if (catalogRequest || requestPath.startsWith('/api/assets/') || requestPath.startsWith('/api/sessions/') || requestPath.startsWith('/api/works')) {
       const resolved = resolveMapRequestContext(
         `http://localhost${req.url ?? '/'}`,
         typeof req.headers['x-cesium-session-id'] === 'string'
@@ -1007,6 +1041,117 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204)
       res.end()
+      return
+    }
+
+    // Anonymous share page and token-gated read APIs. The token is checked by the share
+    // handler against the control plane; no normal Viewer session or ticket is involved.
+    const shareResult = await handleShareHttpRequest(req, res, requestPath)
+    if (shareResult.handled) return
+
+    function workRequestSession(): string {
+      const resolved = resolveMapRequestContext(
+        `http://localhost${req.url ?? '/'}`,
+        typeof req.headers['x-cesium-session-id'] === 'string'
+          ? req.headers['x-cesium-session-id']
+          : undefined,
+      )
+      if (resolved.error || !resolved.context?.sessionId) {
+        throw new AssetHttpError(400, resolved.error ?? `Work requests require ${CESIUM_SESSION_HEADER} or ?session=...`)
+      }
+      return resolved.context.sessionId
+    }
+
+    function workHttpSpaceId(sessionId: string): string {
+      if (!workStore) throw new WorkStoreError(503, '作品持久化未配置：需要设置 CESIUM_STATE_DIR')
+      const grant = viewerAccess?.grant(sessionId, requestCredential(req))
+      if (grant?.spaceId) return grant.spaceId
+      const configured = env.CESIUM_WORK_SPACE_ID?.trim()
+      return configured || workStore.localSpaceId
+    }
+
+    function workRequestPublicBase(): string | undefined {
+      if (env.CESIUM_MCP_PUBLIC_ORIGIN?.trim()) return undefined
+      const host = req.headers.host
+      return host ? `http://${host}` : undefined
+    }
+
+    function workHttpError(error: unknown): void {
+      const status = error instanceof WorkStoreError
+        ? error.status
+        : error instanceof AssetHttpError
+          ? error.status
+          : error instanceof ControlError
+            ? error.status
+            : 500
+      const message = error instanceof WorkStoreError || error instanceof AssetHttpError || error instanceof ControlError
+        ? error.message
+        : '作品服务暂时不可用'
+      res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: message }))
+    }
+
+    if (requestPath === '/api/works') {
+      try {
+        if (!workStore) throw new WorkStoreError(503, '作品持久化未配置：需要设置 CESIUM_STATE_DIR')
+        const sessionId = workRequestSession()
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify({ works: workStore.worksForSession(sessionId) }))
+          return
+        }
+        if (req.method === 'POST') {
+          if (!workService) throw new WorkStoreError(503, '作品持久化未配置：需要设置 CESIUM_STATE_DIR')
+          const body = await readJsonRequestBody(req, 8 * 1024) as { title?: unknown; workId?: unknown }
+          const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined
+          const workId = typeof body.workId === 'string' ? body.workId : undefined
+          if (title && title.length > 120) throw new WorkStoreError(400, '作品标题不能超过 120 个字符')
+          const saved = workService.save({
+            spaceId: workHttpSpaceId(sessionId),
+            sessionId,
+            ...(workId ? { workId } : {}),
+            ...(title ? { title } : {}),
+            source: 'manual',
+          })
+          res.writeHead(201, { 'Content-Type': 'application/json' }).end(JSON.stringify(saved))
+          return
+        }
+        res.writeHead(405, { Allow: 'GET, POST' }).end()
+      } catch (error) {
+        workHttpError(error)
+      }
+      return
+    }
+
+    const workShareMatch = requestPath.match(/^\/api\/works\/([^/]+)\/share$/)
+    if (workShareMatch) {
+      try {
+        if (!workStore || !workService) throw new WorkStoreError(503, '作品持久化未配置：需要设置 CESIUM_STATE_DIR')
+        if (req.method !== 'POST') {
+          res.writeHead(405, { Allow: 'POST' }).end()
+          return
+        }
+        let workId: string
+        try { workId = decodeURIComponent(workShareMatch[1]!) } catch { throw new WorkStoreError(400, '无效的作品 ID') }
+        const sessionId = workRequestSession()
+        if (!workStore.hasVersionFromSession(workId, sessionId)) {
+          throw new WorkStoreError(404, '作品不存在')
+        }
+        const body = await readJsonRequestBody(req, 8 * 1024) as { revision?: unknown; title?: unknown }
+        const revision = typeof body.revision === 'number' ? body.revision : undefined
+        const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined
+        const detail = workStore.get(workId, revision)
+        const shared = await workService.share({
+          spaceId: detail.work.spaceId,
+          workId,
+          ...(revision !== undefined ? { revision } : {}),
+          ...(title ? { title } : {}),
+          ...(workRequestPublicBase() ? { publicBase: workRequestPublicBase() } : {}),
+        })
+        res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify({ publicUrl: shared.publicUrl, revision: shared.revision, title: shared.title }))
+      } catch (error) {
+        workHttpError(error)
+      }
       return
     }
 
@@ -1675,6 +1820,12 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
 
   registry.registerSharedBrowserForwarders(sendToBrowser)
   registerRuntimeSessionToolDefinitions(runtimeSessionToolDependencies, registry)
+  registerRuntimeWorkToolDefinitions({
+    ...(workService ? { workService } : {}),
+    resolveSpaceId: resolveWorkSpaceId,
+    resolveSessionId: resolveMapSessionId,
+    refreshSession: refreshMapSessionFromBrowser,
+  }, registry)
   const disposeSpecialTools = registerRuntimeSpecialToolDefinitions(runtimeSpecialToolDependencies, registry, env)
 
   /** Build one isolated MCP server for an HTTP request or stdio connection. */

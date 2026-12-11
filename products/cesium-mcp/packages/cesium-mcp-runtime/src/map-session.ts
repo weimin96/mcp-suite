@@ -1241,6 +1241,31 @@ export class MapSessionManager {
     return clone(entry.state)
   }
 
+  /** Replace or create one session from a product-owned Work snapshot. The caller has already
+   * verified the snapshot digest and imported its assets; ephemeral connection state is reset. */
+  importSessionState(candidate: unknown): MapSessionState {
+    const parsed = persistedMapSessionStateSchema.safeParse(candidate)
+    if (!parsed.success) throw new Error('Invalid map session snapshot')
+    const state = clone(parsed.data) as MapSessionState
+    state.connected = false
+    if (!this.sessions.has(state.sessionId) && this.sessions.size >= this.maxSessions) {
+      this.cleanupExpired()
+      if (this.sessions.size >= this.maxSessions) {
+        throw new MapSessionCapacityError(`Map session capacity reached (${this.maxSessions})`)
+      }
+    }
+    if (state.notes.length > this.noteLimit) state.notes = state.notes.slice(-this.noteLimit)
+    if (state.assets.length > this.assetLimit) state.assets = state.assets.slice(-this.assetLimit)
+    if (state.layers.length > this.layerLimit) state.layers = state.layers.slice(-this.layerLimit)
+    trimRecentEvents(state.recentEvents, this.recentEventLimit, this.recentEventByteLimit)
+    if (state.interaction?.status === 'pending') delete state.interaction
+    const now = this.now()
+    state.updatedAt = new Date(now).toISOString()
+    this.sessions.set(state.sessionId, { state, lastTouchedAt: now })
+    this.persist(this.sessions.get(state.sessionId)!)
+    return clone(state)
+  }
+
   clear(sessionId: string): boolean {
     if (!this.sessions.has(sessionId)) return false
     this.onSessionDeleted?.(sessionId)

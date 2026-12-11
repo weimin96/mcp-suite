@@ -220,6 +220,15 @@ ${authMarkup}
     <div class="history-status" id="historyStatus" role="status" aria-live="polite"></div>
   </div>
 </div>
+<div class="share-control" id="shareControl">
+  ${viewerButton({ id: 'shareToggle', label: '分享', className: 'share-toggle', title: '作品分享' })}
+  <div class="share-popover" id="sharePopover" aria-label="作品分享">
+    <div class="share-heading"><strong>作品分享</strong><button type="button" id="shareClose" aria-label="关闭作品分享" data-tooltip="关闭作品分享">×</button></div>
+    <div class="share-list" id="shareList"><span class="hint">加载中…</span></div>
+    <div class="share-status" id="shareStatus" role="status" aria-live="polite"></div>
+  </div>
+</div>
+
 <div class="history-preview-overlay" id="historyPreviewOverlay" role="dialog" aria-label="历史效果只读预览">
   <div class="history-preview-header">
     <div><strong id="historyPreviewTitle">历史版本</strong><span>只读预览 · 不影响当前地图</span></div>

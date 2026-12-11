@@ -27,6 +27,7 @@ describe('runtime tool manifest', () => {
   const registrySource = readFileSync(new URL('./runtime-tool-registry.ts', import.meta.url), 'utf8')
   const specialToolSource = readFileSync(new URL('./runtime-special-tools.ts', import.meta.url), 'utf8')
   const sessionToolSource = readFileSync(new URL('./runtime-session-tools.ts', import.meta.url), 'utf8')
+  const workToolSource = readFileSync(new URL('./runtime-work-tools.ts', import.meta.url), 'utf8')
   const builderSource = readFileSync(new URL('./runtime-mcp-builder.ts', import.meta.url), 'utf8')
 
   it('derives every shared toolset from the canonical contracts package', () => {
@@ -69,6 +70,10 @@ describe('runtime tool manifest', () => {
     expect(cesiumRuntimeToolsetDescriptions['map-session']).toContain('Thread-scoped map context')
     expect(cesiumRuntimeToolsetDescriptions.deerflow).toContain('DeerFlow')
     expect(cesiumRuntimeToolsets['map-session']).toEqual(cesiumRuntimeSessionToolNames)
+    expect(cesiumRuntimeToolsetDescriptions.work).toContain('Work')
+    expect(cesiumRuntimeToolsets.work).toEqual([
+      'work_list', 'work_get', 'work_save', 'work_open', 'work_share',
+    ])
   })
 
   it('keeps runtime-specific browser and map-session commands explicit', () => {
@@ -110,6 +115,11 @@ describe('runtime tool manifest', () => {
       'addVisualization',
       'manageLayer',
       ...cesiumRuntimeSessionToolNames,
+      'work_list',
+      'work_get',
+      'work_save',
+      'work_open',
+      'work_share',
     ])
   })
 
@@ -131,7 +141,7 @@ describe('runtime tool manifest', () => {
   })
 
   it('keeps only special and runtime-specific commands as concrete registrations', () => {
-    const concreteSource = specialToolSource + '\n' + sessionToolSource
+    const concreteSource = specialToolSource + '\n' + sessionToolSource + '\n' + workToolSource
     const registeredNames = [...concreteSource.matchAll(/(?<!\.)registerTool\(\s*'([^']+)'/g)]
       .map(match => match[1]!)
 
@@ -140,6 +150,11 @@ describe('runtime tool manifest', () => {
       ...cesiumRuntimeSpecialSharedToolNames,
       ...cesiumRuntimeOnlyToolNames,
       ...cesiumRuntimeSessionToolNames,
+      'work_list',
+      'work_get',
+      'work_save',
+      'work_open',
+      'work_share',
     ].sort())
     expect(registrySource).toContain('for (const name of cesiumRuntimeForwardedToolNames)')
   })

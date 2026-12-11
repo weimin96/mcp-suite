@@ -27,7 +27,8 @@
     "zod": "^4.2.0",
     "@mcp-suite/map-connection": "1.0.0",
     "@mcp-suite/control-client": "1.0.0",
-    "@mcp-suite/viewer-ui": "1.0.0"
+    "@mcp-suite/viewer-ui": "1.0.0",
+    "@mcp-suite/share-contracts": "1.0.0"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.0.0",

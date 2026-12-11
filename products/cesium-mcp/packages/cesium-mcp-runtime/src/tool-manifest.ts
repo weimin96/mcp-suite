@@ -25,6 +25,13 @@ export const cesiumRuntimeSessionToolNames = [
   'exportMapArtifact',
   'requestMapInteraction',
 ] as const
+export const cesiumRuntimeWorkToolNames = [
+  'work_list',
+  'work_get',
+  'work_save',
+  'work_open',
+  'work_share',
+] as const
 export const cesiumRuntimeMetaToolNames = ['list_toolsets', 'enable_toolset'] as const
 export const cesiumRuntimeAlwaysToolNames = ['listSessions'] as const
 
@@ -60,6 +67,7 @@ export const cesiumRuntimeForwardedToolNames = cesiumSharedToolNames.filter(
 export const cesiumRuntimeToolsetNames = [
   ...cesiumBrowserToolsetNames,
   'map-session',
+  'work',
   'deerflow',
 ] as const
 
@@ -116,6 +124,7 @@ export const cesiumRuntimeToolsets: Readonly<
       : [...cesiumBrowserToolsetDefinitions[name].names],
   ])),
   'map-session': cesiumRuntimeSessionToolNames,
+  work: cesiumRuntimeWorkToolNames,
   deerflow: [
     'showMap',
     ...cesiumRuntimeCoreGeometryToolNames,
@@ -140,6 +149,7 @@ export const cesiumRuntimeToolsets: Readonly<
     'loadKml',
     'playTrajectory',
     ...cesiumRuntimeSessionToolNames,
+    ...cesiumRuntimeWorkToolNames,
   ],
 } as unknown as Readonly<Record<CesiumRuntimeToolsetName, readonly string[]>>
 
@@ -149,6 +159,7 @@ export const cesiumRuntimeToolsetDescriptions: Readonly<Record<CesiumRuntimeTool
     cesiumBrowserToolsetDefinitions[name].description,
   ])),
   'map-session': 'Thread-scoped map context, user selection, uploaded assets, interaction requests, and artifact export',
+  work: 'Persistent Cesium Work versions, durable asset snapshots, restore into a new session, and anonymous read-only share links',
   deerflow: 'Curated high-level GIS surface for DeerFlow: point/line/polygon/GLB model creation, entity updates/removal, map navigation, layers, visualization, selection, 2D/3D data, and thread-scoped map context',
 } as unknown as Readonly<Record<CesiumRuntimeToolsetName, string>>
 
@@ -156,4 +167,5 @@ export const cesiumRuntimeCommandToolNames: readonly string[] = [
   ...cesiumSharedToolNames,
   ...cesiumRuntimeOnlyToolNames,
   ...cesiumRuntimeSessionToolNames,
+  ...cesiumRuntimeWorkToolNames,
 ]
