@@ -11,6 +11,7 @@ export const meshArtifact=z.discriminatedUnion('format',[
 ]);
 export const projectArtifact=z.discriminatedUnion('format',[
   ...meshArtifact.options,
+  z.strictObject({format:z.literal('ifc')}),
   z.strictObject({format:z.literal('step'),objectId:z.string().uuid()})
 ]);
 export type MeshArtifact=z.output<typeof meshArtifact>;
@@ -18,7 +19,7 @@ export type ProjectArtifact=z.output<typeof projectArtifact>;
 export type HeadGuard={revision:number;source: z.infer<typeof headSource>;digest?:string};
 
 export const artifactTypes={
-  png:'image/png',svg:'image/svg+xml', '3mf':'model/3mf',step:'model/step'
+  png:'image/png',svg:'image/svg+xml', '3mf':'model/3mf',step:'model/step',ifc:'application/x-step'
 };
 
 export function artifactOptions(query:Record<string,unknown>):ProjectArtifact{

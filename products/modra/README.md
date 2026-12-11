@@ -164,12 +164,27 @@ curl -X POST http://127.0.0.1:3211/api/admin/keys \
 | --- | --- |
 | `model_render` | 四视图 PNG。支持 `tileSize` 为 64–1024，默认 512 像素，成图宽高均为单视图的两倍 |
 | `model_engineering_drawing` | 单视图 SVG。支持 `front`、`top`、`right`，显示三角网格边线与投影外包尺寸 |
+| `model_export_ifc` | 当前已保存模型的 IFC4 三角网格，毫米制 Z-up，按源对象归组 |
 | `model_export_3mf` | 毫米制 Z-up 的 3MF 网格。开口或绕序不一致的部件可标为曲面 |
 | `model_clearance` | 可见对象的世界坐标轴对齐包围盒间隙，使用毫米。按 `thresholdMm` 筛选，使用 `offset`、`limit` 分页 |
 
 这些工具读取当前已保存的 v1 或 v2 权威主格式。工作台的导出菜单提供 3MF、四视图 PNG 和正视 SVG。下载接口为 `GET /api/projects/{id}/artifacts`，要求 `format`、`source`（v1 或 v2）和 `revision`，沿用项目 API 的会话或 API Key 空间授权。MCP 下载路径还携带快照 `digest`。版本、主格式或指定摘要不匹配时返回 409。下载由 Worker 按受保护的项目头重新生成。
 
 SVG 的尺寸为网格投影的整体外包尺寸，包含三角边线，未提供隐藏线消除、特征尺寸或公差标注。间隙结果标为 `approximate: true`，接触、重叠和间隙数值均描述对象包围盒。原生网格 CLI 限制输入为 32 MiB、500,000 个三角形，SVG 最多 100,000 个三角形，间隙检查最多 256 个对象。
+
+### IFC4 网格交换
+
+使用 MCP 的 `model_export_ifc({projectId})` 或受保护的项目产物接口（`format=ifc`）下载当前已保存的权威版本。导出将 Modra 世界坐标 `(x,y,z)` 旋转为 IFC 的 `(x,-z,y)`，单位为毫米。每个可见网格对象对应一个 `IfcBuildingElementProxy`，其各部件写入同一个形状表示。项目下生成 Site、Building 和 Storey 作为空间容器。对象的 IFC GlobalId 由项目 ID 和对象 ID 确定，重命名或切换权威格式时同一对象保留其标识。对象标签和 `ModraObject` 属性集保留源 ID、类型、颜色和图元参数。
+
+源数据没有可验证的墙体、承重或真实楼层分类。网格部件的闭合状态留空。单次导出最多 2,000 个部件、500,000 个顶点、250,000 个三角面及 32 MiB 文件。Modra 当前不支持 IFC 导入，项目模型无法无损接纳任意 IFC 网格及其编辑语义。
+
+常规测试无需 Python。安装 IfcOpenShell 到隔离环境后，可从仓库根目录运行真实 IFC4 解析、结构校验和几何读取测试。
+
+```bash
+cd products/modra/apps/server
+MODRA_IFC_VALIDATION_PYTHON="$HOME/Library/Caches/modra/ifc-validation/bin/python" \
+  node --import tsx --test src/ifc-export.test.ts
+```
 
 ### 精确 CAD 与 STEP
 

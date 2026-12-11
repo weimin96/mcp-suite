@@ -1,3 +1,4 @@
+import {exportIfc} from './ifc-export.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {exportCadObject,inspectCad,type CadCommands,type CadSelector,type CadIntersection} from './cad-kernel.js';
@@ -591,6 +592,11 @@ export class ModraService {
       if(!object)throw new Error('STEP 对象不存在');
       const {buffer,engine,inspection}=exportCadObject(project,object);
       return {...metadata,format:artifact.format,objectId:object.id,engine,inspection,byteLength:buffer.length,buffer:download?buffer:undefined};
+    }
+    if(artifact.format==='ifc'){
+      const project=head.format==='v2'?this.nativeAsProject(head.branch):head.project;
+      const buffer=exportIfc(project,this.renderHeadMesh(head));
+      return {...metadata,format:artifact.format,byteLength:buffer.length,buffer:download?buffer:undefined};
     }
     const mesh=this.renderHeadMesh(head);
     const buffer=runMeshOutput(mesh,artifact.format==='png'?['pack-render-v1',artifact.tileSize]:

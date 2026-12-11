@@ -436,6 +436,9 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
   tool('model_export_3mf','导出权威已保存模型的 3MF 网格，单位为毫米，开口网格可作为曲面导出',{
     projectId
   },({projectId})=>artifactResult(projectId,{format:'3mf'}));
+  tool('model_export_ifc','导出当前权威已保存模型的 IFC4 三角网格（毫米制 Z-up），返回受版本保护的下载路径',{
+    projectId
+  },({projectId})=>artifactResult(projectId,{format:'ifc'}));
   tool('model_clearance','分页计算可见对象的近似包围盒间隙（毫米）；重叠或接触仅指包围盒关系',{
     projectId,thresholdMm:z.number().nonnegative().default(0),
     offset:z.number().int().nonnegative().max(32640).default(0),

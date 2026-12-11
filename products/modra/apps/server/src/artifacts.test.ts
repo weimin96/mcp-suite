@@ -248,3 +248,33 @@ test('OCCT exports all exact primitives and inspects imported STEP and assembly 
     assert.equal(inspectCad(commands,undefined,undefined,{target:'base',tool:'tool'}).intersection!.volumeMm3,0);
   }
 });
+
+test('IFC downloads only the authorized and guarded saved v1 or v2 head',{timeout:30000},async t=>{
+  const {project,path,other,tool,get,post}=await fixture(t);
+  const v1=await tool('model_export_ifc');
+  assert.equal(v1.source,'v1');
+  assert.equal(v1.revision,1);
+  const download=await get(v1.downloadPath);
+  assert.equal(download.status,200);
+  assert.match(download.headers.get('content-type')!,/^application\/x-step/);
+  assert.equal(download.headers.get('content-disposition'),'attachment; filename="model-v1-r1.ifc"');
+  assert.equal((await download.arrayBuffer()).byteLength,v1.byteLength);
+  assert.equal((await get(v1.downloadPath,other)).status,404);
+  assert.equal((await get(v1.downloadPath+'&path=%2Fetc%2Fpasswd')).status,400);
+  assert.equal((await get(v1.downloadPath.replace(/digest=[a-f0-9]+/,'digest='+'0'.repeat(64)))).status,409);
+
+  assert.equal((await post(path+'/native-instances',{})).status,201);
+  const changed=await post(path+'/native-instances/commands',{baseRevision:1,commands:[
+    {op:'instantiate',sourceId:project.objects[0].id,id:crypto.randomUUID(),position:[115,2,9]}
+  ]});
+  assert.equal(changed.status,200);
+  assert.equal((await post(path+'/primary-format/v2',{legacyRevision:1,nativeRevision:2})).status,200);
+  assert.equal((await get(v1.downloadPath)).status,409);
+  const v2=await tool('model_export_ifc');
+  assert.equal(v2.source,'v2');
+  assert.equal(v2.revision,2);
+  const current=await get(v2.downloadPath);
+  assert.equal(current.status,200);
+  assert.equal((await current.arrayBuffer()).byteLength,v2.byteLength);
+  assert.ok(v2.byteLength>v1.byteLength,'v2 contains the newly saved instance');
+});
