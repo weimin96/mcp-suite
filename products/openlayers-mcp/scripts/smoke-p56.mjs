@@ -191,6 +191,8 @@ async function p6(){
   await browser('click','#geometry-cancel')
   // Identical off-target clicks must yield different geometry with snap on/off.
   // The first click is six CSS px east of the center witness, within the advertised 10 px tolerance.
+  await browser('click','#tool-draw')
+  await browser('wait','#viewer-tool-drawer.open [data-tool-pane="draw"].active')
   await browser('click','[data-mode="draw-point"]')
   assert.equal(await browser('get','attr','#feature-snap-toggle','aria-pressed'),'true')
   await clickMap(6,0)

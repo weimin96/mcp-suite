@@ -1,3 +1,32 @@
+/**
+ * Drawer positioning shared by openToolPanel and viewport changes. Kept as a
+ * separate script section so its DOM behavior can be tested without booting Cesium.
+ */
+export const VIEWER_TOOL_PANEL_POSITION_SCRIPT = `  function positionToolPanel() {
+    if (!toolDrawer || !activeTool) return
+    var trigger = document.querySelector('[data-tool="' + activeTool + '"]')
+    if (!trigger) return
+    var rect = trigger.getBoundingClientRect()
+    var drawerWidth = toolDrawer.offsetWidth || 280
+    var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0
+    var maxLeft = Math.max(10, viewportWidth - drawerWidth - 10)
+    var left = Math.max(10, Math.min(rect.left, maxLeft))
+    toolDrawer.style.left = left + 'px'
+  }
+
+  function scheduleToolPanelPosition() {
+    if (!toolDrawer || !toolDrawer.classList.contains('open')) return
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(positionToolPanel)
+      return
+    }
+    positionToolPanel()
+  }
+
+  window.addEventListener('resize', scheduleToolPanelPosition)
+  window.addEventListener('orientationchange', scheduleToolPanelPosition)
+`
+
 /** Embedded Viewer runtime: core section. */
 export const VIEWER_CORE_SCRIPT = `  var HISTORY_PREVIEW_ID = new URLSearchParams(location.search).get('historyPreview')
   if (HISTORY_PREVIEW_ID) document.body.classList.add('history-readonly')
@@ -84,6 +113,8 @@ export const VIEWER_CORE_SCRIPT = `  var HISTORY_PREVIEW_ID = new URLSearchParam
   }
   var activeTool = null
 
+${VIEWER_TOOL_PANEL_POSITION_SCRIPT}
+
   function closeToolPanel() {
     activeTool = null
     if (toolDrawer) toolDrawer.classList.remove('open')
@@ -104,13 +135,7 @@ export const VIEWER_CORE_SCRIPT = `  var HISTORY_PREVIEW_ID = new URLSearchParam
     document.querySelectorAll('[data-tool]').forEach(function (button) {
       button.classList.toggle('active', button.getAttribute('data-tool') === name)
     })
-    var trigger = document.querySelector('[data-tool="' + name + '"]')
-    if (trigger) {
-      var rect = trigger.getBoundingClientRect()
-      var drawerWidth = toolDrawer.offsetWidth || 280
-      var left = Math.max(10, Math.min(rect.left, window.innerWidth - drawerWidth - 10))
-      toolDrawer.style.left = left + 'px'
-    }
+    positionToolPanel()
   }
 
   function selectionAnchor(selection) {

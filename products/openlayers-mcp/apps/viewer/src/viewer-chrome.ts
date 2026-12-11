@@ -3,7 +3,9 @@ import {
   mountViewerToolbar,
   mountViewerToolDrawer,
   viewerButton,
+  viewerMenuButton,
   type ViewerToolbarEntry,
+  type ViewerToolDrawerPane,
 } from '@mcp-suite/viewer-ui'
 import type { MapInteractionMode } from '@openlayers-mcp/openlayers-adapter'
 
@@ -13,14 +15,13 @@ const TOOLBAR_ITEMS: readonly ViewerToolbarEntry[] = [
   { id: 'review-open', label: '编辑审核', icon: 'review', hidden: true },
   { separator: true },
   { id: 'none', label: '浏览', icon: 'hand', mode: 'none', active: true },
+  { id: 'tool-draw', label: '绘图', icon: 'edit', title: '绘制点、折线或多边形', caret: true },
+  { id: 'tool-select', label: '范围选择', icon: 'area', title: '框选地图范围', caret: true },
+  { id: 'tool-measure', label: '测量', icon: 'measure', title: '测量距离或面积', caret: true },
+  { separator: true },
   { id: 'select', label: '点选', icon: 'identify', mode: 'select' },
   { id: 'edit-geometry', label: '编辑几何', icon: 'edit', mode: 'edit-geometry', title: '点选要素，编辑 WGS84 坐标' },
   { id: 'vertices', label: '顶点', icon: 'vertex', mode: 'vertices', title: '点选要素后拖动、插入或删除顶点' },
-  { id: 'box-select', label: '框选', icon: 'rectangle', mode: 'box-select' },
-  { separator: true },
-  { id: 'draw-point', label: '画点', icon: 'point', mode: 'draw-point' },
-  { id: 'draw-line', label: '画线', icon: 'line', mode: 'draw-line' },
-  { id: 'draw-polygon', label: '画面', icon: 'polygon', mode: 'draw-polygon' },
   {
     id: 'feature-snap-toggle',
     label: '顶点吸附',
@@ -30,11 +31,41 @@ const TOOLBAR_ITEMS: readonly ViewerToolbarEntry[] = [
     title: '绘制或编辑时吸附到可见要素的顶点（10 像素）',
   },
   { separator: true },
-  { id: 'measure-distance', label: '测距', icon: 'measure', mode: 'measure-distance' },
-  { id: 'measure-area', label: '测面', icon: 'area', mode: 'measure-area' },
-  { separator: true },
   { id: 'viewer-more', label: '更多', icon: 'more', title: '更多工具' },
 ]
+
+const TOOL_PANES: readonly ViewerToolDrawerPane[] = [
+  {
+    id: 'draw',
+    title: '绘图',
+    content: [
+      viewerMenuButton({ label: '绘制点', description: '单击地图保存一个点图层', icon: 'point', data: { mode: 'draw-point' } }),
+      viewerMenuButton({ label: '绘制折线', description: '逐点绘制不闭合的路径或线段', icon: 'line', data: { mode: 'draw-line' } }),
+      viewerMenuButton({ label: '绘制多边形', description: '逐点绘制闭合区域', icon: 'polygon', data: { mode: 'draw-polygon' } }),
+    ].join(''),
+  },
+  {
+    id: 'select',
+    title: '范围选择',
+    content: [
+      viewerMenuButton({ label: '矩形框选', description: '拖动鼠标框选地图范围', icon: 'rectangle', data: { mode: 'box-select' } }),
+    ].join(''),
+  },
+  {
+    id: 'measure',
+    title: '测量',
+    content: [
+      viewerMenuButton({ label: '测量距离', description: '逐点绘制路线并计算总长度', icon: 'measure', data: { mode: 'measure-distance' } }),
+      viewerMenuButton({ label: '测量面积', description: '逐点绘制多边形并计算面积', icon: 'polygon', data: { mode: 'measure-area' } }),
+    ].join(''),
+  },
+]
+
+const CATEGORY_PANES: Readonly<Record<string, string>> = {
+  'tool-draw': 'draw',
+  'tool-select': 'select',
+  'tool-measure': 'measure',
+}
 
 export interface ViewerChromeHandlers {
   onModeChange(mode: MapInteractionMode): void
@@ -96,6 +127,13 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
         const mode = item.mode as MapInteractionMode
         setMode(mode)
         options.handlers.onModeChange(mode)
+        drawer.close()
+        return
+      }
+      const pane = CATEGORY_PANES[item.id]
+      if (pane) {
+        drawer.toggle(pane)
+        syncCategoryState()
         return
       }
       if (item.id === 'feature-snap-toggle') {
@@ -115,6 +153,7 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
       }
       if (item.id === 'viewer-more') {
         drawer.toggle('view')
+        syncCategoryState()
       }
     },
   })
@@ -127,6 +166,7 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
     id: 'viewer-tool-drawer',
     label: '辅助工具',
     panes: [
+      ...TOOL_PANES,
       {
         id: 'view',
         title: '视图',
@@ -149,8 +189,38 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
       },
     ],
   })
+
+  const categoryButtons = new Map(Object.entries(CATEGORY_PANES).map(([itemId, paneId]) => {
+    const button = query<HTMLButtonElement>(toolbar.element, `#${itemId}`)
+    button.setAttribute('aria-haspopup', 'dialog')
+    button.setAttribute('aria-controls', drawer.element.id)
+    button.setAttribute('aria-expanded', 'false')
+    return [paneId, button] as const
+  }))
+
+  function syncCategoryState(): void {
+    const openPane = drawer.isOpen() ? drawer.getActivePane() : undefined
+    for (const [paneId, button] of categoryButtons) {
+      const active = openPane === paneId
+      button.setAttribute('aria-expanded', String(active))
+      button.classList.toggle('active', active)
+    }
+  }
+
+  const drawerObserver = new MutationObserver(syncCategoryState)
+  drawerObserver.observe(drawer.element, { attributes: true, attributeFilter: ['class', 'aria-hidden'] })
+
   const drawerClick = (event: MouseEvent): void => {
-    const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-chrome-action]') : null
+    if (!(event.target instanceof Element)) return
+    const modeButton = event.target.closest<HTMLElement>('[data-mode]')
+    if (modeButton && drawer.element.contains(modeButton)) {
+      const mode = modeButton.dataset.mode as MapInteractionMode
+      setMode(mode)
+      options.handlers.onModeChange(mode)
+      drawer.close()
+      return
+    }
+    const target = event.target.closest<HTMLElement>('[data-chrome-action]')
     if (!target || !drawer.element.contains(target)) return
     if (target.dataset.chromeAction === 'layers') options.handlers.onOpenLayerTree()
     else if (target.dataset.chromeAction === 'reset-view') options.handlers.onResetView()
@@ -159,12 +229,16 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
   drawer.element.addEventListener('click', drawerClick)
 
   function setMode(mode: MapInteractionMode): void {
-    for (const button of toolbar.element.querySelectorAll<HTMLElement>('[data-mode]')) {
-      const active = button.dataset.mode === mode
-      button.classList.toggle('active', active)
-      button.setAttribute('aria-pressed', String(active))
+    for (const root of [toolbar.element, drawer.element]) {
+      for (const button of root.querySelectorAll<HTMLElement>('[data-mode]')) {
+        const active = button.dataset.mode === mode
+        button.classList.toggle('active', active)
+        button.setAttribute('aria-pressed', String(active))
+      }
     }
   }
+
+  setMode('none')
 
   return {
     toolbar: toolbar.element,
@@ -181,6 +255,7 @@ export function mountViewerChrome(options: ViewerChromeOptions): ViewerChromeCon
     },
     setMode,
     destroy: () => {
+      drawerObserver.disconnect()
       drawer.element.removeEventListener('click', drawerClick)
       toolbar.destroy()
       drawer.destroy()
