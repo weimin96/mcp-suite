@@ -35,6 +35,8 @@ export type {
   CesiumLayerStyleTransform,
 } from './layer-capabilities'
 export type {
+  CesiumLayerOrder,
+  CesiumLayerOrderGroup,
   CesiumToolAnnotations,
   CesiumToolContract,
   CesiumToolLocale,

@@ -27,6 +27,7 @@ const sessionId = new URLSearchParams(location.search).get('sessionId') || 'defa
 const layerToggle = $<HTMLButtonElement>('layer-toggle')
 const layerDrawer = $('layer-drawer')
 const toggleLayerDrawer = (open: boolean): void => {
+  if (!open && layerDrawer.contains(document.activeElement)) layerToggle.focus()
   layerDrawer.setAttribute('aria-hidden', String(!open))
   if (open) layerDrawer.removeAttribute('inert')
   else layerDrawer.setAttribute('inert', '')
@@ -38,7 +39,7 @@ const toggleLayerDrawer = (open: boolean): void => {
 toggleLayerDrawer(false)
 layerToggle.addEventListener('click', () => toggleLayerDrawer(layerToggle.getAttribute('aria-expanded') !== 'true'))
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && layerToggle.getAttribute('aria-expanded') === 'true') {
+  if (event.key === 'Escape' && !document.querySelector('dialog[open]') && layerToggle.getAttribute('aria-expanded') === 'true') {
     toggleLayerDrawer(false)
     layerToggle.focus()
   }
@@ -74,16 +75,6 @@ const mapToast = $('map-toast')
 
 const layerFilter = $<HTMLInputElement>('layer-filter')
 const filterSelected = $<HTMLButtonElement>('layer-filter-selected')
-
-// The two segments are presentational in this iteration: keep the first marked
-// as current and announce that neither switches content.
-document.querySelectorAll<HTMLButtonElement>('.drawer-tab').forEach(tab => {
-  const current = tab.dataset.tabActive === 'true'
-  tab.classList.toggle('active', current)
-  if (current) tab.setAttribute('aria-current', 'true')
-  tab.setAttribute('aria-disabled', 'true')
-  tab.addEventListener('click', event => event.preventDefault())
-})
 
 function applyLayerFilter(): void {
   const keyword = layerFilter.value.trim().toLocaleLowerCase()
@@ -238,6 +229,136 @@ const workflow=mountFeatureWorkflow({execute,exportSelection:(id,ids)=>adapter.e
   reviewRevision:()=>session.reviewEnabled?session.mapRevision:undefined,draftReview:review.draft,
   durable:()=>session.durable, revisions:(layer,ids)=>adapter.selectionRevisions(layer,ids),
   startBox:()=>document.querySelector<HTMLButtonElement>('[data-mode="box-select"]')?.click()})
+const maxGeoJsonBytes = 10 * 1024 * 1024
+const layerImport = $<HTMLDialogElement>('layer-import')
+const importForm = $<HTMLFormElement>('layer-import-form')
+const importFields = $<HTMLFieldSetElement>('layer-import-fields')
+const importSource = $<HTMLSelectElement>('layer-import-source')
+const importFile = $<HTMLInputElement>('feature-file')
+const importUrl = $<HTMLInputElement>('layer-import-url')
+const importError = $('layer-import-error')
+const importProgress = $('layer-import-progress')
+const importClose = $<HTMLButtonElement>('layer-import-close')
+const importSubmit = $<HTMLButtonElement>('layer-import-submit')
+
+function updateImportSource(): void {
+  const remote = importSource.value === 'url'
+  $('layer-import-local').hidden = importFile.disabled = remote
+  $('layer-import-remote').hidden = importUrl.disabled = importSubmit.hidden = importSubmit.disabled = !remote
+  importError.textContent = ''
+}
+
+async function fetchGeoJson(url: URL): Promise<string> {
+  const signal = AbortSignal.timeout(15_000)
+  try {
+    const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal })
+    if (!response.ok || Number(response.headers.get('Content-Length')) > maxGeoJsonBytes) {
+      await response.body?.cancel()
+      if (!response.ok) throw new Error(`URL 请求失败（HTTP ${response.status}）`)
+      throw new Error('GeoJSON 超过 10 MiB')
+    }
+    if (!response.body) throw new Error('URL 响应没有内容')
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    const chunks: string[] = []
+    let size = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        size += value.byteLength
+        if (size > maxGeoJsonBytes) {
+          await reader.cancel()
+          throw new Error('GeoJSON 超过 10 MiB')
+        }
+        chunks.push(decoder.decode(value, { stream: true }))
+      }
+      chunks.push(decoder.decode())
+      return chunks.join('')
+    } finally {
+      reader.releaseLock()
+    }
+  } catch (error) {
+    if (signal.aborted) throw new Error('读取 GeoJSON 超时（15 秒）')
+    if (error instanceof TypeError) throw new Error('无法读取 GeoJSON URL，请检查网络和源站的 CORS 设置')
+    throw error
+  }
+}
+
+function parseLayerJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new Error('JSON 格式无效，请检查 GeoJSON 内容')
+  }
+}
+
+async function importLayer(source: File | URL): Promise<void> {
+  if (importFields.disabled) return
+  importError.textContent = ''
+  importProgress.textContent = source instanceof File ? '正在读取文件…' : '正在下载 GeoJSON…'
+  importFields.disabled = importClose.disabled = importSubmit.disabled = true
+  try {
+    let data: unknown
+    let filename: string
+    if (source instanceof File) {
+      filename = source.name
+      if (/\.zip$/i.test(filename)) {
+        data = await (await import('./shapefile-import.js')).importShapefileZip(source)
+      } else {
+        if (!/\.(geojson|json)$/i.test(filename)) throw new Error('请选择 .geojson、.json 或 Shapefile .zip 文件')
+        if (source.size > maxGeoJsonBytes) throw new Error('GeoJSON 超过 10 MiB')
+        data = parseLayerJson(await source.text())
+      }
+    } else {
+      filename = source.pathname.split('/').pop() || source.hostname
+      data = parseLayerJson(await fetchGeoJson(source))
+    }
+    const name = filename.replace(/\.(geojson|json|zip)$/i, '').trim().slice(0, 200) || '导入图层'
+    importProgress.textContent = '正在添加到会话…'
+    const { featureCount } = await execute('add_geojson_layer', { name, data }) as { featureCount: number }
+    await renderLayers()
+    layerImport.close()
+    showToast(`已导入 ${featureCount} 个要素`)
+  } catch (error) {
+    const message = editingMessage(error)
+    const detail = message === 'Expected a GeoJSON FeatureCollection' || message === 'GeoJSON must be an object'
+      ? '请选择包含 features 数组的 GeoJSON FeatureCollection'
+      : message
+    if (layerImport.open) importError.textContent = `添加图层失败：${detail}`
+    else showToast(`添加图层失败：${detail}`)
+  } finally {
+    importProgress.textContent = ''
+    importFile.value = ''
+    importFields.disabled = importClose.disabled = false
+    importSubmit.disabled = importUrl.disabled
+  }
+}
+
+$('choose-feature-file').addEventListener('click', () => {
+  importForm.reset()
+  updateImportSource()
+  layerImport.showModal()
+})
+importSource.addEventListener('change', updateImportSource)
+importUrl.addEventListener('input', () => { importError.textContent = '' })
+importClose.addEventListener('click', () => layerImport.close())
+layerImport.addEventListener('cancel', event => { if (importFields.disabled) event.preventDefault() })
+importFile.addEventListener('change', () => {
+  const file = importFile.files?.[0]
+  if (file) void importLayer(file)
+})
+importForm.addEventListener('submit', event => {
+  event.preventDefault()
+  if (importUrl.disabled) return
+  const url = URL.parse(importUrl.value.trim())
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    importError.textContent = '请输入不含账号或密码的 HTTP(S) URL'
+    return
+  }
+  void importLayer(url)
+})
+
 const sourcePanel=mountBusinessLayerPanel($('business-layer-panel'),{reload:refreshCatalog,catalogIssue:()=>catalogIssue,
   preview:async(id,signal)=>{
     if(!session.ready)throw new Error('请等待会话连接后再预览')
@@ -317,18 +438,98 @@ function handleMapEvent(event: MapViewerEvent): void {
   }
 }
 
+let draggedLayerIndex: number | undefined
+let dropRow: HTMLElement | undefined
+function clearLayerDrop(): void {
+  if (dropRow) delete dropRow.dataset.drop
+  dropRow = undefined
+}
+function resetLayerDrag(): void {
+  draggedLayerIndex = undefined
+  clearLayerDrop()
+}
+
+async function moveSessionLayer(id: string, index: number, focusDirection?: 'up' | 'down'): Promise<void> {
+  if (!session.ready || session.busy) return
+  try {
+    await execute('move_layer', { id, index })
+    showToast('已更新图层顺序')
+  } catch (error) {
+    reportFailure(error)
+  } finally {
+    await renderLayers()
+    if (focusDirection) {
+      const buttons = layerList.querySelectorAll<HTMLButtonElement>(
+        `[data-layer-id="${CSS.escape(id)}"] .layer-order:not(:disabled)`)
+      const target = [...buttons].find(button => button.dataset.direction === focusDirection) ?? buttons[0]
+      target?.focus()
+    }
+  }
+}
+
 async function renderLayers(): Promise<void> {
   const layers = await adapter.execute('list_layers', {}) as MapLayerSummary[]
   workflow.refreshLayers(layers)
+  resetLayerDrag()
   if (layers.length === 0) {
     layerList.innerHTML = '<div class="empty-state">暂无图层</div>'
     return
   }
 
-  layerList.replaceChildren(...layers.map(layer => {
+  layerList.replaceChildren(...layers.map((layer, index) => {
     const row = document.createElement('div')
     row.className = 'layer-row'
     row.dataset.filterName = layer.name
+    row.dataset.layerId = layer.id
+    const grip = document.createElement('span')
+    grip.className = 'layer-grip'
+    grip.textContent = '⠿'
+    grip.title = '拖动调整顺序'
+    grip.setAttribute('aria-hidden', 'true')
+    grip.draggable = true
+    grip.addEventListener('dragstart', event => {
+      if (!event.dataTransfer) return
+      draggedLayerIndex = index
+      event.dataTransfer.setData('text/plain', layer.name)
+      event.dataTransfer.effectAllowed = 'move'
+    })
+    grip.addEventListener('dragend', resetLayerDrag)
+    row.addEventListener('dragover', event => {
+      if (draggedLayerIndex === undefined || draggedLayerIndex === index || !event.dataTransfer) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      clearLayerDrop()
+      dropRow = row
+      row.dataset.drop = index > draggedLayerIndex ? 'above' : 'below'
+    })
+    row.addEventListener('dragleave', event => {
+      if (dropRow === row && !(event.relatedTarget instanceof Node && row.contains(event.relatedTarget))) clearLayerDrop()
+    })
+    row.addEventListener('drop', event => {
+      if (draggedLayerIndex === undefined || draggedLayerIndex === index) return
+      event.preventDefault()
+      const dragged = layers[draggedLayerIndex]!
+      resetLayerDrag()
+      void moveSessionLayer(dragged.id, index)
+    })
+    const actions = document.createElement('div')
+    actions.className = 'layer-row-actions'
+    for (const [direction, delta, symbol, caption] of [
+      ['up', 1, '↑', '上移'],
+      ['down', -1, '↓', '下移'],
+    ] as const) {
+      const orderButton = document.createElement('button')
+      orderButton.type = 'button'
+      orderButton.className = 'icon-button layer-order'
+      orderButton.dataset.direction = direction
+      orderButton.textContent = symbol
+      orderButton.title = caption
+      orderButton.setAttribute('aria-label', `${caption} ${layer.name}`)
+      const destination = index + delta
+      orderButton.disabled = destination < 0 || destination >= layers.length
+      orderButton.addEventListener('click', () => void moveSessionLayer(layer.id, destination, direction))
+      actions.append(orderButton)
+    }
     const label = document.createElement('label')
     label.className = 'layer-label'
     const checkbox = document.createElement('input')
@@ -365,7 +566,7 @@ async function renderLayers(): Promise<void> {
       void execute('remove_layer', { id: layer.id }).catch(reportFailure).finally(renderLayers)
     })
     label.append(checkbox, layerIcon(), name)
-    row.append(label,count)
+    row.append(grip,label,count)
     if(layer.type==='remote-vector'){
       row.classList.add('viewport-row')
       count.textContent='WFS · 只读'
@@ -374,16 +575,18 @@ async function renderLayers(): Promise<void> {
       row.append(note)
       if(layer.viewport?.state==='error'){
         const retry=document.createElement('button');retry.type='button';retry.textContent='重试'
-        retry.onclick=()=>adapter.refreshViewport(layer.id);row.append(retry)
+        retry.onclick=()=>adapter.refreshViewport(layer.id);actions.append(retry)
       }
     }else if(layer.type!=='raster'){
       const table=document.createElement('button');table.type='button';table.className='layer-download';table.textContent='属性'
       table.setAttribute('aria-label','属性表 '+layer.name);table.onclick=()=>workflow.open(layer.id)
-      row.append(table,download)
+      actions.append(table,download)
     }
-    row.append(remove)
+    actions.append(remove)
+    row.append(actions)
     return row
-  }))
+  }).reverse())
+  applyLayerFilter()
 }
 
 function connect(): void {

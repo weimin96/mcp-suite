@@ -174,11 +174,32 @@ ${authMarkup}
       </div>
     </div>
     <div class="layer-scroll">
+      <details class="layer-add">
+        <summary>添加</summary>
+        <form id="layerAddForm" class="layer-add-form">
+          <label for="layerAddSource">来源</label>
+          <select id="layerAddSource"><option value="file">本地文件</option><option value="url">GeoJSON URL</option></select>
+          <div id="layerAddFileField">
+            <label for="layerAddFile">GeoJSON 或 JSON（最大 10 MB）</label>
+            <input id="layerAddFile" type="file" accept=".geojson,.json" required>
+          </div>
+          <div id="layerAddUrlField" hidden>
+            <label for="layerAddUrl">GeoJSON URL</label>
+            <input id="layerAddUrl" type="url" placeholder="https://" disabled required>
+          </div>
+          ${viewerButton({ id: 'layerAddSubmit', label: '添加图层', type: 'submit', className: 'ui-btn-primary' })}
+          <div class="layer-feedback" id="layerAddStatus" role="status" aria-live="polite"></div>
+        </form>
+      </details>
       <section id="defaultLayerSection" hidden aria-label="默认图层">
         <h3>默认图层</h3><div id="defaultLayerTree"></div>
       </section>
       <div id="defaultLayerStatus" role="status" aria-live="polite"></div>
-      <section aria-label="会话图层"><h3>会话图层</h3><div class="layers layer-tree" id="layerList"></div></section>
+      <section aria-label="会话图层">
+        <h3>会话图层</h3>
+        <div class="layer-feedback layer-order-feedback" id="layerOrderStatus" role="status" aria-live="polite"></div>
+        <div class="layers layer-tree" id="layerList"></div>
+      </section>
     </div>
   </div>
 </div>

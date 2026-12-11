@@ -36,6 +36,8 @@ const EXPECTED_TOOLSETS = {
     'addGeoJsonLayer',
     'addGeoJsonPrimitive',
     'listLayers',
+    'listOrderedLayers',
+    'reorderLayers',
     'getLayerCapabilities',
     'getLayerSchema',
     'removeLayer',

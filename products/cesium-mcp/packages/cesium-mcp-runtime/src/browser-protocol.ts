@@ -15,6 +15,7 @@ export const BROWSER_SESSION_EVENT_TYPES = [
   'layer.styleChanged',
   'layer.visibilityChanged',
   'layer.removed',
+  'layer.orderChanged',
   'layers.cleared',
   'export.created',
 ] as const

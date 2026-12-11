@@ -56,7 +56,7 @@ export const cesiumBrowserToolsetDefinitions: Readonly<
   },
   layer: {
     description: 'GeoJSON, layer discovery, visibility, styling, removal, and basemaps',
-    names: ['addGeoJsonLayer', 'addGeoJsonPrimitive', 'listLayers', 'getLayerCapabilities', 'getLayerSchema', 'removeLayer', 'clearAll', 'setLayerVisibility', 'updateLayerStyle', 'setBasemap'],
+    names: ['addGeoJsonLayer', 'addGeoJsonPrimitive', 'listLayers', 'listOrderedLayers', 'reorderLayers', 'getLayerCapabilities', 'getLayerSchema', 'removeLayer', 'clearAll', 'setLayerVisibility', 'updateLayerStyle', 'setBasemap'],
   },
   camera: {
     description: 'Advanced camera targeting, orbit, and input options',

@@ -7,7 +7,6 @@ type Id=string|number
 type Row={featureId:Id;revision:string;properties:Record<string,unknown>|null;geometryType:string|null}
 type Page={total:number;offset:number;nextOffset:number|null;rows:Row[]}
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T
-const errorText=(e:unknown)=>e instanceof Error?e.message:String(e)
 function button(text:string,click:()=>void) {const b=document.createElement('button');b.type='button';b.textContent=text;b.onclick=click;return b}
 export {downloadFeatures}
 export function mountFeatureWorkflow(opts:{
@@ -16,7 +15,7 @@ export function mountFeatureWorkflow(opts:{
   reviewRevision?:()=>number|undefined;draftReview?:(base:number,p:Record<string,unknown>)=>void
   exportSelection:(layer:string,ids:Id[])=>unknown; afterEdit:()=>Promise<void>; notify:(msg:string)=>void;startBox:()=>void
 }) {
-  const dlg=$<HTMLDialogElement>('feature-table'), input=$<HTMLInputElement>('feature-file')
+  const dlg=$<HTMLDialogElement>('feature-table')
   const layerSelect=$<HTMLSelectElement>('feature-layer'), errors=$('feature-error')
   const record=$<HTMLFormElement>('feature-record'), json=$<HTMLTextAreaElement>('feature-edit-json')
   let available:MapLayerSummary[]=[],layerId='',filter:Record<string,unknown>|undefined,bbox:number[]|undefined
@@ -103,15 +102,6 @@ export function mountFeatureWorkflow(opts:{
     }
     closeEditor();await opts.afterEdit();await load()
   })}
-  $('choose-feature-file').onclick=()=>input.click()
-  input.onchange=()=>{const file=input.files?.[0];input.value='';if(!file)return
-    void (async()=>{let data:unknown
-      if(/\.zip$/i.test(file.name))data=await (await import('./shapefile-import.js')).importShapefileZip(file)
-      else {if(file.size>32*1024*1024)throw new Error('GeoJSON 超过 32 MiB');data=JSON.parse((await file.text()).replace(/^\uFEFF/,''))}
-      const name=file.name.replace(/\.(geojson|json|zip)$/i,'').slice(0,200)||'导入图层'
-      const result=await opts.execute('add_geojson_layer',{name,data}) as {featureCount:number}
-      await opts.afterEdit();opts.notify('已导入 '+result.featureCount+' 个要素')
-    })().catch(e=>opts.notify(errorText(e)))}
   return {
     refreshLayers,open:(id:string)=>open(id),
     select:(id:string,featureId:Id)=>{lastClicked={layerId:id,ids:new Set([featureId])}},

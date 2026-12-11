@@ -285,6 +285,11 @@ export const cesiumExtendedToolContracts: readonly CesiumToolContract[] = [
     show: booleanSchema,
   }, [], { untrustedContentHint: true }),
   tool('listLayers', 'List all layers currently managed by the page.', {}, [], { readOnlyHint: true }),
+  tool('listOrderedLayers', 'List managed Cesium layers in their real render order and label reorderable layer groups.', {}, [], { readOnlyHint: true }),
+  tool('reorderLayers', 'Reorder layers within one Cesium render collection (top first); cross-collection reorders are unsupported.', {
+    layerIds: { type: 'array', items: idSchema, minItems: 2, maxItems: 256 },
+  }, ['layerIds']),
+
   tool('getLayerCapabilities', 'List supported layer families. Without capabilityId returns a compact index; with capabilityId returns the full editable controls, ranges, and style buckets for that family.', {
     capabilityId: { ...stringSchema, maxLength: 100 },
   }, [], { readOnlyHint: true }),

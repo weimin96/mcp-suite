@@ -1,5 +1,5 @@
 import type { ColorInput } from './utils'
-import type { CesiumLayerStyleControl } from 'cesium-mcp-contracts'
+import type { CesiumLayerOrderGroup, CesiumLayerStyleControl } from 'cesium-mcp-contracts'
 
 // ==================== Command & Result ====================
 
@@ -72,6 +72,7 @@ export interface LayerInfo {
   visible: boolean
   color: string
   dataRefId?: string
+  orderGroup?: CesiumLayerOrderGroup
   style?: LayerStyle
   labelField?: string
   labelStyle?: GeoJsonLabelStyle

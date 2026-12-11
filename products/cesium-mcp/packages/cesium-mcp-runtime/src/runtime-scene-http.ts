@@ -7,6 +7,7 @@ import { AssetInputError, AssetLimitError, DEFAULT_MAX_ASSET_UPLOAD_BYTES } from
 import type { GeoJsonFeatureCollection } from './asset-store.js'
 import { MapPreviewLimitError } from './asset-geojson-preview.js'
 import { DrawingInputError, parseViewerDrawing, parseViewerDrawingEdit } from './drawing-geometry.js'
+import { MAX_GEOJSON_UPLOAD_BYTES, parseGeoJsonUpload } from './geojson-upload.js'
 import { GeometryEntityNotFoundError } from './entity-geojson.js'
 import { errorCauseOf } from './error-cause.js'
 import { CESIUM_SESSION_HEADER, resolveMapRequestContext } from './map-request-context.js'
@@ -171,6 +172,24 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
     }
     res.writeHead(status, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ error: message }))
+  }
+
+  async function uploadGeoJson(req: IncomingMessage, url: URL, sessionId: string) {
+    const contentType = req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase()
+    if (contentType !== 'application/geo+json' && contentType !== 'application/json') {
+      throw new AssetHttpError(415, 'GeoJSON 上传需要 JSON 请求体')
+    }
+    const fileName = validateUploadFileName(url.searchParams.get('filename') || '地图数据.geojson')
+    if (!/[.](geojson|json)$/i.test(fileName)) {
+      throw new AssetInputError('请选择 .geojson 或 .json 文件')
+    }
+    const geoJson = parseGeoJsonUpload(await readRequestBodyWithLimit(req, MAX_GEOJSON_UPLOAD_BYTES))
+    return assetStore.createGeoJsonArtifact({
+      sessionId,
+      fileName,
+      geoJson,
+      metadata: { crs: 'EPSG:4326', featureCount: geoJson.features.length },
+    })
   }
 
   async function handleAssetHttpRequest(
@@ -523,7 +542,7 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
       }
     }
 
-    const uploadMatch = parsed.pathname.match(/^\/api\/sessions\/([^/]+)\/assets$/)
+    const uploadMatch = parsed.pathname.match(/^\/api\/sessions\/([^/]+)\/assets(?:\/(geojson))?$/)
     if (uploadMatch) {
       try {
         const pathSessionId = decodeAssetPathSegment(uploadMatch[1]!, 'session')
@@ -535,7 +554,8 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
           )
         }
 
-        if (req.method === 'GET') {
+        const geoJsonUpload = uploadMatch[2] === 'geojson'
+        if (!geoJsonUpload && req.method === 'GET') {
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify(assetStore.list(requestSessionId)))
           return true
@@ -544,13 +564,12 @@ export function createSceneHttpHandler(dependencies: SceneHttpDependencies) {
           throw new AssetHttpError(405, 'Method not allowed')
         }
 
-        const file = await readMultipartAssetFile(req)
-        const asset = await assetStore.createShapefileZip({
-          sessionId: requestSessionId,
-          fileName: file.fileName,
-          mimeType: file.mimeType,
-          bytes: file.bytes,
-        })
+        const asset = geoJsonUpload
+          ? await uploadGeoJson(req, parsed, requestSessionId)
+          : await assetStore.createShapefileZip({
+              sessionId: requestSessionId,
+              ...await readMultipartAssetFile(req),
+            })
         const eventId = `asset_uploaded_${asset.assetId}`
         const eventPayload = {
           assetId: asset.assetId,

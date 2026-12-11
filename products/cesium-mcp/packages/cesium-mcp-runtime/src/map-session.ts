@@ -1185,6 +1185,27 @@ export class MapSessionManager {
         }
         break
       }
+      case 'layer.orderChanged': {
+        const parsed = z.object({
+          layerIds: z.array(z.string().min(1).max(256)).min(2).max(DEFAULT_MAP_LAYER_LIMIT),
+        }).strict().safeParse(event.payload)
+        if (!parsed.success || new Set(parsed.data.layerIds).size !== parsed.data.layerIds.length) {
+          throw new Error('Invalid layer.orderChanged event')
+        }
+        // Viewer-only layers can share a collection with persisted layers.
+        // Reorder existing state only, without introducing ephemeral references.
+        const byId = new Map(entry.state.layers.map(layer => [layer.id, layer]))
+        const ordered = parsed.data.layerIds.flatMap(id => {
+          const layer = byId.get(id)
+          return layer ? [layer] : []
+        })
+        const selected = new Set(ordered.map(layer => layer.id))
+        mutation = state => {
+          let index = 0
+          state.layers = state.layers.map(layer => selected.has(layer.id) ? ordered[index++]! : layer)
+        }
+        break
+      }
       case 'layer.removed': {
         const parsed = layerRemovedEventSchema.safeParse(event.payload)
         if (!parsed.success) {

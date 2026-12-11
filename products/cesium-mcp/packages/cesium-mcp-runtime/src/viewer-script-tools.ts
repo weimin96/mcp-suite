@@ -181,9 +181,12 @@ export const VIEWER_TOOLS_SCRIPT = `  // ---------- 7. 命令封装 ----------
               cluster: params.cluster || undefined,
             },
           }
-          syncPromise = sendSessionEvent('layer.added', payload).catch(function (err) {
-            log('error', '图层新增状态同步失败：' + (err && err.message ? err.message : String(err)))
-          })
+          syncPromise = sendSessionEvent('layer.added', payload)
+          if (!params.strictEvent) {
+            syncPromise = syncPromise.catch(function (err) {
+              log('error', '图层新增状态同步失败：' + (err && err.message ? err.message : String(err)))
+            })
+          }
         }
         return syncPromise.then(function () {
           updateMapLegend(params)
@@ -247,6 +250,7 @@ export const VIEWER_TOOLS_SCRIPT = `  // ---------- 7. 命令封装 ----------
       restoredSelection: false,
     }
     var restoreLayers = Array.isArray(params.layers) ? params.layers : []
+    var restoredLayerIds = []
     var generation = ++restoreGeneration
     var repairLegacyView = false
     suppressViewSync = true
@@ -332,6 +336,7 @@ export const VIEWER_TOOLS_SCRIPT = `  // ---------- 7. 命令封装 ----------
             }
             return updates.then(function () {
               rememberRestoredRuntimeLayer(layer.id, actualId, layer.assetId)
+              restoredLayerIds.push(actualId)
               summary.restoredLayers++
             })
           })
@@ -339,6 +344,8 @@ export const VIEWER_TOOLS_SCRIPT = `  // ---------- 7. 命令封装 ----------
       })
       return chain.then(function () {
         return pruneObsoleteRestoredRuntimeLayers(params.layers)
+      }).then(function () {
+        return restoreLayerOrder(restoredLayerIds)
       }).then(function () {
         // Entity creations, including GLB models, are not asset-backed layers.
         // Reconcile them independently and only after the scene layer intent.

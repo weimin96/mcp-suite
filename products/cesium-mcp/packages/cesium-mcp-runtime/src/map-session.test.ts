@@ -3,6 +3,28 @@ import { describe, expect, it } from 'vitest'
 import { MapSessionManager, MapSessionVersionConflictError, MapSessionCapacityError, MAX_SELECTION_POLYGON_POINTS } from './map-session.js'
 
 describe('MapSessionManager', () => {
+  it('persists and checkpoints layer drag order without adding duplicate layers', () => {
+    const sessions = new MapSessionManager()
+    const sessionId = 'reordered-layer-session'
+    for (const id of ['a', 'b', 'c']) {
+      sessions.registerVisualizationLayer(sessionId, 'registered-' + id, { assetId: 'asset-' + id },
+        { id, name: id.toUpperCase(), dataRefId: 'asset-' + id, visible: true })
+    }
+    expect(sessions.get(sessionId)!.layers.map(layer => layer.id)).toEqual(['a', 'b', 'c'])
+    sessions.applyBrowserEvent(sessionId, {
+      eventId: 'drag-event-1', type: 'layer.orderChanged',
+      payload: { layerIds: ['c', 'a', 'b'] },
+    })
+    expect(sessions.get(sessionId)!.layers.map(layer => layer.id)).toEqual(['c', 'a', 'b'])
+    const checkpoint = sessions.createSceneCheckpoint(sessionId, { runId: 'layer-reorder-checkpoint' })
+    expect(checkpoint.state.layers.map(layer => layer.id)).toEqual(['c', 'a', 'b'])
+    expect(() => sessions.applyBrowserEvent(sessionId, {
+      eventId: 'invalid-drag', type: 'layer.orderChanged',
+      payload: { layerIds: ['a', 'a'] },
+    })).toThrow()
+    expect(sessions.get(sessionId)!.layers.map(layer => layer.id)).toEqual(['c', 'a', 'b'])
+  })
+
   it('versions replayable point, line and 3D model intents with stable IDs and merged updates', () => {
     const sessions = new MapSessionManager()
     const sid = 'entity-intent-session'

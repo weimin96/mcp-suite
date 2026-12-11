@@ -24,3 +24,10 @@ export interface CesiumToolContract {
   annotations: CesiumToolAnnotations
   localizations: Readonly<Record<CesiumToolLocale, CesiumToolLocalization>>
 }
+
+/** Collections with an explicit Cesium draw order. IDs are ordered bottom to top. */
+export type CesiumLayerOrderGroup = 'imagery' | 'dataSource' | 'primitive'
+
+export interface CesiumLayerOrder {
+  layerIds: string[]
+}

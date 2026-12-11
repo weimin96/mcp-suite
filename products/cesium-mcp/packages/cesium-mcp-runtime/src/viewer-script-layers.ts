@@ -2,7 +2,7 @@
 export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
   function refreshLayers() {
     if (!bridge || !layerListEl) return Promise.resolve()
-    return bridge.execute({ action: 'listLayers', params: {} }).then(function (res) {
+    return bridge.execute({ action: 'listOrderedLayers', params: {} }).then(function (res) {
       renderLayers((res && res.data && res.data.layers) || [])
     }).catch(function (err) {
       log('error', '读取图层失败：' + (err && err.message ? err.message : String(err)))
@@ -287,7 +287,11 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
     return result
   }
 
+  var visibleLayerRows = []
+  var draggedLayerId = null
+
   function renderLayers(layers) {
+    visibleLayerRows = layers.slice()
     if (!layerListEl) return
     syncAttributeTable(layers)
     sessionLayerCount = layers.length
@@ -303,13 +307,24 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
       var type = escapeHtml(l.type || '')
       var typeLabel = escapeHtml(layerTypeLabel(l.type || ''))
       html += '<div class="layer-tree-entry">'
-      html += '<div class="layer-tree-row">'
+      html += '<div class="layer-tree-row" data-layer-id="' + id + '">'
+      html += l.orderGroup
+        ? '<span class="layer-drag-handle" draggable="true" data-drag-id="' + id + '" title="拖动排序" aria-label="拖动排序">⠿</span>'
+        : '<span class="layer-drag-placeholder" title="该类型暂不支持重排">·</span>'
       html += '<input type="checkbox" data-act="toggle" data-id="' + id + '" title="显示或隐藏图层" data-tooltip="显示或隐藏图层"' + (l.visible !== false ? ' checked' : '') + '>'
       html += '<span class="layer-tree-main">'
       html += '<span class="layer-tree-name">' + escapeHtml(l.name || l.id) + '</span>'
       html += '<span class="layer-tree-type">' + typeLabel + '</span>'
       html += '</span>'
       html += '<span class="layer-tree-actions">'
+      if (l.orderGroup) {
+        var peers = layers.filter(function (item) { return item.orderGroup === l.orderGroup })
+        var peerIndex = peers.findIndex(function (item) { return item.id === l.id })
+        html += '<button type="button" class="layer-order-button" data-tooltip="上移图层" data-act="order-up" data-id="' + id + '"' +
+          (peerIndex <= 0 ? ' disabled' : '') + ' title="上移图层" data-tooltip="上移图层" aria-label="上移 ' + escapeHtml(l.name || l.id) + '">↑</button>'
+        html += '<button type="button" class="layer-order-button" data-tooltip="下移图层" data-act="order-down" data-id="' + id + '"' +
+          (peerIndex >= peers.length - 1 ? ' disabled' : '') + ' title="下移图层" data-tooltip="下移图层" aria-label="下移 ' + escapeHtml(l.name || l.id) + '">↓</button>'
+      }
       if (l.id.indexOf('drawing_') === 0 && l.dataRefId) {
         html += '<button type="button" class="layer-edit-geometry" data-act="edit-geometry" data-id="' + id + '"' +
           ' title="编辑点线面顶点" data-tooltip="编辑点线面顶点">编辑</button>'
@@ -335,6 +350,17 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
       var button = e.target && e.target.closest ? e.target.closest('button[data-act]') : null
       if (!button) return
       var id = button.getAttribute('data-id')
+      if (button.getAttribute('data-act') === 'order-up' || button.getAttribute('data-act') === 'order-down') {
+        var row = visibleLayerRows.find(function (item) { return item.id === id })
+        if (!row || !row.orderGroup) return
+        var peers = visibleLayerRows.filter(function (item) { return item.orderGroup === row.orderGroup })
+        var index = peers.findIndex(function (item) { return item.id === id })
+        var offset = button.getAttribute('data-act') === 'order-up' ? -1 : 1
+        if (index + offset >= 0 && index + offset < peers.length) {
+          void changeLayerOrder(id, peers[index + offset].id)
+        }
+        return
+      }
       if (button.getAttribute('data-act') === 'attributes') {
         var row = button.closest('.layer-tree-row')
         if (openAttributeTable({ id: id, name: row.querySelector('.layer-tree-name').textContent,
@@ -414,6 +440,203 @@ export const VIEWER_LAYERS_SCRIPT = `  // ---------- 9. 图层列表 ----------
           }
           log('error', '更新图层样式失败：' + (err && err.message ? err.message : String(err)))
         })
+    })
+  }
+
+  function setLayerOrderFeedback(message, isError) {
+    var status = $('layerOrderStatus')
+    if (status) {
+      status.textContent = message
+      status.dataset.error = isError ? 'true' : 'false'
+    }
+  }
+
+  function changeLayerOrder(sourceId, targetId) {
+    var source = visibleLayerRows.find(function (layer) { return layer.id === sourceId })
+    var target = visibleLayerRows.find(function (layer) { return layer.id === targetId })
+    if (!source || !target || !source.orderGroup || source.orderGroup !== target.orderGroup) {
+      setLayerOrderFeedback('仅支持同类可重排图层间调整顺序', true)
+      return Promise.resolve()
+    }
+    var original = visibleLayerRows.filter(function (layer) { return layer.orderGroup === source.orderGroup })
+      .map(function (layer) { return layer.id })
+    var ordered = original.slice()
+    var from = ordered.indexOf(sourceId), to = ordered.indexOf(targetId)
+    if (from === to) return Promise.resolve()
+    ordered.splice(from, 1)
+    ordered.splice(to, 0, sourceId)
+    if (!ws || ws.readyState !== 1) {
+      setLayerOrderFeedback('请等待会话连接后再排序', true)
+      return Promise.resolve()
+    }
+    setLayerOrderFeedback('正在保存顺序…', false)
+    return bridge.execute({ action: 'reorderLayers', params: { layerIds: ordered } })
+      .then(function (result) {
+        ensureBridgeMutation(result, 'reorderLayers')
+        // The Runtime snapshot uses bottom-to-top layer order.
+        return sendSessionEvent('layer.orderChanged', { layerIds: ordered.slice().reverse() })
+      })
+      .then(function () {
+        setLayerOrderFeedback('图层顺序已保存', false)
+        return refreshLayers()
+      })
+      .catch(function (err) {
+        return bridge.execute({ action: 'reorderLayers', params: { layerIds: original } })
+          .catch(function (rollback) {
+            log('error', '图层排序回滚失败：' + (rollback && rollback.message ? rollback.message : String(rollback)))
+          })
+          .then(function () {
+            setLayerOrderFeedback('图层排序失败：' + (err && err.message ? err.message : String(err)), true)
+            return refreshLayers()
+          })
+      })
+  }
+
+  if (layerListEl) {
+    layerListEl.addEventListener('dragstart', function (event) {
+      var handle = event.target && event.target.closest ? event.target.closest('[data-drag-id]') : null
+      if (!handle || !event.dataTransfer) return
+      draggedLayerId = handle.getAttribute('data-drag-id')
+      event.dataTransfer.setData('text/plain', draggedLayerId)
+      event.dataTransfer.effectAllowed = 'move'
+    })
+    layerListEl.addEventListener('dragover', function (event) {
+      var row = event.target && event.target.closest ? event.target.closest('[data-layer-id]') : null
+      var targetId = row && row.getAttribute('data-layer-id')
+      var source = visibleLayerRows.find(function (layer) { return layer.id === draggedLayerId })
+      var target = visibleLayerRows.find(function (layer) { return layer.id === targetId })
+      if (!source || !target || source.id === target.id || !source.orderGroup
+        || source.orderGroup !== target.orderGroup) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+    })
+    layerListEl.addEventListener('drop', function (event) {
+      var row = event.target && event.target.closest ? event.target.closest('[data-layer-id]') : null
+      var targetId = row && row.getAttribute('data-layer-id')
+      var sourceId = draggedLayerId
+      draggedLayerId = null
+      if (!targetId || !sourceId || targetId === sourceId) return
+      event.preventDefault()
+      void changeLayerOrder(sourceId, targetId)
+    })
+    layerListEl.addEventListener('dragend', function () { draggedLayerId = null })
+  }
+
+  var layerAddForm = $('layerAddForm')
+  if (layerAddForm) {
+    var addSource = $('layerAddSource')
+    var addFile = $('layerAddFile')
+    var addUrl = $('layerAddUrl')
+    var addFileField = $('layerAddFileField')
+    var addUrlField = $('layerAddUrlField')
+    var addStatus = $('layerAddStatus')
+    var addSubmit = $('layerAddSubmit')
+    var geoJsonLimit = 10 * 1024 * 1024
+    function setAddSource() {
+      var urlMode = addSource.value === 'url'
+      addFileField.hidden = urlMode
+      addUrlField.hidden = !urlMode
+      addFile.disabled = urlMode
+      addUrl.disabled = !urlMode
+      addStatus.textContent = ''
+    }
+    function setAddStatus(message, isError) {
+      addStatus.textContent = message
+      addStatus.dataset.error = isError ? 'true' : 'false'
+    }
+    async function readRemoteGeoJson(input) {
+      var parsed = new URL(input)
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+        || parsed.username || parsed.password) throw new Error('请输入有效的 HTTP(S) GeoJSON URL')
+      var abort = new window.AbortController()
+      var timer = setTimeout(function () { abort.abort() }, 15000)
+      try {
+        var response = await fetch(parsed.toString(), {
+          mode: 'cors', credentials: 'omit', redirect: 'error',
+          referrerPolicy: 'no-referrer', signal: abort.signal,
+        })
+        if (!response.ok) throw new Error('外部数据读取失败（HTTP ' + response.status + '）')
+        var declared = Number(response.headers.get('content-length') || 0)
+        if (declared > geoJsonLimit) throw new Error('GeoJSON 超过 10 MB 上限')
+        if (!response.body) throw new Error('外部数据响应为空')
+        var reader = response.body.getReader()
+        var parts = [], total = 0
+        try {
+          while (true) {
+            var chunk = await reader.read()
+            if (chunk.done) break
+            total += chunk.value.byteLength
+            if (total > geoJsonLimit) {
+              await reader.cancel()
+              throw new Error('GeoJSON 超过 10 MB 上限')
+            }
+            parts.push(chunk.value)
+          }
+        } finally {
+          reader.releaseLock()
+        }
+        var bytes = new Uint8Array(total), offset = 0
+        parts.forEach(function (part) { bytes.set(part, offset); offset += part.byteLength })
+        return bytes
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    addSource.addEventListener('change', setAddSource)
+    setAddSource()
+    layerAddForm.addEventListener('submit', async function (event) {
+      event.preventDefault()
+      if (addSubmit.disabled) return
+      addSubmit.disabled = true
+      var assetName = '外部数据.geojson'
+      try {
+        if (!ws || ws.readyState !== 1) throw new Error('请等待地图会话连接')
+        var bytes
+        if (addSource.value === 'file') {
+          var file = addFile.files && addFile.files[0]
+          if (!file) throw new Error('请选择 GeoJSON 文件')
+          if (!/[.](geojson|json)$/i.test(file.name)) throw new Error('请选择 .geojson 或 .json 文件')
+          if (file.size > geoJsonLimit || file.size === 0) throw new Error('文件需小于 10 MB 且不能为空')
+          assetName = file.name
+          bytes = new Uint8Array(await file.arrayBuffer())
+        } else {
+          var urlValue = addUrl.value.trim()
+          if (!urlValue) throw new Error('请输入 GeoJSON URL')
+          var remoteUrl = new URL(urlValue)
+          assetName = decodeURIComponent(remoteUrl.pathname.split('/').pop() || '外部数据.geojson')
+          if (!/[.](geojson|json)$/i.test(assetName)) assetName = '外部数据.geojson'
+          setAddStatus('正在读取远程数据…', false)
+          bytes = await readRemoteGeoJson(urlValue)
+        }
+        setAddStatus('正在保存图层…', false)
+        var headers = Object.assign({}, runtimeHttpHeaders(), { 'Content-Type': 'application/geo+json' })
+        var assetPath = '/api/sessions/' + encodeURIComponent(SESSION) + '/assets/geojson?filename='
+          + encodeURIComponent(assetName)
+        var upload = await fetch(assetPath, {
+          method: 'POST', credentials: 'same-origin', headers: headers, body: bytes,
+        })
+        var result = await upload.json()
+        if (!upload.ok || !result.assetId) {
+          throw new Error(result.error || ('上传失败（HTTP ' + upload.status + '）'))
+        }
+        await loadAssetLayerFromRuntime({
+          assetId: result.assetId,
+          assetPath: '/api/assets/' + encodeURIComponent(result.assetId) + '/data.geojson?session='
+            + encodeURIComponent(SESSION),
+          layerId: 'asset-layer:' + result.assetId,
+          name: String(result.name || assetName).replace(/[.](geojson|json)$/i, ''),
+          reportEvent: true,
+          strictEvent: true,
+        })
+        layerAddForm.reset()
+        setAddSource()
+        setAddStatus('图层已添加到当前会话', false)
+        await refreshLayers()
+      } catch (error) {
+        setAddStatus('添加失败：' + (error && error.message ? error.message : String(error)), true)
+      } finally {
+        addSubmit.disabled = false
+      }
     })
   }
 

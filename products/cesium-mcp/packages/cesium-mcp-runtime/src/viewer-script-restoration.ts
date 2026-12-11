@@ -82,6 +82,36 @@ export const VIEWER_RESTORATION_SCRIPT = `  // ---------- Runtime 恢复图层�
   }
 
 
+  function restoreLayerOrder(savedIds) {
+    if (!Array.isArray(savedIds) || savedIds.length < 2) return Promise.resolve()
+    return bridge.execute({ action: 'listOrderedLayers', params: {} }).then(function (result) {
+      if (!result || result.success === false || !result.data || !Array.isArray(result.data.layers)) {
+        throw new Error('无法读取恢复后的图层顺序')
+      }
+      var groups = Object.create(null)
+      savedIds.forEach(function (id) {
+        var layer = result.data.layers.find(function (item) { return item.id === id })
+        if (!layer || !layer.orderGroup) return
+        if (!groups[layer.orderGroup]) groups[layer.orderGroup] = []
+        groups[layer.orderGroup].push(layer.id)
+      })
+      return Object.keys(groups).reduce(function (chain, group) {
+        var ids = groups[group]
+        if (ids.length < 2) return chain
+        return chain.then(function () {
+          return bridge.execute({
+            action: 'reorderLayers',
+            params: { layerIds: ids.slice().reverse() },
+          }).then(function (answer) {
+            if (!answer || answer.success === false) {
+              throw new Error((answer && answer.message) || '恢复图层顺序失败')
+            }
+          })
+        })
+      }, Promise.resolve())
+    })
+  }
+
   function rememberRestoredRuntimeLayer(desiredId, actualId, assetId) {
     if (typeof desiredId !== 'string' || !desiredId || typeof actualId !== 'string' || !actualId) return
     restoredRuntimeLayers[desiredId] = {

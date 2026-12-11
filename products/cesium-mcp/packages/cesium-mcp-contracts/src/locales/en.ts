@@ -30,6 +30,8 @@ export const toolDescriptions: Record<string, string> = {
   addGeoJsonLayer: 'Add GeoJSON layer to map (supports Point/MultiPoint, LineString/MultiLineString, Polygon/MultiPolygon, configurable color/choropleth/category rendering). data and url are mutually exclusive',
   addGeoJsonPrimitive: 'High-performance GeoJSON loading for massive datasets (100k+ features). Bypasses Entity system, renders directly via Primitives. data and url are mutually exclusive',
   listLayers: 'Get current managed layer list (with ID, name, type, visibility); up to 256 managed layers are retained per Bridge',
+  listOrderedLayers: 'List managed layers in actual draw order and report which layer groups support reordering',
+  reorderLayers: 'Reorder layers within one Cesium render collection, top first',
   getLayerCapabilities: 'List supported layer families and their editable style controls, ranges, and target style buckets',
   getLayerSchema: 'Get layer fields and style capability — returns fields, samples, metadata, and editable style controls for the managed layer',
   removeLayer: 'Remove a layer from map by layer ID',
@@ -224,6 +226,8 @@ export const paramDescriptions: Record<string, Record<string, string>> = {
     show: 'Whether to show (default true)',
   },
   listLayers: {},
+  listOrderedLayers: {},
+  reorderLayers: { layerIds: 'Top-to-bottom IDs of at least two layers in the same render collection; cross-collection moves are unsupported' },
   getLayerCapabilities: {
     capabilityId: 'Optional capability ID. Omit for a compact index; provide it for full controls and ranges.',
   },

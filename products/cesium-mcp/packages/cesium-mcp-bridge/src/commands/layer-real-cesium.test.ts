@@ -17,6 +17,26 @@ function makeViewer() {
 }
 
 describe('LayerManager with real Cesium ImageryLayerCollection', () => {
+  it('reorders actual imagery while preserving an unmanaged overlay slot', async () => {
+    const { viewer, imageryLayers } = makeViewer()
+    Object.assign(viewer, { entities: new Cesium.EntityCollection(), dataSources: new Cesium.DataSourceCollection() })
+    const provider = () => new Cesium.UrlTemplateImageryProvider({ url: 'https://example.test/{z}/{x}/{y}' })
+    imageryLayers.addImageryProvider(provider())
+    const manager = new LayerManager(viewer)
+    await manager.loadImageryService({ id: 'first', serviceType: 'xyz', url: 'https://example.test/first/{z}/{x}/{y}' })
+    await manager.loadImageryService({ id: 'second', serviceType: 'xyz', url: 'https://example.test/second/{z}/{x}/{y}' })
+    const unmanaged = imageryLayers.addImageryProvider(provider(), 2)
+    await manager.loadImageryService({ id: 'third', serviceType: 'xyz', url: 'https://example.test/third/{z}/{x}/{y}' })
+    expect(manager.listOrderedLayers().filter(layer => layer.orderGroup === 'imagery').map(layer => layer.id))
+      .toEqual(['third', 'second', 'first'])
+    const originalOverlayIndex = imageryLayers.indexOf(unmanaged)
+    manager.reorderLayers({ layerIds: ['first', 'third', 'second'] })
+    expect(manager.listOrderedLayers().filter(layer => layer.orderGroup === 'imagery').map(layer => layer.id))
+      .toEqual(['first', 'third', 'second'])
+    expect(imageryLayers.indexOf(unmanaged)).toBe(originalOverlayIndex)
+    expect(() => manager.reorderLayers({ layerIds: ['first', 'first'] })).toThrow()
+  })
+
   it('keeps non-session imagery outside MCP clear and above replacement basemaps', async () => {
     const {viewer,imageryLayers}=makeViewer()
     Object.assign(viewer, {entities:new Cesium.EntityCollection(),dataSources:new Cesium.DataSourceCollection()})

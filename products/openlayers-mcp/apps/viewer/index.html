@@ -20,22 +20,24 @@
             <button id="zoom-out" type="button" aria-label="缩小">−</button>
             <button id="reset-view" type="button" aria-label="定位深圳">⌖</button>
           </div>
+          <div class="map-status" aria-label="地图状态" role="group">
+            <div class="stat-row"><span>中心点</span><strong id="map-center">—</strong></div>
+            <div class="stat-row"><span>缩放</span><strong id="map-zoom">—</strong></div>
+            <div class="stat-row"><span>会话</span><strong id="session-id">default</strong></div>
+          </div>
           <div class="map-attribution">© OpenStreetMap contributors</div>
           <div id="map-toast" class="map-toast" role="status" aria-live="polite"></div>
         </section>
-        <aside id="layer-drawer" class="layer-drawer" aria-label="图层树" inert>
+        <aside id="layer-drawer" class="layer-drawer" aria-label="图层树" aria-hidden="true" inert>
           <header class="drawer-heading">
             <span class="drawer-title">图层树</span>
             <div class="drawer-actions">
+              <button id="choose-feature-file" class="ui-btn" type="button" aria-haspopup="dialog">添加图层</button>
               <button id="refresh-layers" class="icon-button" type="button" title="刷新图层" aria-label="刷新图层"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 5.6A5.2 5.2 0 1 0 13.2 10"/><path d="M13.2 2.6v3.2H10"/></svg></button>
               <button id="collapse-all-layers" class="icon-button" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 8h10"/></svg></button>
               <button id="layer-drawer-close" class="icon-button" type="button" title="关闭图层树" aria-label="关闭图层树"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
             </div>
           </header>
-          <div class="drawer-tabs" role="group" aria-label="图层分类">
-            <button class="drawer-tab active" type="button" data-tab-active="true" aria-current="true">基础图层</button>
-            <button class="drawer-tab" type="button">项目图层</button>
-          </div>
           <div class="drawer-filter">
             <input id="layer-filter" type="search" placeholder="输入关键字进行过滤" aria-label="按名称过滤图层" autocomplete="off">
             <button id="layer-filter-selected" class="filter-button" type="button" aria-pressed="false">已选</button>
@@ -44,22 +46,41 @@
           <div class="drawer-body">
             <div id="default-layer-tree" hidden></div>
             <section class="drawer-section" aria-labelledby="layer-list-title">
-              <div class="section-heading"><span id="layer-list-title">图层列表</span></div>
+              <div class="section-heading"><span id="layer-list-title">会话图层</span></div>
               <div id="layer-list" class="layer-list"><div class="empty-state">暂无图层</div></div>
             </section>
             <div id="business-layer-panel"></div>
-            <div class="feature-file-bar"><button id="choose-feature-file" type="button">导入本地文件</button><input id="feature-file" type="file" accept=".geojson,.json,.zip,application/geo+json" hidden></div>
           </div>
-          <section class="drawer-status" aria-labelledby="map-status-title">
-            <div class="section-heading"><span id="map-status-title">地图状态</span></div>
-            <div class="stat-row"><span>中心点</span><strong id="map-center">—</strong></div>
-            <div class="stat-row"><span>缩放级别</span><strong id="map-zoom">—</strong></div>
-            <div class="stat-row"><span>会话</span><strong id="session-id">default</strong></div>
-          </section>
         </aside>
       </main>
       <footer class="statusbar"><span id="coordinate-status">经度 — · 纬度 —</span><span id="mode-status">浏览模式</span><span id="runtime-status">Runtime :9110</span></footer>
     </div>
+    <dialog id="layer-import" aria-labelledby="layer-import-title">
+      <h2 id="layer-import-title">添加图层</h2>
+      <form id="layer-import-form">
+        <fieldset id="layer-import-fields">
+          <label for="layer-import-source">来源</label>
+          <select id="layer-import-source" autofocus>
+            <option value="file">本地文件</option>
+            <option value="url">GeoJSON URL</option>
+          </select>
+          <div id="layer-import-local">
+            <label for="feature-file">GeoJSON / JSON（≤ 10 MiB）或 Shapefile ZIP</label>
+            <input id="feature-file" type="file" accept=".geojson,.json,.zip,application/geo+json">
+          </div>
+          <div id="layer-import-remote" hidden>
+            <label for="layer-import-url">GeoJSON URL</label>
+            <input id="layer-import-url" type="url" placeholder="https://" autocomplete="off" spellcheck="false" disabled required>
+          </div>
+        </fieldset>
+        <p id="layer-import-progress" role="status"></p>
+        <p id="layer-import-error" role="alert"></p>
+        <footer>
+          <button id="layer-import-close" class="ui-btn" type="button">关闭</button>
+          <button id="layer-import-submit" class="ui-btn ui-btn-primary" type="submit" hidden disabled>添加图层</button>
+        </footer>
+      </form>
+    </dialog>
     <dialog id="feature-table" aria-labelledby="feature-title">
       <header><h2 id="feature-title">属性表</h2><button type="button" id="feature-close">关闭</button></header>
       <div class="feature-controls"><label>图层 <select id="feature-layer"></select></label><button type="button" id="feature-box">地图框选</button><button type="button" id="feature-clear-box" hidden>清除空间筛选</button></div>

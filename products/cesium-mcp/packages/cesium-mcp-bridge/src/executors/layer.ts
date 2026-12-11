@@ -1,3 +1,4 @@
+import type { CesiumLayerOrder } from 'cesium-mcp-contracts'
 import type { BridgeExecutor } from '../bridge.js'
 import type {
   AddGeoJsonLayerParams,
@@ -31,6 +32,13 @@ export const layerExecutors = {
       data: { layers },
       message: `${layers.length} layers found`,
     }
+  },
+  listOrderedLayers(_params, bridge) {
+    return { success: true, data: { layers: bridge.layerManager.listOrderedLayers() } }
+  },
+  reorderLayers(params, bridge) {
+    bridge.layerManager.reorderLayers(params as unknown as CesiumLayerOrder)
+    return { success: true }
   },
   getLayerCapabilities(_params, bridge) {
     const capabilities = bridge.getLayerCapabilities()

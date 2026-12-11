@@ -133,7 +133,7 @@ describe('runtime tool manifest', () => {
   })
 
   it('splits shared tools into generic forwarders and explicit special handlers', () => {
-    expect(cesiumRuntimeForwardedToolNames).toHaveLength(62)
+    expect(cesiumRuntimeForwardedToolNames).toHaveLength(64)
     expect(new Set([
       ...cesiumRuntimeForwardedToolNames,
       ...cesiumRuntimeSpecialSharedToolNames,

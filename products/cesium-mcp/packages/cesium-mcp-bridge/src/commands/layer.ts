@@ -1,6 +1,8 @@
 import * as Cesium from 'cesium'
 import {
   resolveCesiumLayerCapability,
+  type CesiumLayerOrder,
+  type CesiumLayerOrderGroup,
 } from 'cesium-mcp-contracts'
 import type {
   AddGeoJsonLayerParams, AddGeoJsonPrimitiveParams, AddHeatmapParams, LayerInfo, SetBasemapParams,
@@ -1349,6 +1351,72 @@ export class LayerManager {
     return false
   }
 
+  private getOrderEntry(id: string) {
+    const refs = this._cesiumRefs.get(id)
+    if (!refs) return undefined
+    const { imageryLayers, dataSources, scene } = this._viewer
+    const { imageryLayer, dataSource, primitive } = refs
+    if (imageryLayer && !this._basemapLayers.includes(imageryLayer)) {
+      return this.orderEntry('imagery', imageryLayers, imageryLayer)
+    }
+    if (dataSource) return this.orderEntry('dataSource', dataSources, dataSource)
+    if (primitive) {
+      const collection = scene.primitives
+      // PrimitiveCollection exposes get(), but no indexOf().
+      return this.orderEntry('primitive', collection, primitive, () => {
+        for (let index = 0; index < collection.length; index++) {
+          if (collection.get(index) === primitive) return index
+        }
+        return -1
+      })
+    }
+    return undefined
+  }
+
+  private orderEntry<T>(
+    group: CesiumLayerOrderGroup,
+    collection: { indexOf?(item: T): number; raise(item: T): void; lower(item: T): void },
+    item: T,
+    index = () => collection.indexOf?.(item) ?? -1,
+  ) {
+    if (typeof collection.raise !== 'function' || typeof collection.lower !== 'function' || index() < 0) return undefined
+    return { group, index, raise: () => collection.raise(item), lower: () => collection.lower(item) }
+  }
+
+  reorderLayers({ layerIds }: CesiumLayerOrder): void {
+    if (!Array.isArray(layerIds) || layerIds.length < 2 || layerIds.length > MAX_MANAGED_LAYERS
+      || new Set(layerIds).size !== layerIds.length) throw new Error('Invalid layer order')
+
+    const entries = layerIds.map(id => {
+      const entry = this.getOrderEntry(id)
+      if (!entry) throw new Error(`Layer cannot be reordered: ${id}`)
+      return entry
+    })
+    if (entries.some(entry => entry.group !== entries[0]!.group)) {
+      throw new Error('Layers must belong to the same Cesium collection')
+    }
+
+    // layerIds are top-first in the Viewer. Swap only the selected collection
+    // slots, leaving basemaps and unmanaged overlays at their original indices.
+    const slots = entries.map(entry => entry.index()).sort((a, b) => a - b)
+    const desired = [...entries].reverse()
+    for (const [position, entry] of desired.entries()) {
+      const slot = slots[position]!
+      const from = entry.index()
+      if (from === slot) continue
+      const displaced = entries.find(candidate => candidate.index() === slot)
+      if (!displaced) throw new Error('Layer order changed concurrently')
+      if (from > slot) {
+        for (let index = from; index > slot; index--) entry.lower()
+        for (let index = slot + 1; index < from; index++) displaced.raise()
+      } else {
+        for (let index = from; index < slot; index++) entry.raise()
+        for (let index = slot - 1; index > from; index--) displaced.lower()
+      }
+    }
+    this._viewer.scene.requestRender?.()
+  }
+
   listLayers(): LayerInfo[] {
     return this._layers.map(({ id, name, type, visible, color, dataRefId, style, labelField, labelStyle, cluster }) => ({
       id,
@@ -1362,6 +1430,24 @@ export class LayerManager {
       ...(labelStyle ? { labelStyle: structuredClone(labelStyle) } : {}),
       ...(cluster ? { cluster: structuredClone(cluster) } : {}),
     }))
+  }
+
+  /** Viewer tree projection with actual collection order (top first). */
+  listOrderedLayers(): LayerInfo[] {
+    const layers = this.listLayers()
+    const groups = new Map<CesiumLayerOrderGroup, Array<{ slot: number; index: number; layer: LayerInfo }>>()
+    layers.forEach((layer, slot) => {
+      const entry = this.getOrderEntry(layer.id)
+      if (!entry) return
+      const group = groups.get(entry.group) ?? []
+      group.push({ slot, index: entry.index(), layer: { ...layer, orderGroup: entry.group } })
+      groups.set(entry.group, group)
+    })
+    for (const group of groups.values()) {
+      const ordered = [...group].sort((a, b) => b.index - a.index)
+      group.forEach(({ slot }, position) => { layers[slot] = ordered[position]!.layer })
+    }
+    return layers
   }
 
   getLayerSchema(params: GetLayerSchemaParams): LayerSchemaResult {

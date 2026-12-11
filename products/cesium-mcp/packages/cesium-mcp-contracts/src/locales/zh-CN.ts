@@ -30,6 +30,8 @@ export const toolDescriptions: Record<string, string> = {
   addGeoJsonLayer: '添加 GeoJSON 图层到地图（支持 Point/MultiPoint、LineString/MultiLineString、Polygon/MultiPolygon，可配置颜色/分级/分类渲染）。data 和 url 二选一',
   addGeoJsonPrimitive: '高性能加载大规模 GeoJSON 数据（10万+ 要素）。绕过 Entity 系统，直接使用 Primitive 渲染，适合海量数据可视化。data 和 url 二选一',
   listLayers: '获取当前托管图层列表（含 ID、名称、类型、可见性）；每个 Bridge 最多保留 256 个托管图层',
+  listOrderedLayers: '按实际渲染叠放顺序列出托管图层，并标识可调整顺序的图层类别',
+  reorderLayers: '按实际 Cesium 渲染集合重排图层（只允许同类别）',
   getLayerCapabilities: '获取系统支持的图层类型及其可调参数、范围和目标 style bucket',
   getLayerSchema: '获取图层字段与样式能力 — 返回字段、示例值、元数据，以及该图层可调整的样式控件',
   removeLayer: '从地图上移除指定图层（按图层ID）',
@@ -224,6 +226,8 @@ export const paramDescriptions: Record<string, Record<string, string>> = {
     show: '是否显示（默认 true）',
   },
   listLayers: {},
+  listOrderedLayers: {},
+  reorderLayers: { layerIds: '从最上层到最下层排列的同类别图层 ID 列表，至少两个；不支持跨渲染集合排序' },
   getLayerCapabilities: {
     capabilityId: '可选 capability ID。省略时返回紧凑索引；传入后返回该类型完整控件与参数范围。',
   },
