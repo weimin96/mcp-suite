@@ -107,7 +107,13 @@ export function checkNetworkRequest(
   try { path = new URL(req.url ?? '/', 'http://localhost').pathname } catch {
     return { status: 400, message: 'Invalid request URL' }
   }
-  const publicAsset = req.method === 'GET' && ['/', '/index.html', '/bridge.js', '/favicon.ico'].includes(path)
+  // Anonymous share pages and their token-gated read APIs carry their own credential;
+  // the Runtime service token must not be required to open a public share.
+  const shareSessionRequest = req.method === 'POST' && path === '/api/share/session'
+  const publicAsset = shareSessionRequest || (req.method === 'GET' && (
+    ['/', '/index.html', '/share', '/bridge.js', '/favicon.ico'].includes(path)
+    || path.startsWith('/api/share/')
+  ))
   if (!websocket && (req.method === 'OPTIONS' || publicAsset)) return null
 
   const expectedTokens = [policy.token, ...alternateTokens].filter(

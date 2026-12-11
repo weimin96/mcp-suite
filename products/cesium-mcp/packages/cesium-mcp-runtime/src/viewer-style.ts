@@ -403,6 +403,26 @@ ${VIEWER_UI_CSS}
 .history-entry-content strong{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .history-entry-content span{font-size:10px;color:var(--ui-text-secondary)}
 .history-status{font-size:10px;color:var(--ui-text-secondary);padding:8px 10px;min-height:14px}
+.share-control{position:fixed;top:152px;right:10px;z-index:38}
+.share-toggle{min-width:36px;height:36px;padding:0 6px;border:1px solid rgba(15,23,42,.12);border-radius:9px;
+  background:var(--ui-surface-glass);color:var(--ui-text);font:600 11px var(--font);cursor:pointer;box-shadow:var(--ui-shadow-floating)}
+.share-toggle:hover{background:var(--ui-surface)}
+.share-popover{position:fixed;top:152px;right:54px;width:min(374px,calc(100vw - 74px));max-height:min(68vh,560px);
+  display:none;overflow:hidden;background:var(--ui-surface);border:1px solid var(--ui-line);border-radius:12px;
+  box-shadow:var(--ui-shadow-floating);color:var(--ui-text)}
+.share-popover.open{display:block}
+.share-heading{display:flex;align-items:center;justify-content:space-between;padding:12px;border-bottom:1px solid var(--ui-line);font-size:12px}
+.share-heading button{border:0;background:transparent;color:var(--ui-text-secondary);font-size:20px;cursor:pointer}
+.share-list{overflow-y:auto;max-height:46vh}
+.share-empty{color:var(--ui-text-secondary);padding:20px 12px;text-align:center;font-size:11px;line-height:1.6}
+.share-entry{display:flex;align-items:flex-start;gap:9px;padding:10px;border-bottom:1px solid var(--ui-line)}
+.share-entry-main{display:flex;flex:1;min-width:0;flex-direction:column;gap:4px}
+.share-entry-main strong{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.share-entry-main span{font-size:10px;color:var(--ui-text-secondary)}
+.share-entry button{border:1px solid var(--ui-line);border-radius:7px;background:var(--ui-surface-secondary);
+  color:var(--ui-text);padding:7px 10px;cursor:pointer;font:500 11px var(--font);white-space:nowrap}
+.share-entry button:hover{border-color:var(--ui-accent)}
+.share-status{font-size:10px;color:var(--ui-text-secondary);padding:8px 10px;min-height:14px}
 .history-preview-overlay{position:fixed;inset:0;z-index:100;background:#fff;display:none;flex-direction:column}
 .history-preview-overlay.open{display:flex}
 .history-preview-header{min-height:52px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 16px;
@@ -415,10 +435,11 @@ ${VIEWER_UI_CSS}
 #historyPreviewFrame{display:block;flex:1;width:100%;border:0;background:#eef2f7}
 /* A preview iframe is read-only: no tool, map layer editor, annotation, or
    websocket can interfere with the live browser session. Navigation remains. */
-body.history-readonly .topbar,body.history-readonly .tool-drawer,body.history-readonly .history-control,
+body.history-readonly .topbar,body.history-readonly .tool-drawer,body.history-readonly .history-control,body.history-readonly .share-control,
 body.history-readonly .layer-control,body.history-readonly .scene-mode-control,body.history-readonly .annotation-bar,
 body.history-readonly .measurement-actions,body.history-readonly .coordbar{display:none!important}
 @media(max-width:640px){.history-control{top:107px;right:8px}.history-popover{top:116px;right:8px;width:calc(100vw - 16px)}
+.share-control{top:152px;right:8px}.share-popover{top:160px;right:8px;width:calc(100vw - 16px)}
 .history-preview-header{align-items:flex-start;flex-direction:column}.history-preview-overlay{min-height:100vh}}
 
 .layer-control{--layer-accent:var(--ui-accent);position:fixed;top:62px;right:10px;z-index:36}

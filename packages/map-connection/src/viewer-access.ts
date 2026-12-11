@@ -47,6 +47,16 @@ export class ManagedViewerAccess {
     if (entry.grant.keyId && !await this.check(entry.grant)) return false
     return Boolean(this.get(session,ticket))
   }
+  /** The grant bound to a valid ticket, for product-owned read/write endpoints that
+   * must attribute work to the same Space as the Viewer. Never expose this through a public API. */
+  grant(session: string, ticket: unknown): ViewerGrant | undefined {
+    const entry = this.get(session, ticket)
+    if (!entry) return undefined
+    return entry.grant.keyId === undefined
+      ? { spaceId: entry.grant.spaceId }
+      : { spaceId: entry.grant.spaceId, keyId: entry.grant.keyId }
+  }
+
   /** Monotonic replacement check at ready/upgrade, after allows(). */
   admit(session: string, ticket: unknown): boolean {
     return Boolean(this.get(session,ticket)) && this.tickets.admit(session,ticket)

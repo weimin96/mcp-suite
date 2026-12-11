@@ -158,6 +158,17 @@ export class RedisAssetStore implements MapAssetStore {
     return this.delegate.openSource(sessionId, assetId)
   }
 
+  exportSnapshot(sessionId: string, assetId: string): MapAssetSnapshot | undefined {
+    return this.delegate.exportSnapshot(sessionId, assetId)
+  }
+
+  /** Import a product-owned Work asset copy into this live session. The durable Work copy remains
+   * the authority; Redis only receives the working set for the opened session. */
+  importSnapshot(snapshot: MapAssetSnapshot): void {
+    this.delegate.importSnapshot(snapshot)
+    this.persistRecoverable(snapshot.asset)
+  }
+
   delete(sessionId: string, assetId: string): boolean {
     const asset = this.delegate.get(sessionId, assetId)
     const deleted = this.delegate.delete(sessionId, assetId)
