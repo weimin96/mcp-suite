@@ -29,7 +29,7 @@ export class ProjectRepository {
     if(!/^[0-9a-f-]{36}$/.test(id)) throw new Error('无效的项目 ID');
     return join(this.root,id);
   }
-  protected atomicWrite(path:string,content:string) {
+  protected atomicWrite(path:string,content:string|Uint8Array) {
     writeAtomicFile(path,content);
   }
   private snapshotPath(id:string,revision:number){
@@ -40,6 +40,53 @@ export class ProjectRepository {
   }
   private primaryPath(id:string){
     return join(this.directory(id),'primary-format.json');
+  }
+  private ifcPath(id:string,digest:string,extension:'ifc'|'json'|'meta.json'){
+    if(!/^[0-9a-f]{64}$/.test(digest))throw new Error('无效的 IFC 参考模型内容摘要');
+    return join(this.directory(id),'ifc',digest+'.'+extension);
+  }
+  /** Store exact source bytes and the validated parse by content digest. The
+   * project snapshot refers to this immutable record; it never stores bytes or
+   * an alternate mutable head. */
+  saveIfcReference(id:string,digest:string,source:Uint8Array,document:string,metaDocument:string){
+    const actual=createHash('sha256').update(source).digest('hex');
+    if(actual!==digest)throw new Error('IFC 参考模型源文件摘要不匹配');
+    this.get(id);
+    mkdirSync(join(this.directory(id),'ifc'),{recursive:true});
+    const sourcePath=this.ifcPath(id,digest,'ifc');
+    const documentPath=this.ifcPath(id,digest,'json');
+    const metaPath=this.ifcPath(id,digest,'meta.json');
+    const keep=(path:string,content:string|Uint8Array)=>{
+      if(!existsSync(path)){this.atomicWrite(path,content);return;}
+      const previous=readFileSync(path);
+      const next=typeof content==='string'?Buffer.from(content,'utf8'):Buffer.from(content);
+      if(!previous.equals(next))throw new Error('相同 IFC 内容已存在不同的解析或源文件记录');
+    };
+    keep(sourcePath,source);
+    keep(documentPath,document);
+    keep(metaPath,metaDocument);
+  }
+  readIfcReferenceSource(id:string,digest:string,byteLength:number):Buffer{
+    this.get(id);
+    const path=this.ifcPath(id,digest,'ifc');
+    if(!existsSync(path))throw new Error('IFC 参考模型源文件不存在');
+    const source=readFileSync(path);
+    if(source.length!==byteLength||
+      createHash('sha256').update(source).digest('hex')!==digest)
+      throw new Error('IFC 参考模型源文件校验失败');
+    return source;
+  }
+  readIfcReferenceDocument(id:string,digest:string){
+    this.get(id);
+    const path=this.ifcPath(id,digest,'json');
+    if(!existsSync(path))throw new Error('IFC 参考模型网格文件不存在');
+    return readFileSync(path,'utf8');
+  }
+  readIfcReferenceMeta(id:string,digest:string){
+    this.get(id);
+    const path=this.ifcPath(id,digest,'meta.json');
+    if(!existsSync(path))throw new Error('IFC 参考模型索引文件不存在');
+    return readFileSync(path,'utf8');
   }
   /** This atomically published pointer selects the authoritative model store.
    * Legacy snapshots and native revisions remain immutable on both sides.

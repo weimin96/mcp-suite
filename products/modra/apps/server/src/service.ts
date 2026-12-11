@@ -25,6 +25,10 @@ import {materializeSharedObjects} from './model-document.js';
 import type {InstanceCommand,InstanceBranch} from '@modra/shared';
 import {compareSnapshots,validateComparison,type ComparisonInput} from './version-comparison.js';
 import {afterRevisionCommit,planRevisionTravel,type RevisionHistory} from './version-travel.js';
+import {
+  IfcImportError,parseIfcBytes,readIfcReferenceMesh,readIfcReferenceMeta,safeIfcFileName
+} from './ifc-import.js';
+import type {IfcReferenceDetail,IfcReferenceSummary} from '@modra/shared';
 
 import {compileModelCommands,modelDiff,modelExecuteSchema,summarizeQuality,type ModelExecuteInput} from './model-execute.js';
 
@@ -77,6 +81,9 @@ export class ModraService {
   }
   activatePrimaryV2(id:string,expectedLegacyRevision:number,expectedNativeRevision:number){
     const legacy=this.repo.get(id),branch=this.instanceRepo.read(id);
+    if(legacy.ifcReferences?.length)
+      throw new IfcImportError('ifc_reference_primary_v2',
+        '包含 IFC 参考模型的项目暂不支持切换为 v2 主格式；请先移除参考模型',409);
     if(legacy.revision!==expectedLegacyRevision||
       branch.document.metadata.revision!==expectedNativeRevision)
       throw new ConflictError(branch.document.metadata.revision);
@@ -290,6 +297,9 @@ export class ModraService {
     if(!Number.isSafeInteger(revision)||revision<1)throw new Error('无效的分享版本号');
     if(revision>head.revision)throw new Error('版本尚未提交');
     const project=this.getVersion(id,revision);
+    if(project.ifcReferences?.length)
+      throw new IfcImportError('ifc_reference_share_unsupported',
+        '包含 IFC 参考模型的项目暂不支持匿名分享；请先移除参考模型',409);
     let v2:unknown=null;
     let v2Kind:'native-branch'|'migration-v2'|null=null;
     if(head.format==='v2'){
@@ -780,6 +790,88 @@ export class ModraService {
   sceneHierarchy(id:string){
     return this.repo.primaryMode(id)==='v2'?
       this.nativeSceneHierarchy(id):buildSceneHierarchy(normalizeProject(this.repo.get(id)));
+  }
+  /** IFC references are a v1-only read-only attachment: the exact source bytes
+   * and validated parser output sit in the project directory by content
+   * digest, while the committed snapshot carries only immutable metadata. */
+  private ifcReferenceProject(id:string,revision?:number){
+    const head=this.activeHead(id);
+    if(head.format!=='v1')
+      throw new IfcImportError('ifc_reference_unsupported_format',
+        '该项目使用 v2 主格式，IFC 参考模型只读视图不可用；请回滚为 v1 后查看',409);
+    this.requireRevision(head.revision,revision);
+    return head.project;
+  }
+  private findIfcReference(project:Project,referenceId:string){
+    const reference=project.ifcReferences?.find(item=>item.id===referenceId);
+    if(!reference)throw new Error('IFC 参考模型不存在');
+    return reference;
+  }
+  ifcReferenceDetail(id:string,referenceId:string,revision:number|undefined,
+    offset:number,limit:number):IfcReferenceDetail{
+    if(!Number.isInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>100)
+      throw new Error('IFC 参考模型分页参数无效');
+    const project=this.ifcReferenceProject(id,revision);
+    const reference=this.findIfcReference(project,referenceId);
+    const meta=readIfcReferenceMeta(this.repo.readIfcReferenceMeta(id,reference.digest),
+      reference.digest,reference.byteLength);
+    return {projectId:id,revision:project.revision,reference,spatial:meta.spatial,
+      elements:{total:meta.elements.length,offset,
+        items:meta.elements.slice(offset,offset+limit) as IfcReferenceDetail['elements']['items']}};
+  }
+  ifcReferenceMesh(id:string,referenceId:string,revision?:number){
+    const project=this.ifcReferenceProject(id,revision);
+    const reference=this.findIfcReference(project,referenceId);
+    return readIfcReferenceMesh(this.repo.readIfcReferenceDocument(id,reference.digest),
+      reference.id,reference.digest,reference.byteLength);
+  }
+  ifcReferenceSource(id:string,referenceId:string,revision?:number){
+    const project=this.ifcReferenceProject(id,revision);
+    const reference=this.findIfcReference(project,referenceId);
+    return {reference,revision:project.revision,
+      buffer:this.repo.readIfcReferenceSource(id,reference.digest,reference.byteLength)};
+  }
+  async ifcImport(id:string,baseRevision:number,fileName:string|undefined,bytes:Uint8Array){
+    if(!(bytes instanceof Uint8Array))throw new IfcImportError('ifc_import_invalid_body',
+      'IFC 导入需要原始文件字节',400);
+    const before=this.writableLegacyHead(id);
+    this.requireRevision(before.revision,baseRevision);
+    const parsed=await parseIfcBytes(bytes);
+    // Parsing yields to the event loop. Recheck authority and revision before
+    // writing any attachment or candidate snapshot.
+    const current=this.writableLegacyHead(id);
+    this.requireRevision(current.revision,baseRevision);
+    const digest=parsed.summary.digest;
+    const references=current.ifcReferences??[];
+    if(references.some(item=>item.digest===digest))
+      throw new IfcImportError('ifc_reference_duplicate','该 IFC 文件内容已附加为参考模型',409);
+    if(references.length>=16)
+      throw new IfcImportError('ifc_reference_limit','每个项目最多附加 16 个 IFC 参考模型',409);
+    const reference:IfcReferenceSummary={
+      id:crypto.randomUUID(),fileName:safeIfcFileName(fileName,digest),
+      importedAt:new Date().toISOString(),...parsed.summary
+    };
+    // The immutable content record must be durable before the snapshot that
+    // refers to it becomes visible.
+    this.repo.saveIfcReference(id,digest,Buffer.from(bytes),parsed.document,parsed.metaDocument);
+    const candidate:Project={...current,ifcReferences:[...references,reference],
+      revision:current.revision+1,updatedAt:new Date().toISOString(),
+      ...afterRevisionCommit(current,current.revision)};
+    const saved=this.publishLegacy(candidate,'ifc-import');
+    return {projectId:id,revision:saved.revision,reference};
+  }
+  ifcRemoveReference(id:string,baseRevision:number,referenceId:string){
+    const current=this.writableLegacyHead(id);
+    this.requireRevision(current.revision,baseRevision);
+    const references=current.ifcReferences??[];
+    if(!references.some(item=>item.id===referenceId))throw new Error('IFC 参考模型不存在');
+    const remaining=references.filter(item=>item.id!==referenceId);
+    const candidate:Project={...current,revision:current.revision+1,
+      updatedAt:new Date().toISOString(),...afterRevisionCommit(current,current.revision)};
+    if(remaining.length)candidate.ifcReferences=remaining;
+    else delete candidate.ifcReferences;
+    const saved=this.publishLegacy(candidate,'ifc-reference-remove');
+    return {projectId:id,revision:saved.revision,removed:true};
   }
   migrateRevisionV2(id:string,revision:number){
     return this.repo.migrateVersionV2(id,revision);

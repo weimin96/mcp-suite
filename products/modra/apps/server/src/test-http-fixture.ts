@@ -32,8 +32,12 @@ export async function api(t:TestContext,environment:Record<string,string>){
     if(match){base=match[1];break;}
   }
   assert.ok(base,'test service did not start');
-  return (path:string,method='GET',credential?:string,body?:unknown,extra:Record<string,string>={})=>
-    fetch(base+path,{method,redirect:'manual',headers:{...(body!==undefined?{'content-type':'application/json'}:{}),
+  return (path:string,method='GET',credential?:string,body?:unknown,extra:Record<string,string>={})=>{
+    const binary=body instanceof Uint8Array||body instanceof ArrayBuffer;
+    return fetch(base+path,{method,redirect:'manual',headers:{
+      ...(body!==undefined?{'content-type':binary?'application/octet-stream':'application/json'}:{}),
       ...(credential?{authorization:'Bearer '+credential}:{}),...extra},
-      body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+      body:body===undefined?undefined:binary?body as BodyInit:JSON.stringify(body),
+      signal:AbortSignal.timeout(8000)});
+  };
 }

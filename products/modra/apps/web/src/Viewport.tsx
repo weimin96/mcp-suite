@@ -73,8 +73,26 @@ function Part({part,object,selected,mode,ghost=false,onSelect,onTransform}:{
   return <group position={origin} rotation={orientation}>{content}</group>;
 }
 
-function AutoFrame({bounds,projectId,fitToken}:{
-  bounds:MeshResult['bounds'];projectId:string;fitToken:number;
+function ReferencePart({part}:{part:MeshPart}){
+  const geometry=useMemo(()=>{
+    const result=new THREE.BufferGeometry();
+    result.setAttribute('position',new THREE.Float32BufferAttribute(part.positions,3));
+    result.setAttribute('normal',new THREE.Float32BufferAttribute(part.normals,3));
+    result.setIndex(part.indices instanceof Uint32Array?
+      new THREE.BufferAttribute(part.indices,1):part.indices);
+    result.computeBoundingSphere();
+    return result;
+  },[part]);
+  useEffect(()=>()=>geometry.dispose(),[geometry]);
+  // A reference overlay never participates in native object selection or
+  // transform handles; clicking it only prevents an empty-canvas deselect.
+  return <mesh geometry={geometry} onClick={event=>event.stopPropagation()}>
+    <meshStandardMaterial color={part.color} roughness={0.72} metalness={0.06}
+      side={THREE.DoubleSide}/>
+  </mesh>;
+}
+
+function AutoFrame({bounds,projectId,fitToken}:{  bounds:MeshResult['bounds'];projectId:string;fitToken:number;
 }){
   const {size}=useThree();
   const last=useRef({projectId:'',span:0,fitToken:-1,aspect:0});
@@ -136,16 +154,40 @@ function AutoFrame({bounds,projectId,fitToken}:{
   return null;
 }
 
-export function Viewport({mesh,ghostMesh,objects,selectedId,selectedComponent,selectedFloor,mode,projectId,fitToken,onSelect,onTransform,nativePlan}:{
+export function Viewport({mesh,ghostMesh,objects,selectedId,selectedComponent,selectedFloor,mode,projectId,fitToken,onSelect,onTransform,nativePlan,referenceMeshes}:{
   mesh:MeshResult|null;ghostMesh:MeshResult|null;objects:ModelObject[];selectedId:string|null;mode:GizmoMode;
   selectedComponent:TowerLayerKind|null;selectedFloor:number|null;
   projectId:string;fitToken:number;
   onSelect:(id:string|null,component?:TowerLayerKind|null,floor?:number|null)=>void;
   onTransform:(id:string,patch:TransformPatch)=>void;
   nativePlan?:Extract<NativeRenderPlan,{mode:'instanced'}>|null;
+  referenceMeshes?:Array<{id:string;name:string;mesh:MeshResult}>;
 }){
   const byId=new Map(objects.map(o=>[o.id,o]));
-  const bounds=nativePlan?.bounds??mesh?.bounds??null;
+  const overlayBounds=useMemo(()=>{
+    let result:MeshResult['bounds']=null;
+    for(const reference of referenceMeshes??[]){
+      const candidate=reference.mesh.bounds;
+      if(!candidate)continue;
+      if(!result){result={min:[...candidate.min] as Vec3,max:[...candidate.max] as Vec3};continue;}
+      for(let axis=0;axis<3;axis++){
+        if(candidate.min[axis]<result.min[axis])result.min[axis]=candidate.min[axis];
+        if(candidate.max[axis]>result.max[axis])result.max[axis]=candidate.max[axis];
+      }
+    }
+    return result;
+  },[referenceMeshes]);
+  const nativeBounds=nativePlan?.bounds??mesh?.bounds??null;
+  const bounds=(()=>{
+    if(!nativeBounds)return overlayBounds;
+    if(!overlayBounds)return nativeBounds;
+    const min=[...nativeBounds.min] as Vec3,max=[...nativeBounds.max] as Vec3;
+    for(let axis=0;axis<3;axis++){
+      if(overlayBounds.min[axis]<min[axis])min[axis]=overlayBounds.min[axis];
+      if(overlayBounds.max[axis]>max[axis])max[axis]=overlayBounds.max[axis];
+    }
+    return {min,max};
+  })();
   const span=bounds?Math.max(...[0,1,2].map(i=>bounds.max[i]-bounds.min[i])):0;
   const building=span>300;
   return (
@@ -173,6 +215,8 @@ export function Viewport({mesh,ghostMesh,objects,selectedId,selectedComponent,se
       {ghostMesh?.parts.map(part=>byId.has(part.ownerId??part.id)&&<Part key={'tool-'+part.id} part={part} ghost
         selected={selectedId===(part.ownerId??part.id)} object={byId.get(part.ownerId??part.id)!} mode={mode}
         onSelect={onSelect} onTransform={onTransform}/>)}
+      {referenceMeshes?.map(reference=>reference.mesh.parts.map(part=>
+        <ReferencePart key={'ifc-'+reference.id+'-'+part.id} part={part}/>))}
       <OrbitControls makeDefault enableDamping dampingFactor={0.12} minDistance={5} maxDistance={4000}/>
       <AutoFrame bounds={bounds} projectId={projectId} fitToken={fitToken}/>
       <GizmoHelper alignment="bottom-right" margin={[84,74]}>

@@ -2,7 +2,7 @@
 
 `ifc_parser.py` 是可选的 Python 进程入口。它从 stdin 读取一个 IFC4 系列 ISO-10303-21 物理文件，使用真实 IfcOpenShell 解析并剖分几何，向 stdout 输出一个 version 1 JSON 对象。
 
-该入口独立于 `products/modra/apps/server` 的 IFC 导出和默认 npm 构建，不提供模型写入、项目导入或参数化重建。没有 IfcOpenShell 时会返回明确的 `unsupported` 结果，不会伪造模型。
+该入口独立于 `products/modra/apps/server` 的 IFC 导出和默认 npm 构建。CLI 本身不提供参数化重建；服务端只把它作为可选的、只读的 IFC4 参考模型解析器调用。没有 IfcOpenShell 时服务端明确返回不可用，不会伪造模型。
 
 ## 运行
 
@@ -106,6 +106,26 @@ python products/modra/ifc/ifc_parser.py --help
 
 解析是全有或全无的：任何一个候选 IfcElement 没有表示或无法剖分时，返回 `unsupported_geometry`，不会静默丢弃该元素或输出部分几何。
 
+## 服务端参考模型导入
+
+服务端只在显式配置解释器时启用该能力。解析脚本路径固定为仓库中的 `products/modra/ifc/ifc_parser.py`，由服务端代码解析，不接受请求提供的路径、命令或临时目录。
+
+```sh
+# 必须是指向含 IfcOpenShell 环境的绝对路径；未配置时 API 返回 503 / ifc_import_unavailable
+MODRA_IFC_PYTHON="$HOME/Library/Caches/modra/ifc-validation/bin/python"
+# 可选，默认 120000 ms；允许 100–600000 ms
+MODRA_IFC_TIMEOUT_MS=120000
+```
+
+- 浏览器通过 `POST /api/projects/:id/ifc-references?revision=<版本>&fileName=<显示名>` 上传 `application/octet-stream` 原始字节，单个文件上限 32 MiB。
+- MCP 工具 `model_ifc_import` 接受内联 Base64，受 MCP JSON 请求上限约束，显式上限为 1,500,000 个 Base64 字符；更大的文件应使用 HTTP 上传。
+- 解析在项目 Worker 中启动有界子进程：stdin 写入原始字节，stdout 上限 64 MiB，stderr 只保留有界诊断，超时或超限会终止整个进程组。请求中的文件名只作为显示用 basename，不参与文件系统路径。
+- 只有 IFC4 系列、包含唯一 `IfcProject`、全部候选构件都能生成有效三角网格时才成功。服务端再次校验协议版本、坐标变换、三角形索引、计数、空间层级和属性集数量，随后才写入不可变记录。
+- 源字节和解析结果按 SHA-256 存放在项目目录的 `ifc/<digest>.ifc`、`ifc/<digest>.json`、`ifc/<digest>.meta.json`。已提交快照只保存参考模型元数据（ID、摘要、文件名、计数、包围盒等），不内嵌顶点或属性数组。
+- `model_ifc_reference_inspect` / `GET .../ifc-references/:referenceId` 分页返回空间层级、构件、属性集、类型对象和数量；`GET .../mesh.bin` 返回真实剖分网格；`GET .../source` 原样下载源字节。
+- 参考模型是只读叠加层，不是参数化对象：不会进入原生网格、对象选择、质量检查或 GLB/OBJ/STL/IFC 导出。删除或撤销参考模型会生成新的项目版本，历史版本和不可变源文件继续保留。
+- 目前只在 v1 项目中可用。包含参考模型的项目禁止切换为 v2 主格式和创建匿名分享，均返回明确错误而不是产生不完整结果。
+
 ## 测试
 
 使用隔离的 IfcOpenShell Python：
@@ -116,6 +136,14 @@ MODRA_IFC_VALIDATION_PYTHON="${MODRA_IFC_VALIDATION_PYTHON:-$HOME/Library/Caches
 ```
 
 当前测试真实 IFC4 构件类、GlobalId、属性集、空间层级、世界放置、毫米 Y-up 转换、确定性输出、IFC2X3 不支持、无几何元素、超限 stdin、非 STEP 输入、路径参数拒绝、缺少 IfcOpenShell 和 help/version。
+
+服务端导入测试覆盖真实源字节往返、版本/撤销/恢复、重启、跨资源空间隔离、HTTP 原始上传、MCP Base64 输入、解析超时和显式不可用：
+
+```sh
+cd products/modra/apps/server
+MODRA_IFC_PYTHON="${MODRA_IFC_PYTHON:-$HOME/Library/Caches/modra/ifc-validation/bin/python}" \
+  node --import tsx --test src/ifc-import.test.ts
+```
 
 fixtures 由 IfcOpenShell API 生成；重新生成：
 

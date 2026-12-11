@@ -1,4 +1,5 @@
 import {GeometryUnavailableError} from './geometry-capability.js';
+import {IfcImportError} from './ifc-import.js';
 import {parentPort,workerData} from 'node:worker_threads';
 import {resolve} from 'node:path';
 import {ConflictError,ModraService} from './service.js';
@@ -24,15 +25,21 @@ const serviceForSpace=(spaceId:string)=>{
   return service;
 };
 
+// Preserve the original single-command worker contract when a parser yields.
+// At most one external parser runs per worker; the pool already bounds queued work.
+let tail=Promise.resolve();
 port.on('message',(request:WorkerRequest)=>{
+  tail=tail.then(async()=>{
   try{
-    const result=executeCommand(serviceForSpace(request.spaceId),request);
+    const result=await executeCommand(serviceForSpace(request.spaceId),request);
     send({kind:'reply',id:request.id,ok:true,result});
   }catch(error){
     send({kind:'reply',id:request.id,ok:false,error:{
       message:error instanceof Error?error.message:String(error),
       ...(error instanceof GeometryUnavailableError?{code:error.code}:{}),
+      ...(error instanceof IfcImportError?{code:error.code,status:error.status,details:error.details}:{}),
       ...(error instanceof ConflictError?{actualRevision:error.actualRevision}:{})
     }});
   }
+  });
 });

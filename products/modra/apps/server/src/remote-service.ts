@@ -1,4 +1,5 @@
 import {GeometryUnavailableError} from './geometry-capability.js';
+import {IfcImportError} from './ifc-import.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {Worker} from 'node:worker_threads';
@@ -67,6 +68,8 @@ export function createRemoteService(options:{projectRoot?:string;workerCount?:nu
       if(msg.ok)waiting.resolve(msg.result);
       else if(msg.error.actualRevision!==undefined)waiting.reject(new ConflictError(msg.error.actualRevision));
       else if(msg.error.code==='geometry_unavailable')waiting.reject(new GeometryUnavailableError(msg.error.message));
+      else if(msg.error.code!==undefined&&msg.error.status!==undefined)
+        waiting.reject(new IfcImportError(msg.error.code,msg.error.message,msg.error.status,msg.error.details));
       else waiting.reject(new Error(msg.error.message));
     });
     instance.on('error',error=>failWorker(index,instance,new Error('Modra 几何计算进程异常：'+error.message)));

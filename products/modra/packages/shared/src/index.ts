@@ -245,6 +245,71 @@ export type ModelObject = {
   /** Sequential, non-destructive operations using separate editable tool objects. */
   modifiers?: BooleanFeature[];
 };
+/** Source-derived IFC reference attachment. A snapshot stores only this
+ * metadata; the exact source bytes and parsed tessellation live in the
+ * project directory under the content digest. It is a read-only overlay and
+ * never a parametric Modra object. */
+export type IfcReferenceEntityRef = {
+  ifcClass:string;globalId?:string;name?:string;
+};
+export type IfcReferenceProperty = {
+  name:string;ifcClass:string;description?:string;
+  valueType?:string|null;value:unknown;
+  unit?:IfcReferenceEntityRef;
+  valueStatus?:'unsupported';valueError?:string;
+};
+export type IfcReferencePropertySet = {
+  globalId:string;ifcClass:string;name:string|null;description?:string;
+  properties:IfcReferenceProperty[];
+};
+export type IfcReferenceQuantity = {
+  name:string;ifcClass:string;value:unknown;
+  formula?:string;unit?:IfcReferenceEntityRef;
+};
+export type IfcReferenceQuantitySet = {
+  globalId:string;ifcClass:string;name:string|null;description?:string;
+  methodOfMeasurement?:string|null;quantities:IfcReferenceQuantity[];
+};
+export type IfcReferenceTypeObject = {
+  globalId:string;ifcClass:string;name:string|null;description?:string|null;
+  predefinedType?:string|null;
+  propertySets:IfcReferencePropertySet[];
+  quantities:IfcReferenceQuantitySet[];
+};
+export type IfcReferenceElement = {
+  globalId:string;ifcClass:string;
+  name:string|null;description?:string|null;
+  objectType?:string|null;predefinedType?:string|null;tag?:string|null;
+  containerGlobalId:string|null;spatialPath:string[];
+  propertySets:IfcReferencePropertySet[];
+  quantities:IfcReferenceQuantitySet[];
+  typeObject:IfcReferenceTypeObject|null;
+  /** Tessellation counts retained when per-element positions are omitted. */
+  vertices:number;triangles:number;
+};
+export type IfcReferenceSpatialNode = {
+  globalId:string;ifcClass:string;name:string|null;description?:string|null;
+  parentGlobalId:string|null;children:string[];elements:string[];
+  elevation?:number;
+};
+export type IfcReferenceSpatial = {rootGlobalId:string;nodes:IfcReferenceSpatialNode[]};
+export type IfcReferenceSummary = {
+  /** Stable attachment ID; content is addressed by `digest`. */
+  id:string;
+  /** Lowercase SHA-256 of the exact source bytes. */
+  digest:string;
+  fileName:string;byteLength:number;schema:string;importedAt:string;
+  source:{originatingSystem?:string|null;preprocessorVersion?:string|null;timeStamp?:string|null};
+  projectGlobalId:string;
+  counts:{elements:number;spatialNodes:number;vertices:number;triangles:number;propertySets:number};
+  bounds:{min:Vec3;max:Vec3}|null;
+};
+export type IfcReferenceDetail = {
+  projectId:string;revision:number;
+  reference:IfcReferenceSummary;
+  spatial:IfcReferenceSpatial;
+  elements:{total:number;offset:number;items:IfcReferenceElement[]};
+};
 export type Project = {
   id: string;
   name: string;
@@ -253,6 +318,8 @@ export type Project = {
   objects: ModelObject[];
   groups?: {id:string;name:string;objectIds:string[]}[];
   brepShells?:BrepShell[];
+  /** Read-only IFC4 reference attachments bound to this committed revision. */
+  ifcReferences?:IfcReferenceSummary[];
   /** Snapshot revision references, retained across server restarts. */
   undoStack?: number[];
   redoStack?: number[];

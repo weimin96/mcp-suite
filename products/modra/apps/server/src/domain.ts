@@ -4,6 +4,7 @@ import {evaluateGeometry} from './geometry-dependencies.js';
 import {materializeObjects,normalizeProject,partitionGeometryObject,restoreLegacyProject} from './model-document.js';
 import {mutateModelDocument} from './model-document-commands.js';
 import {nurbsCurveSchema,nurbsSurfaceSchema,verifyNurbsCurve,verifyNurbsSurface} from './nurbs-validation.js';
+import {verifyIfcReferenceSummaries} from './ifc-import.js';
 import {z} from 'zod';
 
 const vec3 = z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]);
@@ -332,6 +333,7 @@ export function validateSketch(points: [number,number][]):void{
 }
 
 export function verifyProject(project:Project):void {
+  verifyIfcReferenceSummaries(project.ifcReferences);
   const byId=new Map(project.objects.map(o=>[o.id,o]));
   if(byId.size!==project.objects.length)throw new Error('存在重复的对象 ID');
   const usedTools=new Set<string>();

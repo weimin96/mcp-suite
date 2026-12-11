@@ -12,6 +12,7 @@ export const projectCommands=[
   'brepShell','brepShellTopology','brepShellMesh','brepShellMeshSummary','exportBrepShell',
   'agentExecute','agentInspect','agentValidate','preview','commit','restore','travel','exportCurrent','describeVersionExport','exportVersion','compareVersions','inspect','objectMesh',
   'dependencies','featureGraph','featureRebuildPlan','modelDocument','sceneHierarchy','workbenchSnapshot',
+  'ifcImport','ifcReferenceDetail','ifcReferenceMesh','ifcReferenceSource','ifcRemoveReference',
   'migrateRevisionV2','readMigrationV2','rollbackMigrationV2',
   'nativeCreate','nativeRead','nativeHistory','nativeCommit','nativeRestore','nativeTravel',
   'nativeDrop','nativeMesh','nativeExport','nativeSceneHierarchy','nativeFeatureGraph','nativeObjects',
@@ -46,7 +47,7 @@ export type WorkerRequest=Command&{id:number};
 export type WorkerReply=
   | {kind:'change';spaceId:string;stream:RevisionStream;change:ProjectChange}
   | {kind:'reply';id:number;ok:true;result:unknown}
-  | {kind:'reply';id:number;ok:false;error:{message:string;actualRevision?:number;code?:'geometry_unavailable'}};
+  | {kind:'reply';id:number;ok:false;error:{message:string;actualRevision?:number;code?:string;status?:number;details?:unknown}};
 
 export function executeCommand(service:ModraService,command:Command):unknown{
   if(command.scope==='space'&&command.name==='list')return service.list();

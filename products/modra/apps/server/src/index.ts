@@ -1,5 +1,6 @@
 import {artifactOptions,artifactTypes,headSource,snapshotDigest} from './artifact-contract.js';
 import {GeometryUnavailableError} from './geometry-capability.js';
+import {IfcImportError,IFC_IMPORT_MAX_BYTES} from './ifc-import.js';
 import express,{type ErrorRequestHandler} from 'express';
 import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
@@ -258,6 +259,46 @@ app.get('/api/projects/:id/model-document',modelRoute(async(service,req,res)=>{
   if(revision!==undefined&&actual!==revision)throw new ConflictError(actual);
   res.json(document);
 }));
+// IFC4 reference attachment. The body is exact file bytes, never a path. The
+// parser runs inside the project worker with its own bounded process limits.
+app.post('/api/projects/:id/ifc-references',
+  express.raw({type:['application/octet-stream','application/x-step','application/ifc'],
+    limit:IFC_IMPORT_MAX_BYTES}),
+  modelRoute(async(service,req,res)=>{
+    if(!Buffer.isBuffer(req.body))
+      throw new IfcImportError('ifc_import_invalid_body',
+        '请以 application/octet-stream 上传 IFC 文件字节',415);
+    const result=await service.ifcImport(projectId(req),
+      revisionSchema.parse(z.coerce.number().parse(req.query.revision)),
+      z.string().max(160).optional().parse(req.query.fileName),req.body);
+    res.status(201).json(result);
+  }));
+app.get('/api/projects/:id/ifc-references/:referenceId',modelRoute(async(service,req,res)=>{
+  const revision=expectedVersion(req);
+  const offset=z.coerce.number().int().min(0).default(0).parse(req.query.offset);
+  const limit=z.coerce.number().int().min(1).max(100).default(50).parse(req.query.limit);
+  res.set('Cache-Control','no-store').json(await service.ifcReferenceDetail(projectId(req),
+    z.string().uuid().parse(req.params.referenceId),revision,offset,limit));
+}));
+app.get('/api/projects/:id/ifc-references/:referenceId/mesh.bin',modelRoute(async(service,req,res)=>{
+  const mesh=await service.ifcReferenceMesh(projectId(req),
+    z.string().uuid().parse(req.params.referenceId),expectedVersion(req));
+  res.set({'Content-Type':'application/octet-stream','Cache-Control':'no-store'});
+  res.send(Buffer.from(encodeMeshBinary(mesh)));
+}));
+app.get('/api/projects/:id/ifc-references/:referenceId/source',modelRoute(async(service,req,res)=>{
+  const result=await service.ifcReferenceSource(projectId(req),
+    z.string().uuid().parse(req.params.referenceId),expectedVersion(req));
+  const ascii=`ifc-${result.reference.digest.slice(0,8)}.ifc`;
+  res.set({'Content-Type':'application/x-step','Cache-Control':'private, no-store',
+    'X-Content-Type-Options':'nosniff',
+    'Content-Disposition':`attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(result.reference.fileName)}`});
+  res.send(result.buffer);
+}));
+app.delete('/api/projects/:id/ifc-references/:referenceId',modelRoute(async(service,req,res)=>
+  res.json(await service.ifcRemoveReference(projectId(req),
+    revisionSchema.parse(z.coerce.number().parse(req.query.revision)),
+    z.string().uuid().parse(req.params.referenceId)))));
 // Explicit sidecar migration. The committed v1 head and historical snapshot
 // remain authoritative; no implicit migration is performed during reads.
 app.get('/api/projects/:id/versions/:revision/migration-v2',modelRoute(async(service,req,res)=>
@@ -443,6 +484,12 @@ const errorHandler:ErrorRequestHandler=(err,req,res,_next)=>{
   }
   if(req.path===authorizePath){res.status(err?.type==='entity.too.large'?413:err instanceof SyntaxError?400:500)
     .json({error:'授权请求失败'});return;}
+  if(err instanceof IfcImportError){
+    res.set('Cache-Control','no-store');
+    res.status(err.status).json({error:err.message,code:err.code,
+      ...(err.details===undefined?{}:{details:err.details})});return;
+  }
+  if(err?.type==='entity.too.large'){res.status(413).json({error:'请求内容超过允许大小'});return;}
   if(err instanceof GeometryUnavailableError){
     res.status(503).json({error:err.message,code:err.code});return;
   }

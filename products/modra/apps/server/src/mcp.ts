@@ -15,6 +15,7 @@ import type {ScopedModraService} from './worker-commands.js';
 import {describeAgentContract,modelExecuteInput} from './model-execute.js';
 import {instanceCommandsSchema} from './native-instances.js';
 import {comparisonInput,validateComparison} from './version-comparison.js';
+import {IFC_MCP_BASE64_MAX} from './ifc-import.js';
 import type {RuntimeMonitor} from './monitor.js';
 import {workContract,workVersionContract} from './work-contract.js';
 import type {ProductShareService} from './share-service.js';
@@ -439,6 +440,35 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
   tool('model_export_ifc','导出当前权威已保存模型的 IFC4 三角网格（毫米制 Z-up），返回受版本保护的下载路径',{
     projectId
   },({projectId})=>artifactResult(projectId,{format:'ifc'}));
+  tool('model_ifc_import','将 IFC4 STEP 文件作为项目版本的只读参考模型附加：保存真实源字节、IfcOpenShell 剖分网格和属性/空间语义，不生成参数化对象。MCP 内联 Base64 上限约 1.1 MiB；更大的文件请使用 HTTP 上传',{
+    projectId,baseRevision:revision,
+    fileName:z.string().trim().min(1).max(160).optional(),
+    contentBase64:z.string().min(1).max(IFC_MCP_BASE64_MAX)
+      .regex(/^[A-Za-z0-9+/]+={0,2}$/,'IFC 内容必须是 Base64 数据')
+  },async({projectId,baseRevision,fileName,contentBase64})=>{
+    const result=await service.ifcImport(projectId,baseRevision,fileName,
+      Buffer.from(contentBase64,'base64'));
+    return {...result,downloadPath:'/api/projects/'+projectId+'/ifc-references/'+
+      result.reference.id+'/source?revision='+result.revision};
+  });
+  tool('model_ifc_reference_inspect','分页读取 IFC 参考模型的空间树、构件、属性集、类型对象和数量；不返回顶点数组',{
+    projectId,referenceId:z.string().uuid(),revision:revision.optional(),
+    offset:z.number().int().min(0).default(0),
+    limit:z.number().int().min(1).max(100).default(50)
+  },({projectId,referenceId,revision,offset,limit})=>
+    service.ifcReferenceDetail(projectId,referenceId,revision,offset,limit));
+  tool('model_ifc_reference_source','返回 IFC 参考模型原始文件字节的受版本保护下载路径；不会重新序列化文件',{
+    projectId,referenceId:z.string().uuid(),revision:revision.optional()
+  },async({projectId,referenceId,revision})=>{
+    const result=await service.ifcReferenceSource(projectId,referenceId,revision);
+    return {reference:result.reference,revision:result.revision,byteLength:result.reference.byteLength,
+      downloadPath:'/api/projects/'+projectId+'/ifc-references/'+result.reference.id+
+        '/source?revision='+result.revision};
+  });
+  tool('model_ifc_reference_remove','从项目当前版本移除 IFC 参考模型并提交新版本；历史版本和不可变源文件保留',{
+    projectId,baseRevision:revision,referenceId:z.string().uuid()
+  },({projectId,baseRevision,referenceId})=>
+    service.ifcRemoveReference(projectId,baseRevision,referenceId));
   tool('model_clearance','分页计算可见对象的近似包围盒间隙（毫米）；重叠或接触仅指包围盒关系',{
     projectId,thresholdMm:z.number().nonnegative().default(0),
     offset:z.number().int().nonnegative().max(32640).default(0),

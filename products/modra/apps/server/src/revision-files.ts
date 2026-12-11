@@ -1,6 +1,6 @@
 import {closeSync,existsSync,fsyncSync,openSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 
-export function writeAtomicFile(path:string,content:string){
+export function writeAtomicFile(path:string,content:string|Uint8Array){
   const temp=path+'.'+crypto.randomUUID()+'.tmp';
   let descriptor:number|undefined;
   try{
