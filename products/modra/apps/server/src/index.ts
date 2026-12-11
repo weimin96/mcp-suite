@@ -1,3 +1,5 @@
+import {artifactOptions,artifactTypes,headSource,snapshotDigest} from './artifact-contract.js';
+import {GeometryUnavailableError} from './geometry-capability.js';
 import express,{type ErrorRequestHandler} from 'express';
 import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
@@ -378,6 +380,18 @@ app.get('/api/projects/:id/versions/:revision/export',modelRoute(async(service,r
   res.set('Content-Disposition',`attachment; filename="model-${source}-r${revision}.${format}"`);
   res.send(Buffer.from(output));
 }));
+app.get('/api/projects/:id/artifacts',modelRoute(async(service,req,res)=>{
+  res.set('Cache-Control','private, no-store');
+  const revision=revisionSchema.parse(expectedVersion(req));
+  const source=headSource.parse(req.query.source),digest=snapshotDigest.optional().parse(req.query.digest);
+  const artifact=artifactOptions(req.query);
+  const output=await service.projectArtifact(projectId(req),artifact,{revision,source,digest},true);
+  if(!output.buffer)throw new Error('几何产物为空');
+  res.set('X-Content-Type-Options','nosniff');
+  res.set('Content-Type',artifactTypes[artifact.format]);
+  res.set('Content-Disposition',`attachment; filename="model-${source}-r${revision}.${artifact.format}"`);
+  res.send(Buffer.from(output.buffer));
+}));
 app.get('/api/projects/:id/export',modelRoute(async(service,req,res)=>{
   const format=formats.parse(req.query.format);
   const id=projectId(req),revision=expectedVersion(req);
@@ -429,6 +443,9 @@ const errorHandler:ErrorRequestHandler=(err,req,res,_next)=>{
   }
   if(req.path===authorizePath){res.status(err?.type==='entity.too.large'?413:err instanceof SyntaxError?400:500)
     .json({error:'授权请求失败'});return;}
+  if(err instanceof GeometryUnavailableError){
+    res.status(503).json({error:err.message,code:err.code});return;
+  }
   const status=err instanceof ConflictError?409:err instanceof ZodError?400:
     err instanceof Error&&(/不存在|找不到|尚未生成|没有需要回滚/.test(err.message))?404:400;
   res.status(status).json({error:err instanceof Error?err.message:'未知错误',

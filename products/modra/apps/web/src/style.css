@@ -42,9 +42,10 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{ou
 .primary-button:hover:not(:disabled){background:#4482b6}
 .menu-anchor{position:relative}
 .popup{position:absolute;top:calc(100% + 8px);right:0;background:#202937;border:1px solid #374659;box-shadow:0 14px 38px #0007;border-radius:10px;min-width:190px;padding:6px;z-index:30}
-.export-popup a{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:10px 12px;color:#dbe7f1;text-decoration:none;border-radius:6px;font-size:13px;font-weight:600}
-.export-popup a span{color:#8ca0b5;font-size:11px;font-weight:400;white-space:nowrap}
-.export-popup a:hover{background:#324459}
+.export-popup :is(a,button){display:flex;align-items:center;justify-content:space-between;gap:20px;padding:10px 12px;color:#dbe7f1;text-decoration:none;border-radius:6px;font-size:13px;font-weight:600}
+.export-popup :is(a,button) span{color:#8ca0b5;font-size:11px;font-weight:400;white-space:nowrap}
+.export-popup button{width:100%;border:0;background:transparent;font-family:inherit;cursor:pointer}
+.export-popup :is(a,button):hover{background:#324459}
 .quality-trigger{height:32px;display:flex;align-items:center;gap:6px;padding:0 8px;background:transparent;border:1px solid transparent;border-radius:7px;color:#9fb5c9;font-size:12px;white-space:nowrap}
 .quality-trigger:hover,.quality-trigger[aria-expanded="true"]{background:#283849;border-color:#3a4d60;color:#e3eef7}
 .quality-count{font-size:10px;font-weight:600;min-width:16px;height:16px;border-radius:8px;background:#485368;color:#e8edf5;display:grid;place-items:center;padding:0 4px}

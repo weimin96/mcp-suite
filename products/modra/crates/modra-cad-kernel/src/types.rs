@@ -1,7 +1,8 @@
 use std::fmt;
 
 /// Boolean operation applied to exact B-rep shapes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BooleanOperation {
     Union,
     Subtract,
@@ -9,7 +10,10 @@ pub enum BooleanOperation {
 }
 
 /// Stable identifier assigned to a face, edge or vertex in a feature result.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct TopologyId(String);
 
 impl TopologyId {
@@ -52,7 +56,8 @@ impl TopologyKind {
 }
 
 /// Relationship between a source subshape and the result of a feature operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TopologyRelation {
     Preserved,
     Modified,
@@ -63,7 +68,7 @@ pub enum TopologyRelation {
 }
 
 /// Mapping from one source topology ID to the IDs in a feature result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct TopologyChange {
     pub source_id: TopologyId,
     pub relation: TopologyRelation,
@@ -71,7 +76,7 @@ pub struct TopologyChange {
 }
 
 /// Exact-kernel metadata, including the required third-party attribution notice.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct CadKernelInfo {
     pub engine: String,
     pub version: String,
@@ -79,14 +84,15 @@ pub struct CadKernelInfo {
 }
 
 /// Axis-aligned bounds in model millimeters.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct CadBounds {
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
 
 /// Topological shape kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CadShapeKind {
     Compound,
     CompSolid,
@@ -99,7 +105,8 @@ pub enum CadShapeKind {
 }
 
 /// Analytic or spline surface kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CadSurfaceKind {
     Plane,
     Cylinder,
@@ -111,7 +118,8 @@ pub enum CadSurfaceKind {
 }
 
 /// Analytic or spline curve kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CadCurveKind {
     Line,
     Circle,
@@ -121,7 +129,7 @@ pub enum CadCurveKind {
 }
 
 /// Counts of distinct topological subshapes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CadTopologyCounts {
     pub faces: usize,
     pub edges: usize,
@@ -129,7 +137,7 @@ pub struct CadTopologyCounts {
 }
 
 /// Basic exact geometry measurements.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct CadInspection {
     pub valid: bool,
     pub kind: CadShapeKind,
@@ -141,7 +149,7 @@ pub struct CadInspection {
 }
 
 /// A face descriptor suitable for selection and downstream feature references.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct CadFace {
     pub id: TopologyId,
     pub index: usize,
@@ -151,7 +159,7 @@ pub struct CadFace {
 }
 
 /// An edge descriptor suitable for selection and downstream feature references.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct CadEdge {
     pub id: TopologyId,
     pub index: usize,
@@ -161,7 +169,7 @@ pub struct CadEdge {
 }
 
 /// A vertex descriptor suitable for selection and downstream feature references.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct CadVertex {
     pub id: TopologyId,
     pub index: usize,
@@ -169,7 +177,7 @@ pub struct CadVertex {
 }
 
 /// Topology snapshot for one evaluated feature result.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct CadTopologySnapshot {
     pub faces: Vec<CadFace>,
     pub edges: Vec<CadEdge>,

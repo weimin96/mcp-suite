@@ -158,6 +158,28 @@ curl -X POST http://127.0.0.1:3211/api/admin/keys \
 | `project_history` | 查看已保存版本 |
 | `project_undo` / `project_redo` | 带版本校验的持久撤销、重做 |
 
+### 网格产物与近似装配检查
+
+| MCP 工具 | 输出 |
+| --- | --- |
+| `model_render` | 四视图 PNG。支持 `tileSize` 为 64–1024，默认 512 像素，成图宽高均为单视图的两倍 |
+| `model_engineering_drawing` | 单视图 SVG。支持 `front`、`top`、`right`，显示三角网格边线与投影外包尺寸 |
+| `model_export_3mf` | 毫米制 Z-up 的 3MF 网格。开口或绕序不一致的部件可标为曲面 |
+| `model_clearance` | 可见对象的世界坐标轴对齐包围盒间隙，使用毫米。按 `thresholdMm` 筛选，使用 `offset`、`limit` 分页 |
+
+这些工具读取当前已保存的 v1 或 v2 权威主格式。工作台的导出菜单提供 3MF、四视图 PNG 和正视 SVG。下载接口为 `GET /api/projects/{id}/artifacts`，要求 `format`、`source`（v1 或 v2）和 `revision`，沿用项目 API 的会话或 API Key 空间授权。MCP 下载路径还携带快照 `digest`。版本、主格式或指定摘要不匹配时返回 409。下载由 Worker 按受保护的项目头重新生成。
+
+SVG 的尺寸为网格投影的整体外包尺寸，包含三角边线，未提供隐藏线消除、特征尺寸或公差标注。间隙结果标为 `approximate: true`，接触、重叠和间隙数值均描述对象包围盒。原生网格 CLI 限制输入为 32 MiB、500,000 个三角形，SVG 最多 100,000 个三角形，间隙检查最多 256 个对象。
+
+### 精确 CAD 与 STEP
+
+使用 [精确 CAD CLI 构建说明](docs/cad-kernel-cli.md) 安装 OCCT 8.0.2。服务默认查找 `crates/modra-cad-kernel/target/occt-8.0.2/release/modra-cad-kernel`，可以用 `MODRA_CAD_KERNEL_BIN` 指向部署的可执行文件。精确 CAD 和网格 CLI 分开安装。精确能力缺失或协议不兼容时返回 `geometry_unavailable`，STEP 下载返回 HTTP 503。原生调用在 Worker 内设有 12 秒超时。
+
+- `model_cad_inspect` 接收 `projectId` 和 1–63 条类型化显式命令，返回精确测量和拓扑结果。使用毫米制 Z-up，每次调用创建独立会话，项目只用于空间授权和上下文定位。调用方可以在批次内构造基础形状并调用 `inspect` 或 `topology`。
+- `model_export_step` 接收 `projectId` 和 `objectId`，为已保存可见方盒生成精确 STEP 下载链接。支持平移及各轴正缩放，将 Modra 的 `(x, y, z)` 转为 STEP 的 `(x, -z, y)`。旋转、圆角、布尔特征、布尔工具对象及其他形状会得到明确拒绝。
+
+两项工具均为只读。网络请求不接受 STEP 文件路径或任意文件导入。STEP 在独占临时目录生成并清理。
+
 ### 示例：AI 建一个支架
 
 1. `project_create` 创建项目，读取 `projectId` 和 `revision`。

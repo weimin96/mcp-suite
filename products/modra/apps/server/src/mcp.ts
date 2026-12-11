@@ -1,3 +1,6 @@
+import {artifactPath,svgView,tileSize,type ProjectArtifact} from './artifact-contract.js';
+import {cadCommands} from './cad-kernel.js';
+import {GeometryUnavailableError} from './geometry-capability.js';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
@@ -51,7 +54,8 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
         return response;
       }catch(error){
         finish?.(false);
-        return {isError:true,content:[{type:'text' as const,text:error instanceof Error?error.message:String(error)}]};
+        return {isError:true,content:[{type:'text' as const,text:error instanceof Error?error.message:String(error)}],
+          ...(error instanceof GeometryUnavailableError?{structuredContent:{code:error.code}}:{})};
       }
     });
   };
@@ -419,6 +423,30 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
     const p=await service.commit(projectId,baseRevision,'mcp',{previewId,commands});
     return {projectId:p.id,revision:p.revision,objects:p.objects.length};
   });
+  const artifactResult=async(projectId:string,artifact:ProjectArtifact)=>{
+    const {buffer:_,...result}=await service.projectArtifact(projectId,artifact);
+    return {...result,downloadPath:artifactPath(projectId,artifact,result)};
+  };
+  tool('model_render','生成权威已保存模型的四视图 PNG（俯视、正视、右视、轴测）并返回受版本保护的下载路径',{
+    projectId,tileSize:tileSize.default(512)
+  },({projectId,tileSize})=>artifactResult(projectId,{format:'png',tileSize}));
+  tool('model_engineering_drawing','生成正交网格投影 SVG，标注投影外包尺寸（毫米），显示三角网格边线',{
+    projectId,view:svgView.default('front')
+  },({projectId,view})=>artifactResult(projectId,{format:'svg',view}));
+  tool('model_export_3mf','导出权威已保存模型的 3MF 网格，单位为毫米，开口网格可作为曲面导出',{
+    projectId
+  },({projectId})=>artifactResult(projectId,{format:'3mf'}));
+  tool('model_clearance','分页计算可见对象的近似包围盒间隙（毫米）；重叠或接触仅指包围盒关系',{
+    projectId,thresholdMm:z.number().nonnegative().default(0),
+    offset:z.number().int().nonnegative().max(32640).default(0),
+    limit:z.number().int().min(1).max(500).default(100)
+  },({projectId,thresholdMm,offset,limit})=>service.projectClearance(projectId,thresholdMm,offset,limit));
+  tool('model_cad_inspect','在独立 OCCT 8.0.2 会话中执行显式毫米制 Z-up 命令，支持精确属性和拓扑查询',{
+    projectId,commands:cadCommands
+  },({projectId,commands})=>service.cadInspect(projectId,commands));
+  tool('model_export_step','精确导出已保存项目中的单个可见无旋转方盒，支持平移和各轴正缩放。使用 OCCT 8.0.2 和毫米制 Z-up',{
+    projectId,objectId:z.string().uuid()
+  },({projectId,objectId})=>artifactResult(projectId,{format:'step',objectId}));
   tool('model_export','导出项目 GLB、OBJ 或 STL，也可指定 objectId + component 单独导出建筑构件',{
     projectId,format:z.enum(['glb','obj','stl']),
     objectId:z.string().uuid().optional(),

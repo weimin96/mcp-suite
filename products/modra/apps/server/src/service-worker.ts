@@ -1,3 +1,4 @@
+import {GeometryUnavailableError} from './geometry-capability.js';
 import {parentPort,workerData} from 'node:worker_threads';
 import {resolve} from 'node:path';
 import {ConflictError,ModraService} from './service.js';
@@ -30,6 +31,7 @@ port.on('message',(request:WorkerRequest)=>{
   }catch(error){
     send({kind:'reply',id:request.id,ok:false,error:{
       message:error instanceof Error?error.message:String(error),
+      ...(error instanceof GeometryUnavailableError?{code:error.code}:{}),
       ...(error instanceof ConflictError?{actualRevision:error.actualRevision}:{})
     }});
   }

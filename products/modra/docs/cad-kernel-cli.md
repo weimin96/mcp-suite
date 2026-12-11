@@ -1,0 +1,55 @@
+# Modra 精确 CAD CLI
+
+`modra-cad-kernel` 是 OCCT 8.0.2 `CadSession` 的进程入口。每次调用在 stdin 读取一个 UTF-8 JSON 请求，读到 EOF 后执行。每批使用独立会话，同一批的后续命令可以按 ID 引用先前创建的精确 B-rep 形状。
+
+## 构建和运行
+
+在仓库根目录执行：
+
+```sh
+bash products/modra/scripts/build-cad-kernel.sh build
+printf '%s\n' '{"version":1,"commands":[{"op":"box","id":"base","size":[10,20,30],"origin":[0,0,0]},{"op":"inspect","id":"base"}]}' |
+  products/modra/crates/modra-cad-kernel/target/occt-8.0.2/release/modra-cad-kernel
+bash products/modra/scripts/build-cad-kernel.sh test
+```
+
+如果设置了 `CARGO_TARGET_DIR`，在该目录的 `release/` 下查找可执行文件。macOS 和 Linux 构建产物在原构建目录查找 OCCT bridge 共享库，分发时需一起提供该共享库并配置加载路径。可用 `kernel_info` 获取实际 OCCT 版本和第三方许可声明。
+
+## 协议 v1
+
+请求字段为 `version: 1` 和 `commands`。命令按下表传递，字段均为必填。长度和坐标单位为毫米，面积为平方毫米，体积为立方毫米。形状 ID 由 1–128 个 ASCII 字母、数字、下划线或连字符组成，批次内唯一。
+
+| `op` | 参数 | 结果 |
+| --- | --- | --- |
+| `kernel_info` | 无 | `engine`、`version`、`license_notice` |
+| `box` | `id`、`size`、`origin` | `id`，`origin` 为最小角点 |
+| `cylinder` | `id`、`radius`、`height`、`origin` | `id`，从底面中心沿 +Z |
+| `cone` | `id`、`base_radius`、`top_radius`、`height`、`origin` | `id`，从底面中心沿 +Z。任一半径可为零，两半径须不同 |
+| `sphere` | `id`、`radius`、`center` | `id` |
+| `torus` | `id`、`major_radius`、`minor_radius`、`center` | `id`，轴为 +Z，主半径须大于次半径 |
+| `boolean` | 输出 `id`、`operation`、`target`、`tools` | `id`、`changes`。操作为 `union`、`subtract` 或 `intersect`，工具列表不能含目标 |
+| `fillet` | 输出 `id`、`source`、`edges`、`radius` | `id`、`changes`，等半径圆角 |
+| `chamfer` | 输出 `id`、`source`、`edges`、`distance` | `id`、`changes`，等距倒角 |
+| `inspect` | `id` | `valid`、`kind`、`volume`、`area`、`center_of_mass`、`bounds`、`topology` 计数 |
+| `topology` | `id` | `faces`、`edges`、`vertices`，各条目含 `id` 和 `index`。面含 `area`、`center`、`surface_kind`，边含 `length`、`center`、`curve_kind`，顶点含 `point` |
+| `import_step` | 新 `id` | `id`。读取启动参数 `--step-in FILE` 指定的文件 |
+| `export_step` | 已有 `id` | `byte_length`。须为末条命令，写入启动参数 `--step-out FILE` 指定的新文件 |
+
+`size`、`origin`、`center` 均为长度为 3 的数字数组。坐标绝对值上限为 1,000,000 mm，尺寸须大于零且不超过 1,000,000 mm，允许为零的圆锥半径除外。工具和边选择列表接受 1–32 个互不重复的字符串，边 ID 最长为 192 字节。边选择应传入对应 `source` 的 `topology.edges[].id`，例如 `plate/edge/0`。拓扑 ID 为不透明字符串，可能由前序形状继承。STEP 重新导入会为新形状生成拓扑 ID。`changes` 的每一项包含 `source_id`、`relation` 和 `target_ids`。
+
+响应在 stdout 输出一个以换行结尾的 JSON 对象。成功时退出码为 0，`results` 与 `commands` 一一对应。失败时退出码为 1，批次在首个错误处停止，响应包含 `error.code` 和 `error.message`，命令执行错误另有从 0 开始的 `error.command_index`。未知字段或命令返回 `invalid_request`，不支持的版本返回 `unsupported_version`。其他错误码包括 `invalid_input`、`limit_exceeded`、`shape_not_found`、`shape_already_exists`、`topology_not_found`、`kernel_failure`、`io_error` 和 `serialization_error`。
+
+```json
+{"version":1,"ok":true,"results":[{"id":"base"}]}
+```
+
+```json
+{"version":1,"ok":false,"error":{"code":"shape_not_found","message":"CAD shape not found: base","command_index":0}}
+```
+
+## Worker 调用边界
+
+- Worker 可在一批中重放从基础形状到目标特征的命令。进程退出后该批形状随会话释放。
+- 单批支持 1–64 条命令。JSON 输入上限 256 KiB，JSON 响应上限 8 MiB，STEP 输入和输出各上限 32 MiB。OCCT 本身的运算时间和峰值内存仍随模型复杂度变化。调用方应设置进程超时及资源上限，并处理进程异常退出或无有效响应。
+- STEP 为 OCCT 生成的原始字节。Worker 自行创建受控临时目录，并通过 argv 传递输入和输出路径。JSON 不能提供文件路径。导出使用独占创建，已有文件会导致失败。调用方只消费正常退出且响应成功的文件，并负责清理临时目录。
+- 当前协议覆盖上述精确建模、拓扑、测量和 STEP 交换。Node Worker、Web Viewer 和渲染网格接入属于独立工作。

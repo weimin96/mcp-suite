@@ -1,3 +1,4 @@
+import {GeometryUnavailableError} from './geometry-capability.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {Worker} from 'node:worker_threads';
@@ -65,6 +66,7 @@ export function createRemoteService(options:{projectRoot?:string;workerCount?:nu
       slot.load--;
       if(msg.ok)waiting.resolve(msg.result);
       else if(msg.error.actualRevision!==undefined)waiting.reject(new ConflictError(msg.error.actualRevision));
+      else if(msg.error.code==='geometry_unavailable')waiting.reject(new GeometryUnavailableError(msg.error.message));
       else waiting.reject(new Error(msg.error.message));
     });
     instance.on('error',error=>failWorker(index,instance,new Error('Modra 几何计算进程异常：'+error.message)));

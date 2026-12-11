@@ -13,7 +13,7 @@ import {
 } from '@modra/shared';
 import {VersionReviewButton} from './VersionReview';
 import {ShareDialog} from './ShareDialog';
-import {api,RevisionChangedError} from './api';
+import {api,downloadMeshArtifact,RevisionChangedError,type MeshArtifactFormat} from './api';
 import {BooleanDialog} from './BooleanDialog';
 import {SketchEditor} from './SketchEditor';
 import {LoftEditor,PathEditor} from './ParametricEditors';
@@ -393,6 +393,7 @@ export function App(){
   const [nativeWorkbenchOpen,setNativeWorkbenchOpen]=useState(false);
   const [primaryFormat,setPrimaryFormat]=useState<'v1'|'v2'>('v1');
   const [exportOpen,setExportOpen]=useState(false);
+  const [artifactBusy,setArtifactBusy]=useState(false);
   const [projectMenuOpen,setProjectMenuOpen]=useState(false);
   const [editingName,setEditingName]=useState(false);
   const [booleanOpen,setBooleanOpen]=useState(false);
@@ -410,6 +411,20 @@ export function App(){
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
   const [modelRead,setModelRead]=useState<{pending:boolean;saved:boolean;error?:string}|null>(null);
+  const downloadArtifact=async(format:MeshArtifactFormat)=>{
+    if(!project||modelRead||artifactBusy)return;
+    setExportOpen(false);
+    setError('');
+    setArtifactBusy(true);
+    try{await downloadMeshArtifact(project,primaryFormat,format);}
+    catch(error){setError((error as Error).message);}
+    finally{setArtifactBusy(false);}
+  };
+  const artifactMenuItems=([
+    ['3mf','3MF','3D 打印网格'],['png','PNG','四视图'],['svg','SVG','正视工程图']
+  ] as const).map(([format,label,detail])=>
+    <button key={format} type="button" disabled={Boolean(modelRead)||artifactBusy}
+      onClick={()=>void downloadArtifact(format)}>{label}<span>{detail}</span></button>);
   const [meshError,setMeshError]=useState<{message:string;revisionChanged:boolean}|null>(null);
   const [listError,setListError]=useState('');
   const [inspectorOpen,setInspectorOpen]=useState(window.innerWidth>900);
@@ -865,7 +880,7 @@ export function App(){
           </IconButton>
           <div className="menu-anchor">
             <button type="button" className="primary-button native-topbar-export"
-              disabled={loading||!project||nativeBusy} aria-expanded={exportOpen}
+              disabled={loading||!project||nativeBusy||artifactBusy} aria-expanded={exportOpen}
               aria-label="导出" onClick={()=>setExportOpen(value=>!value)}>
               <Download size={16}/><span>导出</span><ChevronDown size={14}/>
             </button>
@@ -877,6 +892,7 @@ export function App(){
                   {format.toUpperCase()}
                   <span>{format==='glb'?'通用 3D 模型':format==='stl'?'3D 打印':'网格数据'}</span>
                 </a>)}
+              {artifactMenuItems}
             </div>}
           </div>
         </>:<>
@@ -946,13 +962,14 @@ export function App(){
         </button>
         <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}><Code2 size={18}/></IconButton>
         <div className="menu-anchor">
-          <button className="primary-button" onClick={()=>setExportOpen(!exportOpen)} disabled={!project||Boolean(pendingPreview)}>
+          <button className="primary-button" onClick={()=>setExportOpen(!exportOpen)} disabled={!project||Boolean(pendingPreview)||artifactBusy}>
             <Download size={16}/>导出<ChevronDown size={14}/>
           </button>
           {exportOpen&&<div className="popup export-popup">
             {(['glb','obj','stl'] as const).map(format=>
               <a key={format} href={`/api/projects/${project?.id}/export?format=${format}`}
                 download onClick={()=>setExportOpen(false)}>{format.toUpperCase()}<span>{format==='glb'?'通用 3D 模型':format==='stl'?'3D 打印':'网格数据'}</span></a>)}
+            {artifactMenuItems}
           </div>}
         </div>
         </>}

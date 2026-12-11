@@ -45,6 +45,22 @@ async function binaryMesh(path:string):Promise<MeshResult>{
   return decodeMeshBinary(await response.arrayBuffer());
 }
 
+export type MeshArtifactFormat='png'|'svg'|'3mf';
+export async function downloadMeshArtifact(project:Pick<Project,'id'|'revision'>,source:'v1'|'v2',format:MeshArtifactFormat){
+  const query=new URLSearchParams({revision:String(project.revision),source,format});
+  const response=await fetch(`/api/projects/${project.id}/artifacts?${query}`,{cache:'no-store'});
+  if(!response.ok){
+    const body=await response.json().catch(()=>({error:response.statusText}));
+    throw new Error(body.error??'导出失败');
+  }
+  const url=URL.createObjectURL(await response.blob());
+  const link=document.createElement('a');
+  link.href=url;
+  link.download=`model-${source}-r${project.revision}.${format}`;
+  link.click();
+  window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
 export const api={
   login:(token:string)=>post<{authenticated:boolean}>('/api/login',{token}),
   adminKeys:{

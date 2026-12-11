@@ -1,10 +1,13 @@
 import {createHash} from 'node:crypto';
+import {z} from 'zod';
+import {exportCadBox,inspectCad,type CadCommands} from './cad-kernel.js';
+import type {HeadGuard,ProjectArtifact} from './artifact-contract.js';
 import {
   towerLayerDefaults,towerLayerKinds,towerLayerNames,
   type MeshQualityReport,type MeshResult,type Project,type TowerLayerKind,type WorkbenchSnapshot
 } from '@modra/shared';
 import {applyCommands,newProject,verifyProject} from './domain.js';
-import {evaluateNurbs,exportMesh,kernelSignature,meshFor} from './kernel.js';
+import {evaluateNurbs,exportMesh,kernelSignature,meshFor,runMeshOutput} from './kernel.js';
 import {dependencyIds,evaluateGeometry} from './geometry-dependencies.js';
 import {buildFeatureGraph,buildFeatureGraphFromDocument,affectedFeatures,planFeatureRebuild} from './feature-graph.js';
 import {normalizeProject} from './model-document.js';
@@ -25,6 +28,13 @@ import {afterRevisionCommit,planRevisionTravel,type RevisionHistory} from './ver
 import {compileModelCommands,modelDiff,modelExecuteSchema,summarizeQuality,type ModelExecuteInput} from './model-execute.js';
 
 type Preview={id:string;projectId:string;baseRevision:number;candidate:Project;mesh:MeshResult;createdAt:number};
+const clearanceResult=z.object({
+  version:z.literal(1),method:z.literal('object-aabb'),approximate:z.literal(true),
+  thresholdMm:z.number().nonnegative(),objectCount:z.number().int().max(256),
+  pairs:z.array(z.object({objectIds:z.tuple([z.string(),z.string()]),
+    relation:z.enum(['separated','touching','overlapping']),clearanceMm:z.number().nonnegative()}))
+});
+
 type ExportFormat='glb'|'obj'|'stl';
 type ExportComponent={objectId:string;component:TowerLayerKind;floor?:number};
 export type RevisionStream='project'|'native';
@@ -332,7 +342,7 @@ export class ModraService {
   mesh(id:string,revision?:number){
     const head=this.activeHead(id);
     this.requireRevision(head.revision,revision);
-    return head.format==='v2'?this.renderNative(head.branch).mesh:this.render(head.project).mesh;
+    return this.renderHeadMesh(head);
   }
   nurbsPoint(projectId:string,objectId:string,u:number,v?:number){
     const project=this.get(projectId);
@@ -564,15 +574,53 @@ export class ModraService {
       ...history};
     return this.publishLegacy(next,direction);
   }
+  private headDigest(head:ReturnType<ModraService['activeHead']>){
+    return createHash('sha256').update(JSON.stringify({
+      format:head.format,snapshot:head.format==='v2'?head.branch:head.project
+    })).digest('hex');
+  }
+  projectArtifact(id:string,artifact:ProjectArtifact,guard?:HeadGuard,download=false){
+    const head=this.activeHead(id);
+    const digest=this.headDigest(head);
+    if(guard&&(head.revision!==guard.revision||head.format!==guard.source||
+      (guard.digest!==undefined&&digest!==guard.digest)))throw new ConflictError(head.revision);
+    const metadata={projectId:id,revision:head.revision,source:head.format,digest};
+    if(artifact.format==='step'){
+      const project=head.format==='v2'?this.nativeAsProject(head.branch):head.project;
+      const object=project.objects.find(object=>object.id===artifact.objectId);
+      if(!object)throw new Error('STEP 对象不存在');
+      if(project.objects.some(candidate=>candidate.modifiers?.some(step=>step.toolId===object.id)))
+        throw new Error('精确 STEP 不支持布尔工具对象');
+      const {buffer,engine,inspection}=exportCadBox(object);
+      return {...metadata,format:artifact.format,objectId:object.id,engine,inspection,byteLength:buffer.length,buffer:download?buffer:undefined};
+    }
+    const mesh=this.renderHeadMesh(head);
+    const buffer=runMeshOutput(mesh,artifact.format==='png'?['pack-render-v1',artifact.tileSize]:
+      artifact.format==='svg'?['pack-svg-v1',artifact.view]:['pack-3mf-v1']);
+    return {...metadata,format:artifact.format,byteLength:buffer.length,buffer:download?buffer:undefined};
+  }
+  projectClearance(id:string,thresholdMm:number,offset:number,limit:number){
+    const head=this.activeHead(id);
+    const buffer=runMeshOutput(this.renderHeadMesh(head),['pack-clearance-v1',thresholdMm]);
+    const {pairs,...summary}=clearanceResult.parse(JSON.parse(buffer.toString('utf8')));
+    return {projectId:id,revision:head.revision,source:head.format,...summary,
+      pairCount:pairs.length,offset,pairs:pairs.slice(offset,offset+limit)};
+  }
+  cadInspect(id:string,commands:CadCommands){
+    const head=this.activeHead(id);
+    return {projectId:id,revision:head.revision,source:head.format,input:'explicit-commands' as const,
+      exact:true,...inspectCad(commands)};
+  }
+  private renderHeadMesh(head:ReturnType<ModraService['activeHead']>){
+    return head.format==='v2'?this.renderNative(head.branch).mesh:this.render(head.project).mesh;
+  }
   export(id:string,format:ExportFormat,selected?:ExportComponent){
     return this.exportCurrent(id,format,selected).buffer;
   }
   exportCurrent(id:string,format:ExportFormat,selected?:ExportComponent,revision?:number,expectedDigest?:string){
     const head=this.activeHead(id);
     this.requireRevision(head.revision,revision);
-    const digest=createHash('sha256').update(JSON.stringify({
-      format:head.format,snapshot:head.format==='v2'?head.branch:head.project
-    })).digest('hex');
+    const digest=this.headDigest(head);
     if(expectedDigest!==undefined&&expectedDigest!==digest)throw new ConflictError(head.revision);
     if(head.format==='v2'&&!selected)return {...this.exportNative(head.branch,format),digest};
     const project=head.format==='v2'?this.nativeAsProject(head.branch):head.project;

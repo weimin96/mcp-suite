@@ -1,6 +1,8 @@
+import {cadExecutable} from './cad-kernel.js';
+import {rootFor} from './test-http-fixture.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createRemoteService} from './remote-service.js';
@@ -160,4 +162,37 @@ test('worker routes authoritative v2 reads and rollback without exposing stale l
     await pool.close();
     rmSync(root,{recursive:true,force:true});
   }
+});
+
+test('Worker commits no geometry during exact STEP export and resolves the Modra-to-STEP axes',{
+  skip:existsSync(cadExecutable())?false:'OCCT 8.0.2 CLI binary unavailable'
+},async t=>{
+  const root=rootFor(t);
+  const pool=createRemoteService({projectRoot:join(root,'projects')});
+  try{
+    const owner=pool.forSpace(crypto.randomUUID()),other=pool.forSpace(crypto.randomUUID());
+    const project=await owner.create('exact box');
+    const {id:objectId,params}=project.objects[0];
+    const saved=await owner.commit(project.id,1,'web',{commands:[{
+      op:'update',id:objectId,patch:{position:[10,20,30],scale:[1,2,3],params:{...params,width:30,height:50}}
+    }]});
+    const mesh=await owner.mesh(project.id,saved.revision);
+    assert.ok(mesh.bounds);
+    const selection={format:'step',objectId} as const;
+    const artifact=await owner.projectArtifact(project.id,selection,undefined,true);
+    assert.equal(artifact.format,'step');
+    assert.equal(artifact.engine.version,'8.0.2');
+    assert.ok(artifact.buffer);
+    const bytes=Buffer.from(artifact.buffer);
+    assert.match(bytes.toString(),/^ISO-10303-21;/);
+    assert.equal(bytes.length,artifact.byteLength);
+    const {min,max}=mesh.bounds;
+    const x=artifact.inspection.bounds;
+    assert.deepEqual(x,{min:[min[0],-max[2],min[1]],max:[max[0],-min[2],max[1]]});
+    assert.ok(Math.abs(artifact.inspection.volume-360000)<1e-6);
+    assert.equal((await owner.get(project.id)).revision,saved.revision);
+    await assert.rejects(()=>other.projectArtifact(project.id,selection,artifact,true),/项目不存在/);
+    await assert.rejects(()=>owner.projectArtifact(project.id,selection,{...artifact,source:'v2'},true),
+      {name:'ConflictError'});
+  }finally{await pool.close();}
 });

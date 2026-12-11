@@ -2,6 +2,7 @@ mod csg;
 mod conformal;
 mod curves;
 mod nurbs;
+mod mesh_output;
 mod sketch;
 mod tower;
 
@@ -492,6 +493,13 @@ fn export_glb(result:&MeshResult)->Result<Vec<u8>,String> {
 fn run()->Result<(),String> {
     let args=std::env::args().collect::<Vec<_>>();
     let mode=args.get(1).cloned().unwrap_or_else(||"mesh".into());
+    if mesh_output::is_operation(&mode) {
+        let input = mesh_output::read_input(io::stdin().lock())?;
+        let mesh = serde_json::from_str::<MeshResult>(&input)
+            .map_err(|e| format!("invalid mesh: {e}"))?;
+        let bytes = mesh_output::execute(&mode, &args[2..], &mesh)?;
+        return io::stdout().write_all(&bytes).map_err(|e| e.to_string());
+    }
     let mut input=String::new();
     io::stdin().read_to_string(&mut input).map_err(|e|e.to_string())?;
     if mode=="brep-boundaries"{

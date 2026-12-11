@@ -18,7 +18,7 @@ export const projectCommands=[
   'nativeRenderPlan','nativeGeometryImpact',
   'nativeBrepShell','nativeBrepShellMeshSummary','nativeExportBrepShell',
   'createShareSnapshot','readShareSnapshot','shareMesh',
-  'previewMesh','cancelPreview','revisionSnapshot'
+  'previewMesh','cancelPreview','revisionSnapshot','projectArtifact','projectClearance','cadInspect'
 ] as const satisfies readonly ProjectOperation[];
 
 type ProjectCommand=typeof projectCommands[number];
@@ -46,7 +46,7 @@ export type WorkerRequest=Command&{id:number};
 export type WorkerReply=
   | {kind:'change';spaceId:string;stream:RevisionStream;change:ProjectChange}
   | {kind:'reply';id:number;ok:true;result:unknown}
-  | {kind:'reply';id:number;ok:false;error:{message:string;actualRevision?:number}};
+  | {kind:'reply';id:number;ok:false;error:{message:string;actualRevision?:number;code?:'geometry_unavailable'}};
 
 export function executeCommand(service:ModraService,command:Command):unknown{
   if(command.scope==='space'&&command.name==='list')return service.list();
