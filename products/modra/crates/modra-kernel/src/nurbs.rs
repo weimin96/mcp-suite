@@ -1,7 +1,9 @@
 //! Rational B-spline geometry: f64 homogeneous de Boor evaluation.
 //! Control nets are canonical. Tessellation is only for preview/mesh export,
 //! not a replacement for the parametric curve or surface.
-use serde::{Deserialize,Serialize};
+use serde::Deserialize;
+#[cfg(not(target_arch = "wasm32"))]
+use serde::Serialize;
 use std::collections::{HashMap,HashSet};
 use super::{cross, norm, subtract, Builder, MeshPart, Object, Point};
 
@@ -99,6 +101,7 @@ impl Surface{
         validate_trims(self)?;
         Ok(())
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn at(&self,u:f64,v:f64)->Result<[f64;3],String>{
         self.validate()?;
         self.at_validated(u,v)
@@ -243,6 +246,7 @@ fn project(p:Homogeneous)->Result<[f64;3],String>{
     Ok([p[0]/p[3],p[1]/p[3],p[2]/p[3]])
 }
 fn to_mesh_point(point:[f64;3])->Point{point.map(|axis|axis as f32)}
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
 pub(super) struct BoundarySample{
@@ -260,6 +264,7 @@ pub(super) struct BoundarySample{
     positions:Vec<[f64;3]>,
     normals:Vec<Option<[f64;3]>>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub(super) struct BoundaryResponse{
@@ -267,17 +272,21 @@ pub(super) struct BoundaryResponse{
     source_edge_count:usize,
     virtual_cuts:usize,
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn vec3_cross(a:[f64;3],b:[f64;3])->[f64;3]{
     [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn vec3_sub(a:[f64;3],b:[f64;3])->[f64;3]{
     [a[0]-b[0],a[1]-b[1],a[2]-b[2]]
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn vec3_normal(v:[f64;3])->Option<[f64;3]>{
     let length=v.iter().map(|x|x*x).sum::<f64>().sqrt();
     if length<1e-12||!length.is_finite(){return None;}
     Some(v.map(|x|x/length))
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn world_point(object:&Object,local:[f64;3])->[f64;3]{
     let [x,y,z]=local;
     let [x,y,z]=[x*object.scale[0] as f64,y*object.scale[1] as f64,z*object.scale[2] as f64];
@@ -288,6 +297,7 @@ pub(super) fn world_point(object:&Object,local:[f64;3])->[f64;3]{
     let (x,y)=(x*cz-y*sz,x*sz+y*cz);
     [x+object.position[0] as f64,y+object.position[1] as f64,z+object.position[2] as f64]
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn boundary_normal(object:&Object,surface:&Surface,uv:[f64;2])->Result<Option<[f64;3]>,String>{
     let bounds=[
         [surface.knots_u[surface.degree_u],surface.knots_u[surface.controls.len()]],
@@ -311,11 +321,13 @@ fn boundary_normal(object:&Object,surface:&Surface,uv:[f64;2])->Result<Option<[f
 /** Interpolated UV coordinates must stay *inside* their knot interval, even
  * at a fixed axis (a=b). The weighted-sum form can round 20*(1-t)+20*t to
  * 20+1 ULP and incorrectly reject a valid clamped NURBS boundary. */
+#[cfg(not(target_arch = "wasm32"))]
 fn lerp_param(a:f64,b:f64,t:f64)->f64{
     if t<=0.{return a;}
     if t>=1.{return b;}
     (a+(b-a)*t).clamp(a.min(b),a.max(b))
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn sample_boundaries(objects:&[Object],selected:&[String])
     ->Result<Vec<BoundarySample>,String>{
     if selected.len()<2||selected.len()>16{return Err("B-rep 壳体需要 2 至 16 个曲面".into());}
@@ -378,15 +390,18 @@ pub(super) fn sample_boundaries(objects:&[Object],selected:&[String])
     Ok(results)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn boundary_uv(sample:&BoundarySample,t:f64)->[f64;2]{
     [lerp_param(sample.uv_start[0],sample.uv_end[0],t),
      lerp_param(sample.uv_start[1],sample.uv_end[1],t)]
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn point_on_boundary(object:&Object,surface:&Surface,sample:&BoundarySample,t:f64)
     ->Result<[f64;3],String>{
     let uv=boundary_uv(sample,t);
     Ok(world_point(object,surface.at_validated(uv[0],uv[1])?))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn vec3_distance_sq(a:[f64;3],b:[f64;3])->f64{
     a.iter().zip(b).map(|(x,y)|(x-y)*(x-y)).sum()
 }
@@ -399,6 +414,7 @@ fn vec3_distance_sq(a:[f64;3],b:[f64;3])->f64{
  * child edge must still pass the independent cross-face G0 seam test.
  * This is numerical projection, not exact algebraic curve intersection.
  */
+#[cfg(not(target_arch = "wasm32"))]
 fn project_endpoint(object:&Object,surface:&Surface,sample:&BoundarySample,
     target:[f64;3])->Result<(f64,f64),String>{
     const GRID:usize=32;
@@ -442,6 +458,7 @@ fn project_endpoint(object:&Object,surface:&Surface,sample:&BoundarySample,
  * Candidate endpoints are filtered by sample bounds, but true geometry is
  * always re-evaluated for projection and seam verification.
  */
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn split_boundaries(objects:&[Object],samples:Vec<BoundarySample>,
     tolerance:f64)->Result<BoundaryResponse,String>{
     if !tolerance.is_finite()||!(1e-6..=1.).contains(&tolerance){

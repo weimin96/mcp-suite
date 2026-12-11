@@ -434,9 +434,9 @@ pub(super) fn generate(target: &Object, modifiers: &[(&Object, &str)]) -> Result
         min[i] -= 2. * step;
         max[i] += 2. * step;
     }
-    let nx = ((max[0] - min[0]) / step).ceil() as usize + 1;
-    let ny = ((max[1] - min[1]) / step).ceil() as usize + 1;
-    let nz = ((max[2] - min[2]) / step).ceil() as usize + 1;
+    let nx = (((max[0] - min[0]) / step).ceil() as usize).saturating_add(1);
+    let ny = (((max[1] - min[1]) / step).ceil() as usize).saturating_add(1);
+    let nz = (((max[2] - min[2]) / step).ceil() as usize).saturating_add(1);
     let cells = nx
         .checked_mul(ny)
         .and_then(|v| v.checked_mul(nz))
