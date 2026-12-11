@@ -21,9 +21,9 @@
             <button id="reset-view" type="button" aria-label="定位深圳">⌖</button>
           </div>
           <div class="map-status" aria-label="地图状态" role="group">
-            <div class="stat-row"><span>中心点</span><strong id="map-center">—</strong></div>
-            <div class="stat-row"><span>缩放</span><strong id="map-zoom">—</strong></div>
-            <div class="stat-row"><span>会话</span><strong id="session-id">default</strong></div>
+            <span id="map-center">—</span>
+            <span class="map-status-separator" aria-hidden="true"></span>
+            <span>缩放 <span id="map-zoom">—</span></span>
           </div>
           <div class="map-attribution">© OpenStreetMap contributors</div>
           <div id="map-toast" class="map-toast" role="status" aria-live="polite"></div>

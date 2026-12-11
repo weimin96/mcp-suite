@@ -132,7 +132,6 @@ new MutationObserver(() => {
   filterFrame = requestAnimationFrame(() => { filterFrame = 0; applyLayerFilter() })
 }).observe(layerDrawer, {childList: true, subtree: true})
 
-$('session-id').textContent = sessionId
 $('runtime-status').textContent = `Runtime ${new URL(runtimeOrigin).host}`
 
 let socket: WebSocket | undefined
@@ -400,7 +399,7 @@ function handleMapEvent(event: MapViewerEvent): void {
   if (event.type === 'map:state' || event.type === 'map:ready') {
     const state = event.data as { center: [number, number]; zoom: number } | undefined
     if (state) {
-      mapCenter.textContent = `${state.center[0].toFixed(4)}, ${state.center[1].toFixed(4)}`
+      mapCenter.textContent = `${state.center[0].toFixed(4)}°, ${state.center[1].toFixed(4)}°`
       mapZoom.textContent = state.zoom.toFixed(1)
       if (event.type === 'map:state') void session.saveGesture().catch(reportFailure)
     }
