@@ -6,7 +6,9 @@ import { WebSocket } from 'ws'
 import { MAX_EXPORT_ENTITY_IDS } from './entity-geojson.js'
 import type { MapAssetStore } from './asset-store.js'
 import type { ExportMapArtifactInput } from './map-artifact.js'
+import { MapSessionVersionConflictError, SceneCheckpointNotFoundError } from './map-session.js'
 import type { MapSessionManager } from './map-session.js'
+import { applySceneBatch, SceneBatchInputError, sceneBatchInputFields } from './scene-batch.js'
 import {
   assetResourceLink,
   assetResourceUri,
@@ -143,6 +145,53 @@ export function registerRuntimeSessionToolDefinitions(
         ],
       }
     },
+  )
+
+  registerTool(
+    'executeSceneBatch',
+    localeKey === 'zh-CN'
+      ? '按场景修订号批量保存视角、图层显隐与资产图层顺序。使用 getMapContext 获取修订号和图层。操作只更新 Runtime 场景，Viewer 通过现有恢复流程读取。'
+      : 'Save a revision-checked batch of camera, layer visibility, and asset layer ordering changes. Use getMapContext for the revision and layers. Updates the Runtime scene for subsequent Viewer restoration.',
+    sceneBatchInputFields,
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false, title: 'Execute Scene Batch' },
+    async params => {
+      const sessionId = dependencies.resolveMapSessionId((params as { sessionId?: string }).sessionId)
+      let committed: ReturnType<typeof dependencies.mapSessions.commitSceneBatch<ReturnType<typeof applySceneBatch>>>
+      try {
+        committed = dependencies.mapSessions.commitSceneBatch(sessionId, params.expectedRevision, draft =>
+          applySceneBatch(draft, params, assetId => !!dependencies.assetStore.get(sessionId, assetId)))
+      } catch (error) {
+        const code = error instanceof MapSessionVersionConflictError ? 'revision_conflict'
+          : error instanceof SceneCheckpointNotFoundError ? 'session_not_found'
+          : error instanceof SceneBatchInputError ? 'invalid_operation'
+          : undefined
+        if (!code || !(error instanceof Error)) throw error
+        const path = error instanceof SceneBatchInputError ? error.path : undefined
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({
+            success: false, code, error: error.message, ...(path ? { path } : {}),
+          }) }],
+        }
+      }
+      try {
+        await dependencies.flushScene()
+      } catch (error) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({
+            success: false, code: 'persistence_unconfirmed', revision: committed.revision,
+            error: error instanceof Error ? error.message : String(error),
+          }) }],
+        }
+      }
+      const result = {
+        success: true, revision: committed.revision, storage: committed.storage,
+        viewer: 'not_dispatched', operations: committed.result,
+      }
+      return { structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
+    },
+    { strictInput: true },
   )
 
   registerTool(

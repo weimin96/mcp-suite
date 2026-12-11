@@ -103,6 +103,7 @@ const EXPECTED_TOOLSETS = {
   geolocation: ['geocode'],
   'map-session': [
     'getMapContext',
+    'executeSceneBatch',
     'getSelection',
     'getMapAssetResource',
     'selectCurrentArea',
@@ -146,6 +147,7 @@ const EXPECTED_TOOLSETS = {
     'loadKml',
     'playTrajectory',
     'getMapContext',
+    'executeSceneBatch',
     'getSelection',
     'getMapAssetResource',
     'selectCurrentArea',

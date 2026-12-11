@@ -17,6 +17,15 @@ const GEOMETRY_ENVELOPE_BYTES = 128
 // The same total feature budget a full session snapshot enforces.
 const MAX_FEATURES = 100_000
 
+// Per-feature Viewer tokens are checked by the Viewer. A Runtime batch instead
+// pins the entire layer document with its map revision.
+type FeatureChange =
+  | Omit<Extract<FeaturePatch, { op: 'properties' }>, 'expectedRevision'>
+  | Omit<Extract<FeaturePatch, { op: 'geometry' }>, 'expectedRevision'>
+  | Omit<Extract<FeaturePatch, { op: 'delete' }>, 'expectedRevision'>
+  | Extract<FeaturePatch, { op: 'insert' }>
+  | (Omit<Extract<FeaturePatch, { op: 'attributes' }>, 'targets'> & { targets: { featureId: string | number }[] })
+
 type Layers = MapSessionSnapshot['layers']
 type Layer = Layers[number]
 type Feature = Layer['data']['features'][number]
@@ -73,7 +82,7 @@ function checkedGeometry(value: unknown): Feature['geometry'] {
  * only author of one. The Runtime therefore enforces what it can prove on its own
  * document — layer and typed feature existence, GeoJSON and attribute validity,
  * duplicate identities and size limits — and applies the whole patch or nothing. */
-export function applyFeaturePatch(layers: Layers, patch: FeaturePatch): Layers {
+export function applyFeaturePatch(layers: Layers, patch: FeatureChange): Layers {
   const index = layers.findIndex(layer => layer.id === patch.layerId)
   if (index < 0) throw new FeaturePatchError('Layer not found: ' + patch.layerId)
   const layer = layers[index]!

@@ -609,6 +609,33 @@ describe('thread-bound browser routing', () => {
     expect(commands.map(command => command.method)).toContain('listLayers')
   })
 
+  it('writes a scene batch only to its authenticated bound thread over HTTP', async () => {
+    const sessionId = 'scene-batch-bound'
+    const otherSessionId = 'scene-batch-other'
+    const body = (response: JsonRpcResponse) =>
+      JSON.parse((response.result?.content as { text: string }[])[0]!.text)
+    const initial = body(await callTool(220, sessionId, 'getMapContext', {}))
+    const other = body(await callTool(221, otherSessionId, 'getMapContext', {}))
+    const input = {
+      expectedRevision: initial.revision,
+      operations: [{ op: 'setView', longitude: 114, latitude: 22 }],
+    }
+    const rejected = await callTool(222, sessionId, 'executeSceneBatch', {
+      ...input, sessionId: otherSessionId,
+    })
+    expect(rejected.result?.isError || Boolean(rejected.error)).toBe(true)
+    expect(body(await callTool(223, sessionId, 'getMapContext', {})).revision).toBe(initial.revision)
+
+    const applied = await callTool(224, sessionId, 'executeSceneBatch', input)
+    expect(applied.result?.structuredContent).toMatchObject({
+      success: true, revision: initial.revision + 1, viewer: 'not_dispatched',
+    })
+    expect(body(await callTool(225, sessionId, 'getMapContext', {})).lastView).toMatchObject({
+      longitude: 114, latitude: 22,
+    })
+    expect(body(await callTool(226, otherSessionId, 'getMapContext', {}))).toEqual(other)
+  })
+
   it('preserves legacy tool sessionId override over the ?session= request default', async () => {
     const queryCommands: BrowserCommand[] = []
     const overrideCommands: BrowserCommand[] = []

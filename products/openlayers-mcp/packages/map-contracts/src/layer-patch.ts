@@ -4,16 +4,20 @@ import type { MapLayerSummary } from './index.js'
 
 /** A metadata-only edit of one existing layer. Content fields (type, data, sourceId,
  * id) are deliberately absent so a patch can never replace geometry or identity. */
-export const layerMetadataPatchSchema = z.strictObject({
-  layerId: z.string().min(1).max(128),
+const layerMetadataFields = {
   visible: z.boolean().optional(),
   opacity: z.number().min(0).max(1).optional(),
   fieldStyle: fieldStyleSchema.nullable().optional(),
   index: z.number().int().min(0).max(255).optional(),
   name: z.string().trim().min(1).max(200).optional(),
-}).refine(patch => patch.visible !== undefined || patch.opacity !== undefined ||
-  patch.fieldStyle !== undefined || patch.index !== undefined || patch.name !== undefined,
-{ message: 'Layer patch must change at least one metadata field' })
+}
+const hasLayerMetadataChanges = (patch: z.infer<z.ZodObject<typeof layerMetadataFields>>) => patch.visible !== undefined || patch.opacity !== undefined ||
+  patch.fieldStyle !== undefined || patch.index !== undefined || patch.name !== undefined
+const emptyLayerPatch = { message: 'Layer patch must change at least one metadata field' }
+export const layerMetadataChangesSchema = z.strictObject(layerMetadataFields).refine(hasLayerMetadataChanges, emptyLayerPatch)
+export const layerMetadataPatchSchema = z.strictObject({
+  layerId: z.string().min(1).max(128), ...layerMetadataFields,
+}).refine(hasLayerMetadataChanges, emptyLayerPatch)
 export type LayerMetadataPatch = z.infer<typeof layerMetadataPatchSchema>
 
 /** The authoritative layer summary returned after a patch. It never contains features. */

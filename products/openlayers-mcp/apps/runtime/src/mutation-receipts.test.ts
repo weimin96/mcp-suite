@@ -153,11 +153,84 @@ describe('Viewer mutation receipts through stateless MCP HTTP', () => {
     expect((await retry).structuredContent).toEqual(receipt)
   })
 
+  it('commits an offline declarative batch as one undo step and replays its receipt after restart', async () => {
+    const { tools } = (await rpc('tools/list', {})).result
+    const tool = tools.find((row: { name: string }) => row.name === 'execute_map_batch')
+    expect(tool.inputSchema.required).toEqual(expect.arrayContaining(['operationId', 'expectedMapRevision', 'steps']))
+
+    const layer = { alias: 'places' }
+    const polygon = { type: 'Polygon', coordinates: [
+      [[0, 0], [6, 0], [6, 6], [0, 6], [0, 0]],
+      [[2, 2], [2, 4], [4, 4], [4, 2], [2, 2]],
+    ] }
+    const point = (id: string | number, coordinates: number[]) => ({
+      op: 'insert_feature', layer, feature: { type: 'Feature', id, geometry: { type: 'Point', coordinates }, properties: { old: true } },
+    })
+    const batch = { operationId: 'places.batch', expectedMapRevision: 0, steps: [
+      { op: 'create_layer', id: 'sites', name: 'Sites', as: 'places' },
+      point(7, [0, 1]), point('inside-hole', [3, 3]), point('outside', [10, 10]),
+      { op: 'select_features', layer, intersects: polygon, as: 'matched' },
+      { op: 'patch_attributes', selection: 'matched', set: { tagged: true }, unset: ['old'] },
+      { op: 'update_layer', layer, changes: { visible: false } },
+    ] }
+    const execute = (params: object) => call('execute_map_batch', params)
+    const [first, retry] = await Promise.all([execute(batch), execute(batch)])
+    const committed = first.structuredContent
+    expect(retry.structuredContent).toEqual(committed)
+    expect(committed).toEqual({ status: 'committed', action: 'execute_map_batch', operationId: batch.operationId,
+      revision: 1, expectedMapRevision: 0, result: { stepCount: 7, steps: [
+        { op: 'create_layer', layerId: 'sites' },
+        { op: 'insert_feature', layerId: 'sites', featureId: 7 },
+        { op: 'insert_feature', layerId: 'sites', featureId: 'inside-hole' },
+        { op: 'insert_feature', layerId: 'sites', featureId: 'outside' },
+        { op: 'select_features', layerId: 'sites', matched: 1 },
+        { op: 'patch_attributes', layerId: 'sites', targeted: 1 },
+        { op: 'update_layer', layerId: 'sites' },
+      ] } })
+    const exported = await call('export_layer_geojson', { id: 'sites' })
+    expect(exported.structuredContent.features.map((row: { id: string | number; properties: unknown }) => [row.id, row.properties]))
+      .toEqual([[7, { tagged: true }], ['inside-hole', { old: true }], ['outside', { old: true }]])
+    expect((await call('list_layers', {})).structuredContent.result).toMatchObject([{ id: 'sites', visible: false, featureCount: 3 }])
+    expect((await call('get_runtime_status', {})).structuredContent).toMatchObject({ connected: false, revision: 1, canUndo: true })
+    expect((await call('get_mutation_receipt', { operationId: batch.operationId }, 'other-map')).structuredContent.status).toBe('unknown')
+    expect((await execute({ ...batch, expectedMapRevision: 1 })).content[0].text).toMatch(/already used/)
+    expect((await execute({ ...batch, operationId: 'stale' })).content[0].text).toMatch(/Stale map revision/)
+
+    await runtime.close()
+    runtime = await start()
+    expect((await call('get_mutation_receipt', { operationId: batch.operationId })).structuredContent).toEqual(committed)
+    expect((await execute(batch)).structuredContent).toEqual(committed)
+    expect((await call('undo_map_edit', { expectedRevision: 1 })).structuredContent).toMatchObject({ revision: 2, canUndo: false, canRedo: true })
+    expect((await call('list_layers', {})).structuredContent.result).toEqual([])
+    expect((await call('redo_map_edit', { expectedRevision: 2 })).structuredContent).toMatchObject({ revision: 3 })
+    expect((await call('export_layer_geojson', { id: 'sites' })).structuredContent).toEqual(exported.structuredContent)
+  })
+
+  it('rejects unsupported, invalid topology and invalid references before publishing a batch revision', async () => {
+    const base = { operationId: 'failed.batch', expectedMapRevision: 0 }
+    const create = { op: 'create_layer', id: 'temporary', name: 'Temporary', as: 'draft' }
+    const rejects = async (step: object, message: RegExp) => {
+      const rejected = await call('execute_map_batch', { ...base, steps: [create, step] })
+      expect(rejected.isError).toBe(true)
+      expect(rejected.content[0].text).toMatch(message)
+    }
+    await rejects({ op: 'add_business_layer', sourceId: 'remote' }, /invalid|union/i)
+    await rejects({ op: 'update_layer', layer: { alias: 'missing' }, changes: { visible: false } }, /Step 2.*Unknown layer alias/)
+    await rejects({ op: 'assert_topology', geometry: { type: 'Polygon', coordinates: [
+      [[0, 0], [1, 1], [0, 1], [1, 0], [0, 0]],
+    ] } }, /Step 2.*self_intersection/)
+    expect((await call('get_runtime_status', {})).structuredContent).toMatchObject({ revision: 0, canUndo: false })
+    expect((await call('list_layers', {})).structuredContent.result).toEqual([])
+    expect((await call('get_mutation_receipt', { operationId: base.operationId })).structuredContent.status).toBe('unknown')
+    expect((await call('execute_map_batch', { ...base, steps: [create] })).structuredContent.revision).toBe(1)
+  })
+
   it('does not advertise receipts in transient mode or change legacy writes', async () => {
     await runtime.close()
     runtime = await start(false)
     const { tools } = (await rpc('tools/list', {})).result
     expect(tools.find((tool: {name: string}) => tool.name === 'get_mutation_receipt')).toBeUndefined()
+    expect(tools.find((tool: {name: string}) => tool.name === 'execute_map_batch')).toBeUndefined()
     expect(tools.find((tool: {name: string}) => tool.name === 'add_marker').inputSchema.properties).not.toHaveProperty('operationId')
     const viewer = await connect()
     const unkeyed = call('add_marker', marker)

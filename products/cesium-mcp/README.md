@@ -295,3 +295,11 @@ Identity is scoped by product, space and external session. Changing an existing 
 The Runtime and Viewer import the shared `@mcp-suite/map-connection` workspace package through separate server and browser entry points. Build it from the Monorepo root before building the Cesium product; no generated vendor snapshots or synchronization script are used.
 
 Local browser acceptance: after `npm run build:cesium` from the Monorepo root, run `node --import tsx products/cesium-mcp/scripts/control-browser-smoke.mts` (`CESIUM_CHROME_PATH` overrides Chromium's executable). This launches a clean temporary profile, serves bundled CesiumJS locally, and verifies that a managed flyTo changes only its own camera while a legacy Viewer with the same external name remains unchanged.
+
+## Save a scene batch
+
+Use `executeSceneBatch` from the default DeerFlow profile to save the camera,
+layer visibility, and asset layer order in one revision. Read the current
+revision and layer IDs with `getMapContext`. The result reports Runtime storage
+and whether a Viewer command was dispatched.
+[Scene batch schema and limits](docs/scene-batch.md).

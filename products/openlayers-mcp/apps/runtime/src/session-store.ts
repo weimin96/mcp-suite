@@ -5,12 +5,12 @@ import { constants, closeSync, fstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import {
-  summarizeLayerMetadata, type FeaturePatch, type LayerMetadataPatch, type MapLayerMetadata, type MapSessionSnapshot,
+  MAP_BATCH_TOOL, summarizeLayerMetadata, type MapBatchInput, type FeaturePatch, type LayerMetadataPatch, type MapLayerMetadata, type MapSessionSnapshot,
 } from '@openlayers-mcp/contracts'
-import { canonical, operationIdPattern, sha, type MutationOperation } from './mutation-operation.js'
+import { bindMutationOperation, canonical, operationIdPattern, sha, type MutationOperation } from './mutation-operation.js'
 import {
   applyFeaturePatch, applyLayerMetadataPatch, FeaturePatchError, isValidSessionId, LayerPatchError,
-  parseFeaturePatch, parseLayerMetadataPatch, parseSessionSnapshot, parseSessionView, MAX_SESSION_SNAPSHOT_BYTES,
+  planMapBatch, parseFeaturePatch, parseLayerMetadataPatch, parseSessionSnapshot, parseSessionView, MAX_SESSION_SNAPSHOT_BYTES,
 } from '@openlayers-mcp/core'
 import { SessionQueryReader } from './session-query.js'
 import {runReview,type ReviewTool} from '../../../packages/local-review/src/ledger.js'
@@ -414,18 +414,42 @@ export class SessionStore {
   }
 
   commitOperation(sid: string, viewerBase: number, input: unknown, operation: MutationOperation, result: unknown) {
+    return this.commitSnapshotOperation(sid, viewerBase, operation, () => ({ snapshot: input, result }))
+  }
+
+  executeMapBatch(sid: string, { operationId, expectedMapRevision, steps }: MapBatchInput) {
+    const params = { steps }
+    if (Buffer.byteLength(JSON.stringify(params)) > 2 * 1024 * 1024)
+      throw new SessionStoreError('INVALID_COMMIT', 'Map batch input exceeds 2 MiB')
+    const operation = bindMutationOperation(operationId, expectedMapRevision, MAP_BATCH_TOOL, params)
+    return this.commitSnapshotOperation(sid, expectedMapRevision, operation, () => {
+      const { snapshot } = this.load(sid)
+      const base: MapSessionSnapshot = snapshot ?? {
+        version: 1, view: { center: [114.0579, 22.5431], zoom: 10, rotation: 0 }, layers: [],
+      }
+      try {
+        return planMapBatch(base, steps)
+      } catch (error) {
+        throw new SessionStoreError('INVALID_PATCH', error instanceof Error ? error.message : 'Invalid map batch')
+      }
+    })
+  }
+
+  private commitSnapshotOperation(sid: string, base: number, operation: MutationOperation,
+    prepare: () => { snapshot: unknown; result: unknown }) {
     checkMutation(sid, operation.expectedMapRevision, operation.operationId)
     return this.tx(() => {
       const replay = this.checkOperationAtHead(sid, operation)
       if (replay) return { ...this.status(sid), revision: replay.revision, replayed: true, receipt: replay }
-      if (viewerBase !== operation.expectedMapRevision)
+      if (base !== operation.expectedMapRevision)
         throw new SessionStoreError('REVISION_CONFLICT', 'Viewer map revision does not match expectedMapRevision')
+      const { snapshot, result } = prepare()
       const resultJson = JSON.stringify(result ?? null)
       if (Buffer.byteLength(resultJson) > MAX_RECEIPT_RESULT_BYTES)
         throw new SessionStoreError('INVALID_COMMIT', 'Map mutation result exceeds the 1 MiB receipt limit')
       const id = operationCommitId(operation.operationId)
-      const change = this.snapshotChange(sid, input)
-      const outcome = this.mutate(sid, viewerBase, id, operation.fingerprint, change.apply)
+      const change = this.snapshotChange(sid, snapshot)
+      const outcome = this.mutate(sid, base, id, operation.fingerprint, change.apply)
       this.db.prepare('INSERT INTO ol_mutation_receipt(sid,commit_id,action,result_json) VALUES(?,?,?,?)')
         .run(sid, id, operation.action, resultJson)
       return { ...outcome, receipt: receiptOf(operation.operationId, {

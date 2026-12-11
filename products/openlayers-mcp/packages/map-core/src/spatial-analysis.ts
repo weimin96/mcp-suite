@@ -41,20 +41,24 @@ function select(readLayer:ReadLayer,layerId:string,polygon:unknown,visit:(f:Feat
   return count
 }
 
+export function selectFeaturesByPolygon(readLayer: ReadLayer, layerId: string, polygon: unknown, offset = 0, limit = 50) {
+  const featureIds:(string|number)[]=[]
+  let index=0
+  const total=select(readLayer,layerId,polygon,f=>{
+    if(f.id===undefined) throw new Error('Selected feature has no stable ID')
+    if(index>=offset&&featureIds.length<limit) featureIds.push(f.id)
+    index++
+  })
+  return boundedResult({total,offset,limit,featureIds,nextOffset:offset+limit<total ? offset+limit:null})
+}
+
 /** Supply only the current, authorized session's committed (or ephemeral Viewer)
  * layer reader. There is no application-global geometry, selected-ID or result cache. */
 export function runSpatialAnalysis(action:SpatialAnalysisTool,input:unknown,readLayer:ReadLayer) {
   switch(action) {
     case 'select_by_polygon':{
-      const {layerId,polygon,offset=0,limit=50}=spatialAnalysisSchemas[action].parse(input)
-      const featureIds:(string|number)[]=[]
-      let index=0
-      const total=select(readLayer,layerId,polygon,f=>{
-        if(f.id===undefined) throw new Error('Selected feature has no stable ID')
-        if(index>=offset&&featureIds.length<limit) featureIds.push(f.id)
-        index++
-      })
-      return boundedResult({total,offset,limit,featureIds,nextOffset:offset+limit<total ? offset+limit:null})
+      const {layerId, polygon, offset, limit} = spatialAnalysisSchemas[action].parse(input)
+      return selectFeaturesByPolygon(readLayer, layerId, polygon, offset, limit)
     }
     case 'selection_statistics':{
       const {layerId,polygon,field,groupBy}=spatialAnalysisSchemas[action].parse(input)

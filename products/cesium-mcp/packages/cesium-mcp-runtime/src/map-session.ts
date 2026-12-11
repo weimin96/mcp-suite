@@ -650,6 +650,28 @@ export class MapSessionManager {
     return clone(fork)
   }
 
+  commitSceneBatch<Result>(
+    sessionId: string,
+    expectedRevision: number,
+    apply: (draft: MapSessionState) => Result,
+  ): { revision: number; storage: 'persistent' | 'memory'; result: Result } {
+    const entry = this.sessions.get(sessionId)
+    if (!entry) throw new SceneCheckpointNotFoundError('Map session not found; call getMapContext first')
+    if (entry.state.revision !== expectedRevision) {
+      throw new MapSessionVersionConflictError('Scene revision changed; read the current scene before retrying')
+    }
+
+    const draft = clone(entry.state)
+    const result = apply(draft)
+    const now = this.now()
+    draft.revision++
+    draft.updatedAt = new Date(now).toISOString()
+    const replacement = { ...entry, state: draft, lastTouchedAt: now }
+    this.persist(replacement)
+    this.sessions.set(sessionId, replacement)
+    return { revision: draft.revision, storage: this.persistence ? 'persistent' : 'memory', result }
+  }
+
   /** Persist only the supported, replayable primitive Entities and 3D models.
    * The real browser's generated ID is the stable ID used during recovery. */
   recordSceneEntityCreated(sessionId: string, intent: SceneEntityIntent): MapSessionState {

@@ -125,7 +125,7 @@ describe('MCP SDK v2 dual-era HTTP handler', () => {
     }, { modern: true })
 
     const names = (payload.result?.tools as Array<{ name: string }>).map(tool => tool.name)
-    expect(names).toHaveLength(40)
+    expect(names).toHaveLength(41)
     expect(names).toEqual(expect.arrayContaining([
       'showMap',
       'addMarker',
@@ -143,6 +143,7 @@ describe('MCP SDK v2 dual-era HTTP handler', () => {
       'load3dTiles',
       'playTrajectory',
       'getMapContext',
+      'executeSceneBatch',
       'getMapAssetResource',
       'exportMapArtifact',
       'work_list',

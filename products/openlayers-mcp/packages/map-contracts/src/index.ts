@@ -209,3 +209,5 @@ export function needsSavedSession(tool:MapToolName): boolean {
 }
 
 export * from './analysis-workflow.js'
+
+export * from './map-batch.js'

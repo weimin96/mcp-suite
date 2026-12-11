@@ -18,6 +18,7 @@ export const cesiumRuntimeOnlyToolNames = [
 export const cesiumRuntimeSceneToolNames = ['setIonToken'] as const
 export const cesiumRuntimeSessionToolNames = [
   'getMapContext',
+  'executeSceneBatch',
   'getSelection',
   'getMapAssetResource',
   'selectCurrentArea',
@@ -158,7 +159,7 @@ export const cesiumRuntimeToolsetDescriptions: Readonly<Record<CesiumRuntimeTool
     name,
     cesiumBrowserToolsetDefinitions[name].description,
   ])),
-  'map-session': 'Thread-scoped map context, user selection, uploaded assets, interaction requests, and artifact export',
+  'map-session': 'Thread-scoped map context, scene batches, user selection, uploaded assets, interaction requests, and artifact export',
   work: 'Persistent Cesium Work versions, durable asset snapshots, restore into a new session, and anonymous read-only share links',
   deerflow: 'Curated high-level GIS surface for DeerFlow: point/line/polygon/GLB model creation, entity updates/removal, map navigation, layers, visualization, selection, 2D/3D data, and thread-scoped map context',
 } as unknown as Readonly<Record<CesiumRuntimeToolsetName, string>>

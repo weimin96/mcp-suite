@@ -212,6 +212,7 @@ export function createRuntimeToolRegistry(locale: string | undefined, trustedSes
     inputShape: Shape,
     annotations: ToolAnnotations,
     handler: LegacyToolHandler<Shape>,
+    options?: { strictInput?: boolean },
   ): void {
     let inputSchema: StandardSchemaWithJSON
     let boundInputSchema: StandardSchemaWithJSON
@@ -239,8 +240,9 @@ export function createRuntimeToolRegistry(locale: string | undefined, trustedSes
       outputJsonSchema = name === 'screenshot' ? undefined : metadata.outputSchema
       outputSchema = name === 'screenshot' ? undefined : createMcpOutputSchema(metadata.outputSchema)
     } else {
-      const boundSchema = z.object(inputShape)
-      const schema = z.object({
+      const object = options?.strictInput ? z.strictObject : z.object
+      const boundSchema = object(inputShape)
+      const schema = object({
         ...inputShape,
         sessionId: z.string().regex(MAP_SESSION_ID_PATTERN).optional().describe(
           localeKey === 'zh-CN'

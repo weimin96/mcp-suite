@@ -9,6 +9,9 @@ const expectedRevision = z.string().uuid()
 const properties = z.unknown().refine(value => value !== undefined,
   { message: 'properties must be a JSON object or null' })
 const geometry = z.union([z.object({ type: z.string() }).passthrough(), z.null()])
+export const insertFeatureSchema = z.strictObject({
+  type: z.literal('Feature'), id: featureId, geometry, properties: z.unknown().optional(),
+})
 const address = { layerId, featureId, expectedRevision }
 
 /** One content edit of features inside one existing layer. Every field is
@@ -35,9 +38,7 @@ export const featurePatchSchema = z.discriminatedUnion('op', [
   z.strictObject({
     op: z.literal('insert'),
     layerId,
-    feature: z.strictObject({
-      type: z.literal('Feature'), id: featureId, geometry, properties: z.unknown().optional(),
-    }),
+    feature: insertFeatureSchema,
   }),
   // Remove one feature (delete_feature).
   z.strictObject({ op: z.literal('delete'), ...address }),

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   isSpatialAnalysisTool, MCP_LAYER_EXPORT_BYTES, needsSavedSession,
-  type AnalysisWorkflowTool, type MapToolName,
+  type AnalysisWorkflowTool, type MapBatchInput, type MapToolName,
 } from '@openlayers-mcp/contracts'
 import { diagnoseTopology, prepareSpatialResult, runSpatialAnalysis } from '@openlayers-mcp/core'
 import type { ReviewTool } from '../../../packages/local-review/src/ledger.js'
@@ -84,6 +84,12 @@ export class SessionApplication {
     if (layer.type === 'raster') throw new Error('GeoJSON export requires a vector layer')
     if (Buffer.byteLength(JSON.stringify(layer.data)) > MCP_LAYER_EXPORT_BYTES) throw new Error('Layer export exceeds the 1 MiB MCP limit; use Viewer download')
     return respond(layer.data)
+  }
+
+  executeMapBatch(sessionId: string, input: MapBatchInput) {
+    const outcome = useStore(this.store, store => store.executeMapBatch(sessionId, input))
+    if (!outcome.replayed) this.projectionChanged(sessionId, 'mcp')
+    return outcome.receipt
   }
 
   mutationReceipt(sessionId: string, operationId: string) {

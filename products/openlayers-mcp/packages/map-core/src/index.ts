@@ -50,3 +50,5 @@ export { prepareSpatialResult } from './spatial-result.js'
 export { diagnoseTopology, assertEditableTopology } from './p6-topology.js'
 
 export {executeAnalysisWorkflow,WORKFLOW_ENGINE} from './analysis-workflow.js'
+
+export { planMapBatch } from './map-batch.js'

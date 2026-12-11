@@ -87,3 +87,10 @@ npm run acceptance:browser
 ```
 
 脚本会依次验证 Viewer 握手、GeoJSON 加载、相机定位、矩形框选回传、selection 查询、thread 上下文和地图 PNG 导出。收到框选请求后在地图上拖出一个矩形；全部通过时终端输出 `[acceptance] PASS`。
+
+## 批量保存场景
+
+默认 DeerFlow 工具集提供 `executeSceneBatch`，可在同一个修订中保存视角、
+图层显隐和资产图层顺序。先用 `getMapContext` 获取当前修订号和图层 ID。
+返回结果包含 Runtime 的保存状态，Viewer 通过现有恢复流程读取场景。
+[参数示例与支持范围](docs/scene-batch.md)。

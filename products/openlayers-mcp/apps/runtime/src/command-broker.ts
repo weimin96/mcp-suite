@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { IncomingMessage, Server } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { RawData } from 'ws'
-import { mapToolWrites, type MapCommandResult, type MapToolName, type MapViewerStatus } from '@openlayers-mcp/contracts'
+import { mapToolWrites, type MapBatchInput, type MapCommandResult, type MapToolName, type MapViewerStatus } from '@openlayers-mcp/contracts'
 import { isValidSessionId } from '@openlayers-mcp/core'
 import { ControlError, isControlSessionId, PendingAcks, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/server'
 
@@ -287,6 +287,10 @@ export class MapCommandBroker {
     this.inFlightOperations.set(id, { fingerprint: operation.fingerprint, result })
     try { return await result }
     finally { this.inFlightOperations.delete(id) }
+  }
+
+  executeMapBatch(sessionId: string, input: MapBatchInput) {
+    return this.sessions.executeMapBatch(sessionId, input)
   }
 
   mutationReceipt(sessionId: string, operationId: string) {

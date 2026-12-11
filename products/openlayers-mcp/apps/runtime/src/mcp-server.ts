@@ -4,7 +4,7 @@ import { McpServer } from '@modelcontextprotocol/server'
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server'
 import { z } from 'zod'
 import {
-  businessLayerDescriptions, featureWorkflowDescriptions, mapToolSchemas, mapToolWrites,
+  MAP_BATCH_TOOL, mapBatchSchema, businessLayerDescriptions, featureWorkflowDescriptions, mapToolSchemas, mapToolWrites,
   spatialAnalysisDescriptions, savedFeatureDescriptions, spatialResultDescriptions, editingDescriptions, needsSavedSession,
   workToolDescriptions, workToolSchemas, type MapToolName, type WorkToolName,
 } from '@openlayers-mcp/contracts'
@@ -66,7 +66,7 @@ export function createMapMcpServer(
       'Layer IDs returned by creation tools are stable identifiers for subsequent visibility and removal operations.',
       'For an approved WFS source use list_business_sources then add_business_layer by sourceId. Only the connected Viewer fetches its viewport. Use query_viewport_features and get_feature to inspect loaded rows; remote layers cannot be edited, queried offline, spatially analyzed or exported as complete datasets.',
       broker.durable
-        ? 'Use query_saved_features for paged committed rows and aggregate_saved_features for numeric summaries; pass a WGS84 bbox to limit either operation to a viewport. This does not stream or change the Viewer snapshot. These, list_layers, whole-layer export, spatial analysis, save_analysis_layer and history work offline on the committed SQLite session. Live feature edits and batch previews/applications require an open, hydrated Viewer. validate_feature_topology only needs the submitted geometry.'
+        ? 'Use query_saved_features for paged committed rows and aggregate_saved_features for numeric summaries; pass a WGS84 bbox to limit either operation to a viewport. This does not stream or change the Viewer snapshot. These, list_layers, whole-layer export, spatial analysis, save_analysis_layer and history work offline on the committed SQLite session. Use execute_map_batch for atomic SQLite layer and feature edits with local spatial selection, even offline. Live feature edits and legacy batch previews/applications require an open, hydrated Viewer. validate_feature_topology only needs the submitted geometry.'
         : 'Interactive map tools require the selected Viewer to be open and connected. validate_feature_topology can check supplied geometry without a Viewer. Committed-data queries, materialized results and undoable batch apply are available only in SQLite mode.',
     ].join(' '),
   })
@@ -167,8 +167,20 @@ export function createMapMcpServer(
   }
 
   if (broker.durable) {
+    server.registerTool(MAP_BATCH_TOOL, {
+      description: 'Execute up to 32 ordered steps as one SQLite map revision. Create/update layers, insert features, select local features intersecting a WGS84 polygon, patch a named selection, and assert topology. Use get_runtime_status for expectedMapRevision. Retry with the same operationId and inputs. The receipt covers SQLite only.',
+      inputSchema: mapBatchSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    }, async input => {
+      try {
+        const receipt = broker.executeMapBatch(sessionId, input)
+        return { content: [{ type: 'text', text: JSON.stringify(receipt) }], structuredContent: receipt }
+      } catch (error) {
+        return { isError: true, content: [{ type: 'text', text: error instanceof Error ? error.message : 'Map batch failed' }] }
+      }
+    })
     server.registerTool('get_mutation_receipt', {
-      description: 'Look up a committed Viewer-backed MCP mutation by operationId in this session. Works offline. An unknown receipt may have expired or never committed.',
+      description: 'Look up a committed MCP mutation by operationId in this session. Works offline. An unknown receipt may have expired or never committed.',
       inputSchema: z.object({ operationId: z.string().regex(operationIdPattern) }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async ({ operationId }) => {
