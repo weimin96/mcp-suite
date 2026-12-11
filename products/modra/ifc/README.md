@@ -88,7 +88,7 @@ python products/modra/ifc/ifc_parser.py --help
 
 达到上限返回 `rejected` / `limit_exceeded`。
 
-## 结果分类
+## 解析结果分类
 
 `rejected` 表示输入或模型无法按协议解析：
 
@@ -126,6 +126,150 @@ MODRA_IFC_TIMEOUT_MS=120000
 - 参考模型是只读叠加层，不是参数化对象：不会进入原生网格、对象选择、质量检查或 GLB/OBJ/STL/IFC 导出。删除或撤销参考模型会生成新的项目版本，历史版本和不可变源文件继续保留。
 - 目前只在 v1 项目中可用。包含参考模型的项目禁止切换为 v2 主格式和创建匿名分享，均返回明确错误而不是产生不完整结果。
 
+## IFC 源语义编辑 CLI（v1）
+
+`ifc_editor.py` 使用同一隔离 Python 和真实 IfcOpenShell 对 IFC4 源 STEP 文件做有界、全有或全无的语义编辑。它只接受 stdin 上的 JSON envelope，不接受文件路径、命令或临时目录，不修改源字节，也不从名称、属性或类型参数生成几何。
+
+```sh
+"$MODRA_IFC_VALIDATION_PYTHON" products/modra/ifc/ifc_editor.py < request.json
+"$MODRA_IFC_VALIDATION_PYTHON" products/modra/ifc/ifc_editor.py --version
+"$MODRA_IFC_VALIDATION_PYTHON" products/modra/ifc/ifc_editor.py --help
+```
+
+### 请求 envelope
+
+```json
+{
+  "format": "modra-ifc-editor-request",
+  "version": 1,
+  "source": {
+    "base64": "SVNPLTEwMzAzLTIxOy4uLg==",
+    "sha256": "可选，64 位十六进制源摘要",
+    "bytes": 1234
+  },
+  "operations": [
+    {
+      "kind": "setElementAttribute",
+      "globalId": "1lN$yzQvT4CPFWdCnNuRNi",
+      "attribute": "Name",
+      "value": "Edited wall"
+    },
+    {
+      "kind": "setElementProperty",
+      "globalId": "1lN$yzQvT4CPFWdCnNuRNi",
+      "propertySetGlobalId": "109oj_91TFWuy_xOOg3NbI",
+      "property": "ThermalTransmittance",
+      "valueType": "IfcThermalTransmittanceMeasure",
+      "value": 0.32
+    }
+  ]
+}
+```
+
+字段约束：
+
+- 顶层只允许 `format`、`version`、`source`、`operations`。`format` 必须为 `modra-ifc-editor-request`，`version` 必须为 `1`；重复 JSON key、`NaN`/`Infinity`、未知字段和路径参数一律拒绝。
+- `source.base64` 是完整 STEP 字节的严格 Base64。`sha256` 和 `bytes` 可选；提供时必须与解码结果一致。
+- `operations` 为 1–64 项。所有操作先完成解析和校验，再统一应用到内存模型；任一操作失败则整次编辑失败，不返回部分成果。
+- `setElementAttribute` 只允许 `Name`、`Description`、`Tag`，值为字符串或 `null`（清除）。`globalId` 必须显式指向一个已解析的 `IfcElement`。
+- `setElementProperty` 只编辑该元素直接属性集中既有的 `IfcPropertySingleValue`。`propertySetGlobalId` 与 `propertySetName` 至少提供一个；同时提供时必须指向同一个属性集。`property` 为属性名。
+- `valueType` 必须与既有 `NominalValue` 的实际 IFC 类型完全一致，不能用 `IfcReal` 等别名替换 `IfcThermalTransmittanceMeasure` 等类型。支持 IFC schema 定义为字符串、整数、布尔、逻辑或实数的标量类型；复合、选择、引用、枚举、列表、表格、二进制和聚合值返回 `unsupported_value_type` 或 `unsupported_property_type`。
+- 属性带有显式 `Unit` 时返回 `unsupported_units`；属性集被多个元素共享或通过 `IfcTypeObject` 共享、属性被多个属性集引用，返回 `shared_property_set` / `shared_property`；同一元素上属性集名重复或同一属性集内属性名重复，返回 `ambiguous_property_set` / `ambiguous_property`。
+- `IfcFeatureElement`、`IfcVirtualElement` 等未进入解析元素集合的实体返回 `unsupported_element`。不存在或重复的 `GlobalId` 返回 `element_not_found` / `ambiguous_element`。
+- 值约束包括有限数值、32 位整数范围、`IfcLabel`/`IfcIdentifier` 255 字符、`IfcText` 65535 字符，以及 `IfcPositive*`、`IfcNonNegative*`、`IfcNormalisedRatioMeasure` 和 `IfcCountMeasure` 的基本数值范围。非法值返回 `invalid_value`。
+
+### 成功响应
+
+```json
+{
+  "format": "modra-ifc-editor",
+  "version": 1,
+  "ok": true,
+  "outcome": "edited",
+  "source": {"sha256": "...", "bytes": 1234, "schema": "IFC4"},
+  "edited": {
+    "ifcBase64": "SVNPLTEwMzAzLTIxOy4uLg==",
+    "sha256": "...",
+    "bytes": 1235,
+    "schema": "IFC4"
+  },
+  "output": {
+    "upAxis": "Y",
+    "lengthUnit": "mm",
+    "coordinateSystem": "Y_UP_MM",
+    "ifcToModra": "ifc(x,y,z) -> modra(x*1000,z*1000,-y*1000)"
+  },
+  "operations": [
+    {
+      "kind": "setElementAttribute",
+      "globalId": "1lN$yzQvT4CPFWdCnNuRNi",
+      "ifcClass": "IfcWall",
+      "attribute": "Name",
+      "previous": "Fixture wall",
+      "value": "Edited wall"
+    }
+  ],
+  "counts": {"elements": 2, "spatialNodes": 4, "propertySets": 2, "vertices": 16, "triangles": 24},
+  "editedElementIds": ["1lN$yzQvT4CPFWdCnNuRNi"],
+  "preservation": {
+    "entityIdsUnchanged": true,
+    "entityAttributesUnchanged": true,
+    "tessellationUnchanged": true,
+    "spatialUnchanged": true,
+    "semanticUnchanged": true,
+    "parserRevalidated": true,
+    "schemaValidated": true
+  },
+  "digests": {"tessellationSha256": "...", "spatialSha256": "..."}
+}
+```
+
+`edited.ifcBase64` 是 IfcOpenShell 序列化后的精确字节，`edited.sha256` 和 `edited.bytes` 对应同一字节串。`operations` 按请求顺序记录每个操作的实际前后值、解析到的属性集 GlobalId/名称和值类型。`counts` 来自编辑后再次运行既有解析器得到的真实语义与几何结果。
+
+### 失败响应
+
+```json
+{
+  "format": "modra-ifc-editor",
+  "version": 1,
+  "ok": false,
+  "outcome": "rejected",
+  "error": {"code": "ambiguous_property_set", "message": "...", "details": {}}
+}
+```
+
+`outcome` 为 `rejected` 或 `unsupported`，不包含 `edited` 字段。退出码为 `0`（edited）、`1`（rejected）、`2`（unsupported）。源解析失败沿用解析器代码（如 `not_ifc`、`unsupported_schema`、`unsupported_geometry`）；编辑阶段新增 `shared_property_set`、`ambiguous_property_set`、`ambiguous_property`、`property_type_mismatch`、`source_digest_mismatch`、`entity_ids_changed`、`geometry_changed`、`spatial_changed`、`semantic_changed` 等明确代码。
+
+### 校验与上限
+
+编辑成功前依次完成：
+
+1. 用 `ifc_parser.parse_bytes` 解析源字节并生成源语义/几何快照；IfcOpenShell schema validation 校验源模型。
+2. 在内存中解析并应用全部操作，序列化为 STEP 字节；IfcOpenShell schema validation 校验编辑后模型。
+3. 用既有解析器重新解析编辑字节，比较元素 GlobalId、IFC 类、容器、空间路径、实际剖分网格和完整空间树；再比较除请求字段外的完整解析语义。
+4. 重新打开编辑字节，比较全部 STEP 实例 ID、实体类型和直接属性（派生属性不参与）；任何缺失或意外变化都失败。不保留旧值实体或生成替代几何。
+
+| 项目 | 上限 |
+| --- | --- |
+| stdin JSON envelope | 48 MiB |
+| 源 IFC | 32 MiB |
+| 编辑后 IFC | 32 MiB |
+| stdout JSON | 64 MiB |
+| 操作数 | 64 |
+| 失败详情记录 | 16 |
+
+达到上限返回 `rejected` / `limit_exceeded`、`request_too_large` 或 `source_too_large`。
+
+### 服务端版本化附件更新合同
+
+后续服务端接入时，编辑入口必须固定为仓库中的 `products/modra/ifc/ifc_editor.py`，解释器只能来自服务端配置（如 `MODRA_IFC_PYTHON`），请求中的任何名称、路径或命令都不参与进程启动。
+
+1. 服务端从当前不可变 IFC 附件读取源字节，计算并核对 SHA-256；把源字节 Base64、该摘要和经过 DTO/Zod 校验的操作列表写入 envelope，通过有界 stdin 启动子进程，stdout 同样有界并设置超时。
+2. 只接受 `format=modra-ifc-editor`、`version=1`、`ok=true`、`outcome=edited`；必须校验 `source.sha256` 等于当前附件摘要，并校验 `source.bytes`。失败响应不能写入附件。
+3. 解码 `edited.ifcBase64`，核对 `edited.sha256` 和 `edited.bytes`，再运行既有解析器做服务端侧复核；不得只信任子进程自报的 `preservation`。
+4. 编辑结果作为新的不可变附件按新摘要写入（旧源文件和历史版本继续保留），随后在同一个项目版本提交中更新附件引用。写文件、版本提交或校验任一步失败时保持原附件与版本不变，不产生部分更新。
+5. 编辑只改变源 IFC 语义，不进入 Modra 原生参数化对象、网格或导出链路；浏览器/MCP 只展示服务端返回的版本化附件元数据。
+
 ## 测试
 
 使用隔离的 IfcOpenShell Python：
@@ -133,9 +277,12 @@ MODRA_IFC_TIMEOUT_MS=120000
 ```sh
 MODRA_IFC_VALIDATION_PYTHON="${MODRA_IFC_VALIDATION_PYTHON:-$HOME/Library/Caches/modra/ifc-validation/bin/python}"
 "$MODRA_IFC_VALIDATION_PYTHON" products/modra/ifc/test_ifc_parser.py
+"$MODRA_IFC_VALIDATION_PYTHON" products/modra/ifc/test_ifc_editor.py
 ```
 
-当前测试真实 IFC4 构件类、GlobalId、属性集、空间层级、世界放置、毫米 Y-up 转换、确定性输出、IFC2X3 不支持、无几何元素、超限 stdin、非 STEP 输入、路径参数拒绝、缺少 IfcOpenShell 和 help/version。
+解析测试覆盖真实 IFC4 构件类、GlobalId、属性集、空间层级、世界放置、毫米 Y-up 转换、确定性输出、IFC2X3 不支持、无几何元素、超限 stdin、非 STEP 输入、路径参数拒绝、缺少 IfcOpenShell 和 help/version。
+
+编辑测试使用真实 `valid-IFC4.ifc` 和 `edit-rejections-IFC4.ifc`：修改墙 Name/Description/Tag 与多个不同 IFC 标量属性，重新打开编辑字节和重新剖分，断言 GlobalId、STEP 实例 ID、表示、容器、空间路径、实际 tessellation 和无关属性不变；覆盖共享属性集、重复属性集名、重复属性名、显式单位、枚举类型、类型不匹配、非法值、未知元素、全有或全无、源摘要不匹配、重复 JSON key、非有限 JSON、操作/源字节上限、路径参数、IFC2X3 与缺少 IfcOpenShell。
 
 服务端导入测试覆盖真实源字节往返、版本/撤销/恢复、重启、跨资源空间隔离、HTTP 原始上传、MCP Base64 输入、解析超时和显式不可用：
 

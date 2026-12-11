@@ -1,7 +1,8 @@
-"""Generate the small IFC fixtures used by the parser tests.
+"""Generate the small IFC fixtures used by the parser and editor tests.
 
-Run this with the isolated IfcOpenShell Python, never from the parser itself.
-The fixtures are committed so normal tests do not need to regenerate them.
+Run this with the isolated IfcOpenShell Python, never from the parser or editor
+itself. The fixtures are committed so normal tests do not need to regenerate
+them.
 """
 
 from pathlib import Path
@@ -82,6 +83,116 @@ def _valid_ifc4():
     return model
 
 
+def _single_value(model, name, nominal, unit=None):
+    return model.create_entity(
+        "IfcPropertySingleValue",
+        Name=name,
+        Description=None,
+        NominalValue=nominal,
+        Unit=unit,
+    )
+
+
+def _raw_property_set(model, element, name, properties, related_objects=None):
+    property_set = model.create_entity(
+        "IfcPropertySet",
+        GlobalId=ifcopenshell.guid.new(),
+        OwnerHistory=None,
+        Name=name,
+        Description=None,
+        HasProperties=list(properties),
+    )
+    model.create_entity(
+        "IfcRelDefinesByProperties",
+        GlobalId=ifcopenshell.guid.new(),
+        OwnerHistory=None,
+        Name=None,
+        Description=None,
+        RelatedObjects=list(related_objects or [element]),
+        RelatingPropertyDefinition=property_set,
+    )
+    return property_set
+
+
+def _edit_rejections():
+    model, project_entity, model_context, storey = _base_model("IFC4")
+
+    wall = root.create_entity(model, "IfcWall", name="Edit wall", predefined_type="SOLIDWALL")
+    wall_rep = geometry.add_wall_representation(
+        model, context=model_context, length=4.0, height=2.5, thickness=0.2
+    )
+    geometry.assign_representation(model, product=wall, representation=wall_rep)
+    spatial.assign_container(model, products=[wall], relating_structure=storey)
+
+    slab = root.create_entity(model, "IfcSlab", name="Edit slab", predefined_type="FLOOR")
+    slab_rep = geometry.add_slab_representation(
+        model,
+        context=model_context,
+        depth=0.2,
+        polyline=[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0), (0.0, 0.0)],
+    )
+    geometry.assign_representation(model, product=slab, representation=slab_rep)
+    spatial.assign_container(model, products=[slab], relating_structure=storey)
+
+    length_unit = next(
+        unit for unit in model.by_type("IfcSIUnit") if unit.UnitType == "LENGTHUNIT"
+    )
+
+    _raw_property_set(
+        model,
+        wall,
+        "Pset_Shared",
+        [_single_value(model, "SharedValue", model.create_entity("IfcLabel", "shared"))],
+        related_objects=[wall, slab],
+    )
+    for value in ("a", "b"):
+        _raw_property_set(
+            model,
+            wall,
+            "Pset_Ambiguous",
+            [_single_value(model, "Mark", model.create_entity("IfcLabel", value))],
+        )
+    _raw_property_set(
+        model,
+        wall,
+        "Pset_DuplicateProperty",
+        [
+            _single_value(model, "Duplicate", model.create_entity("IfcLabel", "a")),
+            _single_value(model, "Duplicate", model.create_entity("IfcLabel", "b")),
+        ],
+    )
+    _raw_property_set(
+        model,
+        wall,
+        "Pset_Unsupported",
+        [
+            model.create_entity(
+                "IfcPropertyEnumeratedValue",
+                Name="Status",
+                Description=None,
+                EnumerationValues=[model.create_entity("IfcLabel", "New")],
+                EnumerationReference=None,
+            )
+        ],
+    )
+    _raw_property_set(
+        model,
+        wall,
+        "Pset_WithUnit",
+        [
+            _single_value(
+                model,
+                "Length",
+                model.create_entity("IfcLengthMeasure", 1.5),
+                unit=length_unit,
+            )
+        ],
+    )
+
+    model.write(HERE / "edit-rejections-IFC4.ifc")
+    return model
+
+
 def _unsupported_geometry():
     model, project_entity, model_context, storey = _base_model("IFC4")
     beam = root.create_entity(model, "IfcBeam", name="Fixture beam without geometry")
@@ -108,6 +219,7 @@ def _unsupported_schema():
 
 def main():
     _valid_ifc4()
+    _edit_rejections()
     _unsupported_geometry()
     _unsupported_schema()
     (HERE / "rejected-not-ifc.ifc").write_text(
