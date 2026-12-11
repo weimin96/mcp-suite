@@ -8,8 +8,8 @@ const operations:{value:BooleanOperation;label:string}[]=[
   {value:'intersect',label:'交集'}
 ];
 
-export function BooleanDialog({project,target,onClose,onPreview,loading}:{
-  project:Project;target:ModelObject;loading:boolean;
+export function BooleanDialog({project,target,onClose,onPreview,loading,hidden,error}:{
+  project:Project;target:ModelObject;loading:boolean;hidden:boolean;error:string;
   onClose:()=>void;onPreview:(commands:ModelCommand[])=>Promise<void>;
 }){
   const [operation,setOperation]=useState<BooleanOperation>('subtract');
@@ -39,7 +39,7 @@ export function BooleanDialog({project,target,onClose,onPreview,loading}:{
     return commands;
   };
 
-  return <div className="modal-backdrop" onMouseDown={e=>{
+  return <div className="modal-backdrop" style={hidden?{display:'none'}:undefined} onMouseDown={e=>{
     if(e.target===e.currentTarget&&!loading)onClose();
   }} onKeyDown={e=>{
     if(e.key==='Escape'&&!loading)onClose();
@@ -71,6 +71,7 @@ export function BooleanDialog({project,target,onClose,onPreview,loading}:{
             {otherObjects.map(object=><option key={object.id} value={object.id}>{object.name}</option>)}
           </optgroup>}
         </select>
+        {error&&<p role="alert" className="auth-error">{error}</p>}
         <div className="boolean-actions">
           <button className="secondary-action" type="button" onClick={onClose} disabled={loading}>取消</button>
           <button className="primary-button" type="button" onClick={()=>void onPreview(prepare())} disabled={loading}>

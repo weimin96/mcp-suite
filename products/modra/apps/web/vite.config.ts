@@ -1,8 +1,26 @@
-import {defineConfig} from 'vite';
+import {defineConfig,type Plugin} from 'vite';
+import {hasCurrentWasmArtifact,wasmArtifact} from '../../scripts/modra-web-wasm-artifact.mjs';
 import react from '@vitejs/plugin-react';
 
+function wasmPreviewAsset():Plugin{
+  const id='virtual:modra-preview-wasm';
+  return {
+    name:'modra-preview-wasm',
+    resolveId(source){if(source===id)return '\0'+id;},
+    load(source){
+      if(source!=='\0'+id)return;
+      if(process.env.MODRA_WEB_WASM_PREVIEW!=='1')return 'export default null';
+      if(!hasCurrentWasmArtifact()){
+        this.warn('Modra WASM preview disabled: build the current kernel artifact first.');
+        return 'export default null';
+      }
+      return `export {default} from ${JSON.stringify(wasmArtifact+'?url&no-inline')};`;
+    }
+  };
+}
+
 export default defineConfig({
-  plugins:[react()],
+  plugins:[react(),wasmPreviewAsset()],
   server:{proxy:{'/api':'http://127.0.0.1:3211','/mcp':'http://127.0.0.1:3211'}},
   build:{
     outDir:'dist',

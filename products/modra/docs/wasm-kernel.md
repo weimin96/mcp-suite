@@ -38,3 +38,24 @@ node products/modra/scripts/verify-modra-wasm.mjs \
 ```
 
 For a separately staged sysroot, set `RUSTC` to the matching compiler and set `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--sysroot /path/to/sysroot"` for the WASM build command. The parity script executes the native binary and instantiates the compiled WASM. It checks topology and metadata exactly and uses an absolute tolerance of `2e-5 × max(1, abs(native))` for positions, normals, and bounds. It also checks structured failures and raw ABI buffer ownership.
+
+## Optional Web workbench preview
+
+The v1 Boolean dialog can show a temporary WASM mesh when creating a new tool for a scene with one visible standalone primitive and no existing Boolean features. Rust evaluates the mesh in a module Worker. The workbench labels the local result while it waits for its server preview. Project and history data still come from the server. The **应用变更** button becomes available after the server returns its own preview and mesh, and uses the existing server commit. A reload, revision or format change, or server failure discards the local result. Other scenes and browsers without a usable WASM asset use the existing server preview.
+
+From the repository root, with Cargo and a matching WASM target available:
+
+```sh
+node products/modra/scripts/build-modra-web-wasm.mjs
+MODRA_WEB_WASM_PREVIEW=1 npm run build -w @modra/web
+```
+
+The first command builds the same Rust library into a temporary Cargo target and publishes a generated artifact under the kernel's `target/web-preview/`. Vite checks a SHA-256 fingerprint of the kernel sources, Cargo manifest, lockfile, and WASM bytes before including the asset. If the fingerprint is missing or differs, rerun both commands. The opt-in flag also works with `npm run dev -w @modra/web`. Restart Vite after regenerating the artifact. The default Web build needs no WASM toolchain.
+
+With the optional Web build, native kernel, server build and `agent-browser` available, run:
+
+```sh
+node products/modra/scripts/smoke-web-wasm-preview.mjs
+```
+
+The smoke script starts an isolated real server and delays the preview mesh response. It checks that the browser shows the local result before server confirmation, clears it on a failed response and a superseding reload, and persists the Boolean only after the user confirms the server preview.

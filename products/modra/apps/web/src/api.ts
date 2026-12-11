@@ -61,6 +61,9 @@ export async function downloadMeshArtifact(project:Pick<Project,'id'|'revision'>
   window.setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
+const cancelPreview=(id:string,previewId:string)=>
+  request<void>(`/api/projects/${id}/previews/${previewId}`,{method:'DELETE'});
+
 export const api={
   login:(token:string)=>post<{authenticated:boolean}>('/api/login',{token}),
   adminKeys:{
@@ -112,13 +115,18 @@ export const api={
     const preview=await post<{previewId:string;baseRevision:number;project:Project}>(
       `/api/projects/${id}/preview`,{baseRevision,commands}
     );
-    const mesh=await binaryMesh(`/api/projects/${id}/previews/${preview.previewId}/mesh.bin`);
-    return {...preview,mesh};
+    try{
+      const mesh=await binaryMesh(`/api/projects/${id}/previews/${preview.previewId}/mesh.bin`);
+      return {...preview,mesh};
+    }catch(error){
+      // Release the preview slot while preserving the original mesh-read error.
+      void cancelPreview(id,preview.previewId).catch(()=>{});
+      throw error;
+    }
   },
   commitPreview:(id:string,baseRevision:number,previewId:string)=>
     post<Project>(`/api/projects/${id}/commit`,{baseRevision,previewId}),
-  cancelPreview:(id:string,previewId:string)=>
-    request<void>(`/api/projects/${id}/previews/${previewId}`,{method:'DELETE'}),
+  cancelPreview,
   commit:(id:string,baseRevision:number,commands:ModelCommand[])=>
     post<Project>(`/api/projects/${id}/commit`,{baseRevision,commands}),
   compareVersions:(id:string,args:{source:'v1'|'v2';fromRevision:number;toRevision:number;

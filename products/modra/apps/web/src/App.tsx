@@ -13,6 +13,7 @@ import {
 } from '@modra/shared';
 import {VersionReviewButton} from './VersionReview';
 import {ShareDialog} from './ShareDialog';
+import {localBooleanPreview,warmLocalBooleanPreview} from './localBooleanPreview';
 import {api,downloadMeshArtifact,RevisionChangedError,type MeshArtifactFormat} from './api';
 import {BooleanDialog} from './BooleanDialog';
 import {SketchEditor} from './SketchEditor';
@@ -401,6 +402,12 @@ export function App(){
   const [groupOpen,setGroupOpen]=useState(false);
   const [shellOpen,setShellOpen]=useState(false);
   const [pendingPreview,setPendingPreview]=useState<Awaited<ReturnType<typeof api.preview>>|null>(null);
+  const [localPreview,setLocalPreview]=useState<MeshResult|null>(null);
+  const localPreviewRequest=useRef<AbortController|null>(null);
+  useEffect(()=>{
+    if(booleanOpen)warmLocalBooleanPreview();
+  },[booleanOpen]);
+  useEffect(()=>()=>localPreviewRequest.current?.abort(),[]);
   const [ghostMesh,setGhostMesh]=useState<MeshResult|null>(null);
   const [geometryStatus,setGeometryStatus]=useState<GeometryStatus|null>(null);
   const [qualityOpen,setQualityOpen]=useState(false);
@@ -443,7 +450,7 @@ export function App(){
   const headRevision=useRef(0);
   const editDisabled=busy||modelRead!==null;
   const displayProject=pendingPreview?.project??(primaryFormat==='v1'&&modelRead&&!current.current?null:project);
-  const displayMesh=pendingPreview?.mesh??mesh;
+  const displayMesh=pendingPreview?.mesh??localPreview??mesh;
   const selected=displayProject?.objects.find(o=>o.id===selectedId)??null;
   const usedTools=new Set(displayProject?.objects.flatMap(o=>o.modifiers?.map(m=>m.toolId)??[])??[]);
   const memberGroup=new Map(displayProject?.groups?.flatMap(group=>group.objectIds.map(id=>[id,group.name] as const))??[]);
@@ -557,6 +564,8 @@ export function App(){
     const switching=active.current!==id;
     active.current=id;
     const generation=++openGeneration.current;
+    localPreviewRequest.current?.abort();
+    setLocalPreview(null);
     const isCurrent=()=>active.current===id&&openGeneration.current===generation;
     modelPending.current=true;
     setModelRead(previous=>({pending:true,saved:saved||(!switching&&Boolean(previous?.saved))}));
@@ -565,7 +574,7 @@ export function App(){
       setLoading(true);
       setProject(null);current.current=null;
       setMesh(null);meshRevision.current=null;setMeshError(null);setNativeWorkbenchOpen(false);
-      setPendingPreview(null);setGhostMesh(null);setShareOpen(false);
+      setPendingPreview(null);setGhostMesh(null);setShareOpen(false);setBooleanOpen(false);
     }
     if(resetSelection){setProjectMenuOpen(false);setExportOpen(false);setQualityOpen(false);}
     try{
@@ -594,7 +603,7 @@ export function App(){
     const changed=primaryRef.current!==head.format;
     headRevision.current=changed?head.revision:Math.max(head.revision,headRevision.current);
     primaryRef.current=head.format;setPrimaryFormat(head.format);
-    setPendingPreview(null);setNativeWorkbenchOpen(false);
+    setPendingPreview(null);setNativeWorkbenchOpen(false);setBooleanOpen(false);
     if(changed){
       current.current=null;
       setMesh(null);meshRevision.current=null;setMeshError(null);
@@ -694,19 +703,39 @@ export function App(){
     if(!item||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return false;
     return writeLegacy(item,()=>api.commit(item.id,item.revision,commands));
   },[pendingPreview,writeLegacy]);
+  const openBoolean=()=>{setError('');setBooleanOpen(true);};
+  const closeBoolean=()=>{setError('');setBooleanOpen(false);};
   const previewBoolean=async(commands:ModelCommand[])=>{
-    if(!project||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return;
+    const item=current.current;
+    if(!item||writing.current||modelPending.current||pendingPreview||primaryRef.current!=='v1')return;
+    const generation=openGeneration.current;
+    const request=new AbortController();
+    localPreviewRequest.current=request;
+    const isCurrent=()=>!request.signal.aborted&&active.current===item.id&&
+      current.current?.revision===item.revision&&headRevision.current===item.revision&&
+      openGeneration.current===generation&&primaryRef.current==='v1';
     writing.current=true;
     setBusy(true);setError('');
+    void localBooleanPreview(item,commands,request.signal).then(result=>{
+      if(result&&isCurrent())setLocalPreview(result);
+    }).catch(()=>{}); // The concurrent server request supplies the authoritative result.
     try{
-      const preview=await api.preview(project.id,project.revision,commands);
-      if(active.current!==project.id||current.current?.revision!==preview.baseRevision||primaryRef.current!=='v1')return;
+      const preview=await api.preview(item.id,item.revision,commands);
+      if(!isCurrent()||preview.baseRevision!==item.revision||preview.project.id!==item.id){
+        void api.cancelPreview(item.id,preview.previewId).catch(()=>{});
+        return;
+      }
       setPendingPreview(preview);
       setBooleanOpen(false);
       const target=commands.find(c=>c.op==='add_boolean');
       if(target&&target.op==='add_boolean')chooseObject(target.targetId);
-    }catch(error){setError((error as Error).message);}
-    finally{writing.current=false;setBusy(false);}
+    }catch(error){if(isCurrent())setError((error as Error).message);}
+    finally{
+      request.abort();
+      localPreviewRequest.current=null;
+      setLocalPreview(null);
+      writing.current=false;setBusy(false);
+    }
   };
   const confirmPreview=async()=>{
     if(!project||!pendingPreview||writing.current||modelPending.current||primaryRef.current!=='v1')return;
@@ -1165,7 +1194,7 @@ export function App(){
           <div className="toolbar-group"><span className="toolbar-label">透视视图</span><ChevronDown size={13}/></div>
           <span className="toolbar-separator"/>
           <IconButton label="重新加载模型" onClick={()=>project&&void openProject(project.id,false)}><RefreshCcw size={16}/></IconButton>
-          <IconButton label="布尔运算" onClick={()=>setBooleanOpen(true)}
+          <IconButton label="布尔运算" onClick={openBoolean}
             disabled={!booleanTarget||['latticeTower','nurbsCurve','nurbsSurface'].includes(booleanTarget.kind)||editDisabled||Boolean(pendingPreview)}><Scissors size={17}/></IconButton>
           <IconButton label="阵列复制" onClick={()=>setArrayOpen(true)}
             disabled={!selected||editDisabled||Boolean(pendingPreview)}><Layers3 size={17}/></IconButton>
@@ -1188,6 +1217,9 @@ export function App(){
               projectId={displayProject?.id??''} fitToken={fitToken}
               onSelect={chooseObject} onTransform={(id,patch)=>void command([{op:'update',id,patch}])}/>
           </Suspense>
+          {localPreview&&!pendingPreview&&<div className="preview-actions" role="status">
+            <div className="preview-label">本地 WASM 预览 · 等待服务端确认</div>
+          </div>}
           {pendingPreview&&<div className="preview-actions">
             <div className="preview-label">预览变更 · 未保存</div>
             <button type="button" className="secondary-action" onClick={cancelPreview} disabled={busy}>取消</button>
@@ -1215,17 +1247,17 @@ export function App(){
           onUpdate={update} onDuplicate={duplicate} onRemove={remove}
           onSelectObject={chooseObject} onSelectComponent={key=>selected&&chooseObject(selected.id,key)}
           onSelectFloor={floor=>selected&&chooseObject(selected.id,'floors',floor)}
-          onBoolean={()=>setBooleanOpen(true)} onRemoveFeature={removeFeature}
+          onBoolean={openBoolean} onRemoveFeature={removeFeature}
           onToggleFeature={toggleFeature} onMoveFeature={moveFeature}/>
       </div>
     </div>}
-    {error&&<div role="alert" className="error-toast"><Info size={17}/><span>{error}</span>
+    {error&&!booleanOpen&&<div role="alert" className="error-toast"><Info size={17}/><span>{error}</span>
       <IconButton label="关闭错误" onClick={()=>setError('')}><X size={16}/></IconButton></div>}
     {nativeWorkbenchOpen&&primaryFormat==='v1'&&project&&<NativeInstancesWorkbench key={project.id}
       projectId={project.id} onClose={()=>setNativeWorkbenchOpen(false)}
       onPrimaryChanged={head=>primaryChanged(project.id,head)}/>}
-    {booleanOpen&&project&&booleanTarget&&<BooleanDialog project={project} target={booleanTarget}
-      onClose={()=>setBooleanOpen(false)} onPreview={previewBoolean} loading={editDisabled}/>}
+    {booleanOpen&&primaryFormat==='v1'&&project&&booleanTarget&&<BooleanDialog project={project} target={booleanTarget}
+      onClose={closeBoolean} onPreview={previewBoolean} loading={editDisabled} hidden={Boolean(localPreview)} error={error}/>}
     {arrayOpen&&selected&&<ArrayDialog object={selected} loading={editDisabled} onClose={()=>setArrayOpen(false)}
       onApply={(count,offset)=>void command([{op:'array',id:selected.id,count,offset}])
         .then(ok=>{if(ok)setArrayOpen(false);})}/>}
