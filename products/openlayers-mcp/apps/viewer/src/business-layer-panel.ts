@@ -24,132 +24,301 @@ export async function loadBusinessLayerCatalog():Promise<unknown> {
   }finally{reader.releaseLock()}
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(tag:K,text?:string):HTMLElementTagNameMap[K]{
-  const node=document.createElement(tag)
-  if(text!==undefined)node.textContent=text
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag)
+  if (text !== undefined) node.textContent = text
   return node
 }
-function labelled(name:string,control:HTMLElement){
-  const label=el('label');label.append(el('span',name),control);return label
-}
-type CatalogItem={id:string,name:string,kind:string}
 
-export function mountBusinessLayerPanel(host:HTMLElement,opts:{
-  execute:(action:MapToolName,params:Record<string,unknown>)=>Promise<unknown>
-  preview:OpenLayersMapAdapter['previewBusinessSource']
-  reload:()=>Promise<void>
-  catalogIssue:()=>string
-  changed?:()=>void|Promise<void>
-}){
-  const panel=el('details');panel.className='business-layer-panel'
-  const title=el('summary','业务图源与图层样式')
-  const body=el('div'),status=el('p')
-  status.setAttribute('aria-live','polite')
-  const sources=el('select'),targets=el('select')
-  sources.dataset.role='approved-source'
-  const previewOut=el('div');previewOut.className='source-preview';previewOut.setAttribute('aria-live','polite')
-  let previewURL:string|undefined,job:AbortController|undefined
-  function clearPreview(){job?.abort();job=undefined;if(previewURL)URL.revokeObjectURL(previewURL);previewURL=undefined;previewOut.replaceChildren()}
-  const test=el('button','检测并预览');test.type='button';test.dataset.action='preview-source'
-  test.disabled=true
-  test.addEventListener('click',async()=>{
-    clearPreview();const current=new AbortController();job=current
-    previewOut.textContent='正在检测…'
-    try{
-      const r=await opts.preview(sources.value,current.signal)
-      if(job!==current)return
-      previewOut.replaceChildren()
-      if(r.kind==='image'){
-        const image=el('img');image.alt='当前地图中心的样例瓦片';previewURL=URL.createObjectURL(r.blob);image.src=previewURL
-        previewOut.append(el('span','影像总览 · '+r.width+' × '+r.height),image)
-      }else{
-        previewOut.append(el('span','当前视窗 · '+r.count+' 条样本'+(r.partial?'（部分结果）':'')))
-        for(const row of r.rows)previewOut.append(el('span',String(row.id)+' · '+row.geometry+(row.fields.length?' · '+row.fields.join('，'):'')))
-      }
-    }catch(e){if(job===current)previewOut.textContent=e instanceof Error?e.message:'预览失败'}
-  })
-  sources.addEventListener('change',clearPreview)
-  const opacity=el('input');opacity.type='number';opacity.min='0';opacity.max='1';opacity.step='any'
-  const field=el('input');field.placeholder='例如：用地性质';field.maxLength=128
-  const colors=el('textarea');colors.rows=3
-  colors.placeholder='[{"value":"住宅","color":"#2563eb"}]'
-  const fallback=el('input');fallback.type='color';fallback.value='#737373'
-  let rows:MapLayerSummary[]=[],catalog:CatalogItem[]=[]
-  function button(label:string,job:()=>void|Promise<void>){
-    const b=el('button',label);b.type='button'
-    b.addEventListener('click',()=>{
-      if(body.inert)return
-      body.inert=true
-      Promise.resolve().then(job).catch(e=>{status.textContent=e instanceof Error?e.message:'操作失败'})
-        .finally(()=>{body.inert=false})
-    })
-    return b
+function labelled(name: string, control: HTMLElement) {
+  const label = el('label')
+  label.append(el('span', name), control)
+  return label
+}
+
+function button(label: string, primary = false) {
+  const control = el('button', label)
+  control.type = 'button'
+  control.className = primary ? 'ui-btn ui-btn-primary' : 'ui-btn ui-btn-secondary'
+  return control
+}
+
+function actions(...buttons: HTMLButtonElement[]) {
+  const row = el('div')
+  row.className = 'layer-dialog-actions'
+  row.append(...buttons)
+  return row
+}
+
+function operationStatus() {
+  const message = el('p')
+  message.className = 'layer-operation-status'
+  message.setAttribute('role', 'status')
+  return {
+    message,
+    show(text: string, error = false) {
+      message.textContent = text
+      message.classList.toggle('is-error', error)
+    },
+    fail(error: unknown) {
+      this.show(error instanceof Error ? error.message : '操作失败', true)
+    },
   }
-  function displayed(){
-    const current=rows.find(l=>l.id===targets.value), style=current?.fieldStyle
-    opacity.value=String(current?.opacity??1)
-    field.value=style?.field??''
-    colors.value=style?JSON.stringify(style.categories):''
-    fallback.value=style?.fallback??'#737373'
-    thematic.hidden=current?.type==='raster'||!current
-    controls.hidden=!current
-    const i=rows.indexOf(current!)
-    up.disabled=i<0||i>=rows.length-1;down.disabled=i<1
-    if(current?.type==='raster'&&!catalog.some(c=>c.id===current.sourceId))status.textContent='此图源不在本机目录：保留了图层引用，暂不加载影像。'
+}
+
+type Execute = (action: MapToolName, params: Record<string, unknown>) => Promise<unknown>
+type CatalogItem = {id: string; name: string; kind: string}
+type StyleLayer = Pick<MapLayerSummary, 'name' | 'opacity' | 'fieldStyle'> & {
+  type: MapLayerSummary['type'] | 'default'
+  notice?: string
+}
+type SourceOptions = {
+  mode: 'source'
+  execute: Execute
+  preview: OpenLayersMapAdapter['previewBusinessSource']
+  reload: () => Promise<void>
+  catalogIssue: () => string
+}
+export type LayerStyleOptions = {
+  mode: 'style'
+  read: () => StyleLayer | Promise<StyleLayer>
+  setOpacity: (opacity: number) => void | Promise<unknown>
+  setFieldStyle?: (style: unknown) => Promise<unknown>
+  resetAppearance?: () => void
+}
+
+export function mountBusinessLayerPanel(host: HTMLElement, opts: SourceOptions): ReturnType<typeof mountSources>
+export function mountBusinessLayerPanel(host: HTMLElement, opts: LayerStyleOptions): void
+export function mountBusinessLayerPanel(host: HTMLElement, opts: SourceOptions | LayerStyleOptions) {
+  if (opts.mode === 'source') return mountSources(host, opts)
+  mountStyle(host, opts)
+}
+
+function mountSources(host: HTMLElement, opts: SourceOptions) {
+  const sources = el('select')
+  sources.dataset.role = 'approved-source'
+  const sourceField = labelled('图源', sources)
+  const test = button('检测并预览')
+  test.dataset.action = 'preview-source'
+  const add = button('添加图层', true)
+  const reload = button('刷新图源')
+  const previewOut = el('div')
+  previewOut.className = 'source-preview'
+  previewOut.setAttribute('role', 'status')
+  const status = operationStatus()
+  const sourceActions = actions(reload, test, add)
+  let previewURL: string | undefined
+  let previewJob: AbortController | undefined
+  let busy = false
+
+  function syncControls() {
+    sourceField.hidden = !sources.options.length
+    sources.disabled = reload.disabled = busy
+    test.hidden = add.hidden = sourceField.hidden
+    add.disabled = busy || !sources.value
+    test.disabled = busy || !sources.value || Boolean(previewJob)
   }
-  async function refresh(){
-    const keep=targets.value,source=sources.value
-    catalog=await opts.execute('list_business_sources',{}) as CatalogItem[]
-    rows=await opts.execute('list_layers',{}) as MapLayerSummary[]
-    sources.replaceChildren(...catalog.map(c=>new Option(c.name+' · '+(c.kind==='wfs'?'视窗属性':'影像总览')+' / '+c.kind.toUpperCase(),c.id)))
-    if(catalog.some(c=>c.id===source))sources.value=source
-    targets.replaceChildren(...rows.map((l,i)=>new Option((i+1)+'. '+l.name+(l.type==='raster'?'（影像）':l.type==='remote-vector'?'（WFS，视窗只读）':''),l.id)))
-    if(rows.some(l=>l.id===keep))targets.value=keep
-    add.disabled=!catalog.length
-    test.disabled=!catalog.length
-    catalogHelp.textContent=opts.catalogIssue()||'尚未配置业务图源。请在 Viewer 的 business-layers.json 中登记 XYZ、WMS、WMTS 或 WFS 2.0。'
-    catalogHelp.hidden=Boolean(catalog.length)&&!opts.catalogIssue()
-    displayed()
+
+  function clearPreview() {
+    previewJob?.abort()
+    previewJob = undefined
+    if (previewURL) URL.revokeObjectURL(previewURL)
+    previewURL = undefined
+    previewOut.replaceChildren()
+    syncControls()
   }
-  async function write(action:MapToolName,params:Record<string,unknown>,success:string){
-    const result=await opts.execute(action,params)
-    await opts.changed?.()
-    await refresh()
-    if(action==='add_business_layer'){
-      targets.value=(result as {layerId:string}).layerId;displayed()
+
+  async function refresh(reloadCatalog = false) {
+    if (busy) return
+    busy = true
+    clearPreview()
+    const previous = sources.value
+    status.show(reloadCatalog ? '正在刷新图源…' : '正在读取图源…')
+    try {
+      if (reloadCatalog) await opts.reload()
+      const catalog = await opts.execute('list_business_sources', {}) as CatalogItem[]
+      sources.replaceChildren(...catalog.map(source => new Option(
+        source.name + ' · ' + source.kind.toUpperCase(), source.id,
+      )))
+      if (catalog.some(source => source.id === previous)) sources.value = previous
+      const issue = opts.catalogIssue()
+      status.show(issue || (catalog.length ? (reloadCatalog ? '图源已刷新' : '') : '暂无已配置图源'), Boolean(issue))
+    } catch (error) {
+      sources.replaceChildren()
+      status.fail(error)
+    } finally {
+      busy = false
+      syncControls()
     }
-    status.textContent=success
   }
-  const add=button('添加图源',async()=>{
-    await write('add_business_layer',{sourceId:sources.value},'已添加业务图层')
+
+  sources.addEventListener('change', () => {
+    clearPreview()
+    status.show('')
   })
-  add.disabled=true
-  const catalogHelp=el('small','尚未配置业务图源。请在 Viewer 的 business-layers.json 中登记 XYZ、WMS、WMTS 或 WFS 2.0。')
-  async function move(delta:number){
-    // Other clients may have updated the stack while the panel was open.
-    const latest=await opts.execute('list_layers',{}) as MapLayerSummary[]
-    const index=latest.findIndex(l=>l.id===targets.value)
-    if(index<0)throw new Error('图层已移除，请刷新')
-    await write('move_layer',{id:targets.value,index:index+delta},'已更新叠放顺序')
+  reload.addEventListener('click', () => { void refresh(true) })
+  add.addEventListener('click', async () => {
+    if (busy || !sources.value) return
+    busy = true
+    syncControls()
+    status.show('正在添加图层…')
+    try {
+      await opts.execute('add_business_layer', { sourceId: sources.value })
+      status.show('已添加图层')
+    } catch (error) {
+      status.fail(error)
+    } finally {
+      busy = false
+      syncControls()
+    }
+  })
+  test.addEventListener('click', async () => {
+    if (busy || !sources.value) return
+    clearPreview()
+    const job = new AbortController()
+    previewJob = job
+    syncControls()
+    previewOut.textContent = '正在检测…'
+    try {
+      const result = await opts.preview(sources.value, job.signal)
+      if (previewJob !== job) return
+      previewOut.replaceChildren()
+      if (result.kind === 'image') {
+        const image = el('img')
+        image.alt = '当前地图中心的样例瓦片'
+        previewURL = URL.createObjectURL(result.blob)
+        image.src = previewURL
+        previewOut.append(el('span', '影像样例 · ' + result.width + ' × ' + result.height), image)
+      } else {
+        previewOut.append(el('span', '当前视窗 · ' + result.count + ' 条样本' + (result.partial ? '（部分结果）' : '')))
+        for (const row of result.rows) {
+          previewOut.append(el('span', String(row.id) + ' · ' + row.geometry + (row.fields.length ? ' · ' + row.fields.join('，') : '')))
+        }
+      }
+    } catch (error) {
+      if (previewJob === job) previewOut.textContent = error instanceof Error ? error.message : '预览失败'
+    } finally {
+      if (previewJob === job) {
+        previewJob = undefined
+        syncControls()
+      }
+    }
+  })
+  host.classList.add('business-layer-panel')
+  host.replaceChildren(sourceField, sourceActions, status.message, previewOut)
+  syncControls()
+  return { refresh, clearPreview }
+}
+
+function mountStyle(host: HTMLElement, opts: LayerStyleOptions) {
+  const name = el('p')
+  name.className = 'style-layer-name'
+  const notice = el('p')
+  notice.className = 'layer-operation-status'
+  const opacity = el('input')
+  opacity.type = 'number'
+  opacity.min = '0'
+  opacity.max = '1'
+  opacity.step = 'any'
+  const applyOpacity = button('应用不透明度', true)
+  const resetAppearance = button('恢复默认值')
+  resetAppearance.hidden = !opts.resetAppearance
+  const opacityRow = el('div')
+  opacityRow.className = 'layer-opacity-row'
+  opacityRow.append(labelled('不透明度（0–1）', opacity), actions(resetAppearance, applyOpacity))
+
+  const thematic = el('details')
+  thematic.className = 'layer-thematic'
+  thematic.hidden = true
+  const field = el('input')
+  field.placeholder = '例如：用地性质'
+  field.maxLength = 128
+  const colors = el('textarea')
+  colors.rows = 4
+  colors.spellcheck = false
+  colors.placeholder = '[{"value":"住宅","color":"#2563eb"}]'
+  const fallback = el('input')
+  fallback.type = 'color'
+  const applyThematic = button('应用分类样式', true)
+  const resetThematic = button('还原默认样式')
+  const fields = el('div')
+  fields.className = 'business-layer-panel'
+  fields.append(labelled('属性名（区分大小写）', field), labelled('分类颜色（JSON 数组）', colors),
+    labelled('其他值 / 缺失值颜色', fallback), actions(resetThematic, applyThematic))
+  thematic.append(el('summary', '按属性分类着色'), fields)
+
+  const status = operationStatus()
+  const controls = el('fieldset')
+  controls.className = 'business-layer-panel'
+  controls.disabled = true
+  controls.hidden = true
+  controls.append(opacityRow, thematic)
+  host.classList.add('business-layer-panel')
+  host.replaceChildren(name, notice, controls, status.message)
+
+  function showThematic(style: StyleLayer['fieldStyle']) {
+    field.value = style?.field ?? ''
+    colors.value = style ? JSON.stringify(style.categories, null, 2) : ''
+    fallback.value = style?.fallback ?? '#737373'
   }
-  const up=button('上移一层',()=>move(1)),down=button('下移一层',()=>move(-1))
-  const controls=el('div'),thematic=el('details'),row=el('div')
-  row.append(up,down)
-  controls.append(row,labelled('不透明度（0–1）',opacity),button('应用不透明度',async()=>{
-    if(opacity.value===''||!opacity.validity.valid)throw new Error('不透明度应在 0 到 1 之间')
-    await write('set_layer_opacity',{id:targets.value,opacity:Number(opacity.value)},'已更新图层不透明度')
-  }))
-  thematic.append(el('summary','按属性分类着色'),labelled('属性名（区分大小写）',field),labelled('分类颜色（JSON，区分文本和数字）',colors),
-    labelled('其他值 / 缺失值颜色',fallback),button('应用分类样式',async()=>{
-      if(!field.value||!colors.value.trim())throw new Error('请填写属性名和分类颜色')
-      let categories:unknown
-      try{categories=JSON.parse(colors.value)}catch{throw new Error('分类颜色必须是有效的 JSON 数组')}
-      await write('set_layer_field_style',{id:targets.value,fieldStyle:{field:field.value,categories,fallback:fallback.value}},'已应用分类样式')
-    }),button('还原默认样式',()=>write('set_layer_field_style',{id:targets.value,fieldStyle:null},'已还原默认样式')))
-  targets.addEventListener('change',displayed)
-  body.append(labelled('已批准的图源',sources),test,previewOut,add,catalogHelp,labelled('图层（从底到顶）',targets),controls,thematic,
-    button('刷新图源与图层',async()=>{clearPreview();try{await opts.reload();status.textContent='目录已校验'}finally{await refresh()}}),status)
-  panel.append(title,body);host.replaceChildren(panel)
-  panel.addEventListener('toggle',()=>{if(panel.open)void refresh().catch(e=>{status.textContent=e instanceof Error?e.message:'图层读取失败'});else clearPreview()})
-  return {panel,clearPreview}
+
+  async function run(pending: string, task: () => Promise<void>) {
+    if (controls.disabled) return
+    controls.disabled = true
+    status.show(pending)
+    try {
+      await task()
+    } catch (error) {
+      status.fail(error)
+    } finally {
+      controls.disabled = false
+    }
+  }
+
+  applyOpacity.addEventListener('click', () => {
+    void run('正在更新不透明度…', async () => {
+      if (!opacity.value || !opacity.validity.valid) throw new Error('不透明度应在 0 到 1 之间')
+      await opts.setOpacity(Number(opacity.value))
+      status.show('已更新图层不透明度')
+    })
+  })
+  resetAppearance.addEventListener('click', () => {
+    void run('正在恢复默认值…', async () => {
+      opts.resetAppearance?.()
+      opacity.value = String((await opts.read()).opacity ?? 1)
+      status.show('已恢复默认值')
+    })
+  })
+  applyThematic.addEventListener('click', () => {
+    void run('正在更新分类样式…', async () => {
+      if (!field.value || !colors.value.trim()) throw new Error('请填写属性名和分类颜色')
+      let categories: unknown
+      try {
+        categories = JSON.parse(colors.value)
+      } catch {
+        throw new Error('分类颜色必须是有效的 JSON 数组')
+      }
+      if (!Array.isArray(categories)) throw new Error('分类颜色必须是有效的 JSON 数组')
+      await opts.setFieldStyle?.({ field: field.value, categories, fallback: fallback.value })
+      status.show('已应用分类样式')
+    })
+  })
+  resetThematic.addEventListener('click', () => {
+    void run('正在还原分类样式…', async () => {
+      await opts.setFieldStyle?.(null)
+      showThematic(undefined)
+      status.show('已还原默认样式')
+    })
+  })
+
+  status.show('正在读取图层…')
+  void Promise.resolve().then(opts.read).then(layer => {
+    name.textContent = layer.name
+    notice.textContent = layer.notice ?? ''
+    opacity.value = String(layer.opacity ?? 1)
+    thematic.hidden = !opts.setFieldStyle || layer.type === 'raster'
+    if (!thematic.hidden) showThematic(layer.fieldStyle)
+    controls.hidden = controls.disabled = false
+    status.show('')
+  }).catch(error => status.fail(error))
 }

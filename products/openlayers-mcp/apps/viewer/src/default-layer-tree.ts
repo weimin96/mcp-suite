@@ -4,6 +4,11 @@ import {folderIcon} from './layer-icons'
 import './default-layer-tree.css'
 
 type Appearance = {visible:boolean;opacity:number}
+type LayerAppearance = {
+  read: () => {name: string; opacity: number}
+  setOpacity: (opacity: number) => void
+  reset: () => void
+}
 const tag = <K extends keyof HTMLElementTagNameMap>(name:K,text?:string) => {
   const el=document.createElement(name)
   if (text!==undefined) el.textContent=text
@@ -11,9 +16,15 @@ const tag = <K extends keyof HTMLElementTagNameMap>(name:K,text?:string) => {
 }
 
 export function mountDefaultTree(host:HTMLElement, layers:OpenLayersMapAdapter['defaultLayers'],
-  scope:string, request:(revision?:string)=>void) {
+  scope:string, request:(revision?:string)=>void, openStyle:(id:string, appearance:LayerAppearance)=>void) {
   const storageKey='ol.default-layers.v1:'+scope
   const overrides = new Map<string,Partial<Appearance>>()
+  const appearances = new Map<string, LayerAppearance>()
+  function appearanceFor(id: string) {
+    const appearance = appearances.get(id)
+    if (!appearance) throw new Error('图层已移除')
+    return appearance
+  }
   // Tab-scoped individual presentation only; never persist a catalog, its URLs or a ticket.
   try {
     const data:unknown=JSON.parse(sessionStorage.getItem(storageKey)??'[]')
@@ -51,38 +62,48 @@ export function mountDefaultTree(host:HTMLElement, layers:OpenLayersMapAdapter['
   const schedule=()=>{clearTimeout(timer);timer=window.setTimeout(refreshTree,15_000)}
   function render(doc:DefaultLayerTree|null) {
     const closed = new Set(Array.from(body.querySelectorAll<HTMLDetailsElement>('details:not([open])'),d=>d.dataset.defaultGroupId))
-    const ids = new Set<string>()
+    appearances.clear()
     function draw(node:DefaultLayerNode):HTMLElement {
       if(node.kind==='group'){
         const folder=tag('details');folder.dataset.defaultGroupId=node.id;folder.open=!closed.has(node.id)
         const summary=tag('summary');summary.append(folderIcon(),document.createTextNode(node.name))
         folder.append(summary,...node.children.map(draw));return folder
       }
-      ids.add(node.id)
       const row=tag('div'); row.className='default-layer-row';row.dataset.defaultLayerId=node.id;row.dataset.filterName=node.name
       const label=tag('label'), on=tag('input');on.type='checkbox';label.append(on,tag('span',node.name))
-      const alpha=tag('input');alpha.type='range';alpha.min='0';alpha.max='1';alpha.step='0.01';alpha.className='default-opacity'
-      alpha.setAttribute('aria-label',node.name+' 不透明度')
-      const reset=tag('button','↺');reset.type='button';reset.className='default-reset';reset.title='恢复该图层默认值';reset.setAttribute('aria-label','恢复 '+node.name+' 默认值')
+      const style=tag('button','样式')
+      style.type='button'
+      style.className='ui-btn layer-row-action layer-style-action'
+      style.setAttribute('aria-label','样式 '+node.name)
+      style.setAttribute('aria-haspopup','dialog')
       const sync=()=>{
         const patch=overrides.get(node.id), visible=patch?.visible??node.visible, opacity=patch?.opacity??node.opacity
-        on.checked=visible;alpha.value=String(opacity);alpha.title='不透明度 '+Math.round(opacity*100)+'%';reset.hidden=!patch
+        on.checked=visible
         layers.present(node.id,{visible,opacity})
       }
       const change=(patch:Partial<Appearance>)=>{
         overrides.set(node.id,{...overrides.get(node.id),...patch});sync();save()
       }
       on.onchange=()=>change({visible:on.checked})
-      alpha.oninput=()=>change({opacity:Number(alpha.value)})
-      reset.onclick=()=>{overrides.delete(node.id);sync();save()}
-      sync();row.append(label,alpha,reset);return row
+      appearances.set(node.id, {
+        read: () => ({name: node.name, opacity: overrides.get(node.id)?.opacity ?? node.opacity}),
+        setOpacity: opacity => change({opacity}),
+        reset: () => {overrides.delete(node.id);sync();save()},
+      })
+      style.onclick=()=>openStyle(node.id, {
+        read: () => appearanceFor(node.id).read(),
+        setOpacity: opacity => appearanceFor(node.id).setOpacity(opacity),
+        reset: () => appearanceFor(node.id).reset(),
+      })
+      sync();row.append(label,style);return row
     }
     body.replaceChildren(...(doc?.nodes.map(draw)??[]))
-    for(const key of overrides.keys())if(!ids.has(key))overrides.delete(key)
+    for(const key of overrides.keys())if(!appearances.has(key))overrides.delete(key)
     save()
   }
   const clear=()=>{
     clearTimeout(timer);clearTimeout(deferred);lastRequestAt=0;tree=null;revision=undefined
+    appearances.clear()
     layers.replace([],new Map());body.replaceChildren();host.hidden=true;status.textContent=''
   }
   const error=(discard:boolean)=>{

@@ -90,16 +90,18 @@ async function connect() {
     return {
       title: q('.drawer-title')?.textContent,
       actions: ['#refresh-layers','#collapse-all-layers','#layer-drawer-close'].every(s => !!q(s)),
-      tabs: [...document.querySelectorAll('.drawer-tab')].map(b => b.textContent),
-      activeTab: q('.drawer-tab.active')?.textContent,
+      defaultSection: q('#default-layer-tree section')?.getAttribute('aria-label'),
+      sessionSection: q('#layer-list-title')?.textContent,
+      sessionListVisible: Boolean(q('#layer-list')?.getClientRects().length),
       placeholder: q('#layer-filter')?.placeholder,
     }
   })()`))
   assert.equal(drawer.title,'图层树')
   assert.equal(drawer.actions,true)
-  assert.deepEqual(drawer.tabs,['基础图层','项目图层'])
-  assert.equal(drawer.activeTab,'基础图层')
-  assert.equal(drawer.placeholder,'输入关键字进行过滤')
+  assert.equal(drawer.defaultSection,'默认图层')
+  assert.equal(drawer.sessionSection,'会话图层')
+  assert.equal(drawer.sessionListVisible,true)
+  assert.equal(drawer.placeholder,'搜索图层')
 }
 async function closeBrowser() { if (browserId) { try { await browser('close') } finally { browserId=undefined } } }
 async function rpc(method, params, name=session) {
@@ -189,10 +191,14 @@ function sqArea(g) {
   const ringArea=r=>Math.abs(r.reduce((s,[x,y],i)=>{const [u,v]=r[(i+1)%r.length];return s+x*v-u*y},0)/2)
   return (g.type==='Polygon'?[g.coordinates]:g.coordinates).reduce((a,[outer,...holes])=>a+ringArea(outer)-holes.reduce((s,r)=>s+ringArea(r),0),0)
 }
+async function uploadLayerFile(file) {
+  await browser('click','#choose-feature-file')
+  await browser('upload','#layer-import[open] #feature-file',file)
+}
 async function p1() {
   const file=join(tmp,'observations.geojson')
   await writeFile(file,JSON.stringify(data))
-  await browser('upload','#feature-file',file)
+  await uploadLayerFile(file)
   const {id:layerId}=await until('file-imported vector layer with four observations',async()=>(await layers()).find(l=>l.name==='observations' && l.featureCount===4))
   await browser('fill','#layer-filter','observations')
   await until('keyword filters the session layer list',async()=> (await browser('get','count','#layer-list .layer-row:not([hidden])'))==='1')
@@ -297,13 +303,11 @@ async function p2(layerId,dragged) {
   }
   await ok('move_layer',{id:'wmts',index:0})
   await expectPixel('WMTS reordered under WMS',dx,dy,rasterRGB.wms)
-  await browser('click','.business-layer-panel > summary')
-  await browser('wait','--fn',`Boolean(document.querySelector('.business-layer-panel select option[value="wms"]'))`)
-  await browser('select','.business-layer-panel select:has(option[value="wms"])','wms')
-  await browser('fill','.business-layer-panel input[type="number"]','0.5')
+  await browser('click','[data-layer-id="wms"] .layer-style-action')
+  await browser('fill','#layer-style[open] input[type="number"]:enabled','0.5')
   await browser('find','role','button','click','--name','应用不透明度')
   await until('UI opacity persisted',async()=>(await layers()).find(l=>l.id==='wms')?.opacity===0.5)
-  await browser('click','.business-layer-panel > summary')
+  await browser('click','#layer-style-close')
   const mixed=rasterRGB.xyz.map((v,i)=>Math.round((v+rasterRGB.wms[i])/2))
   await expectPixel('WMS at half opacity over XYZ',dx,dy,mixed)
   const fieldStyle={field:'group', categories:[{value:'A',color:'#e11b97'}], fallback:'#bada55'}
@@ -366,6 +370,7 @@ async function standaloneDefaultTree(){
   catch(error){throw new Error('Redo verification: '+JSON.stringify({state:await ok('get_runtime_status'),layers:await layers(),
     ui:await browser('eval','[document.querySelector("#map-toast").textContent,document.querySelector("#redo-edit").disabled,document.querySelector(".toolbar").inert]')}),{cause:error})}
   await writeFile(join(tmp,'private-defaults.json'),JSON.stringify({schemaVersion:1,product:'openlayers',nodes:[]}))
+  await browser('click','#layer-toggle')
   await until('published removal',async()=>{
     await browser('click','#refresh-default-layers')
     return (await browser('get','count',checkbox))==='0'
@@ -379,7 +384,7 @@ try {
   else {
   const {pointShapefileZip}=await tsImport('../apps/viewer/src/shapefile-import-fixture.ts',import.meta.url)
   const zip=join(tmp,'projected.zip')
-  await writeFile(zip,pointShapefileZip());await browser('upload','#feature-file',zip)
+  await writeFile(zip,pointShapefileZip());await uploadLayerFile(zip)
   const shp=await until('imported projected shapefile via actual Viewer',async()=>(await layers()).find(l=>l.name==='projected' && l.featureCount===1))
   const sf=(await ok('export_layer_geojson',{id:shp.id})).features[0]
   assert.ok(Math.abs(sf.geometry.coordinates[0]-10)<1e-8 && Math.abs(sf.geometry.coordinates[1]-20)<1e-8)

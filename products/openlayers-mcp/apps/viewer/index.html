@@ -39,9 +39,8 @@
             </div>
           </header>
           <div class="drawer-filter">
-            <input id="layer-filter" type="search" placeholder="输入关键字进行过滤" aria-label="按名称过滤图层" autocomplete="off">
+            <input id="layer-filter" type="search" placeholder="搜索图层" aria-label="按名称过滤图层" autocomplete="off">
             <button id="layer-filter-selected" class="filter-button" type="button" aria-pressed="false">已选</button>
-            <button id="layer-filter-close" class="filter-button" type="button">关闭</button>
           </div>
           <div class="drawer-body">
             <div id="default-layer-tree" hidden></div>
@@ -49,20 +48,21 @@
               <div class="section-heading"><span id="layer-list-title">会话图层</span></div>
               <div id="layer-list" class="layer-list"><div class="empty-state">暂无图层</div></div>
             </section>
-            <div id="business-layer-panel"></div>
           </div>
         </aside>
       </main>
     </div>
-    <dialog id="layer-import" aria-labelledby="layer-import-title">
+    <dialog id="layer-import" class="layer-dialog" aria-labelledby="layer-import-title">
       <h2 id="layer-import-title">添加图层</h2>
       <form id="layer-import-form">
-        <fieldset id="layer-import-fields">
-          <label for="layer-import-source">来源</label>
-          <select id="layer-import-source" autofocus>
-            <option value="file">本地文件</option>
-            <option value="url">GeoJSON URL</option>
-          </select>
+        <fieldset id="layer-import-fields" class="business-layer-panel">
+          <label>来源
+            <select id="layer-import-source" name="source" autofocus>
+              <option value="file">本地文件</option>
+              <option value="url">GeoJSON URL</option>
+              <option value="catalog">已配置图源</option>
+            </select>
+          </label>
           <div id="layer-import-local">
             <label for="feature-file">GeoJSON / JSON（≤ 10 MiB）或 Shapefile ZIP</label>
             <input id="feature-file" type="file" accept=".geojson,.json,.zip,application/geo+json">
@@ -71,6 +71,7 @@
             <label for="layer-import-url">GeoJSON URL</label>
             <input id="layer-import-url" type="url" placeholder="https://" autocomplete="off" spellcheck="false" disabled required>
           </div>
+          <div id="layer-import-catalog" hidden></div>
         </fieldset>
         <p id="layer-import-progress" role="status"></p>
         <p id="layer-import-error" role="alert"></p>
@@ -79,6 +80,13 @@
           <button id="layer-import-submit" class="ui-btn ui-btn-primary" type="submit" hidden disabled>添加图层</button>
         </footer>
       </form>
+    </dialog>
+    <dialog id="layer-style" class="layer-dialog" aria-labelledby="layer-style-title">
+      <header>
+        <h2 id="layer-style-title">图层样式</h2>
+        <button id="layer-style-close" class="ui-btn" type="button" autofocus>关闭</button>
+      </header>
+      <div id="layer-style-panel"></div>
     </dialog>
     <dialog id="feature-table" aria-labelledby="feature-title">
       <header><h2 id="feature-title">属性表</h2><button type="button" id="feature-close">关闭</button></header>

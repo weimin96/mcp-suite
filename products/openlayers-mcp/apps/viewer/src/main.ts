@@ -4,7 +4,7 @@ import {mountWorkShare} from './work-share'
 import {mountViewportInspector,viewportLabel} from './viewport-inspector'
 import {mountFeatureWorkflow,downloadFeatures} from './feature-workflow'
 import {editingMessage,topologyIssue} from './topology-message'
-import {loadBusinessLayerCatalog,mountBusinessLayerPanel} from './business-layer-panel'
+import {loadBusinessLayerCatalog, mountBusinessLayerPanel, type LayerStyleOptions} from './business-layer-panel'
 import {mountDefaultTree} from './default-layer-tree'
 import {layerIcon} from './layer-icons'
 import { localId, SessionChannel } from './session-channel'
@@ -117,7 +117,6 @@ filterSelected.addEventListener('click', () => {
   applyLayerFilter()
 })
 $('layer-drawer-close').addEventListener('click', () => toggleLayerDrawer(false))
-$('layer-filter-close').addEventListener('click', () => toggleLayerDrawer(false))
 $('collapse-all-layers').addEventListener('click', () => {
   layerDrawer.querySelectorAll('details').forEach(group => { group.open = false })
 })
@@ -225,6 +224,7 @@ const layerImport = $<HTMLDialogElement>('layer-import')
 const importForm = $<HTMLFormElement>('layer-import-form')
 const importFields = $<HTMLFieldSetElement>('layer-import-fields')
 const importSource = $<HTMLSelectElement>('layer-import-source')
+const importCatalog = $('layer-import-catalog')
 const importFile = $<HTMLInputElement>('feature-file')
 const importUrl = $<HTMLInputElement>('layer-import-url')
 const importError = $('layer-import-error')
@@ -233,10 +233,15 @@ const importClose = $<HTMLButtonElement>('layer-import-close')
 const importSubmit = $<HTMLButtonElement>('layer-import-submit')
 
 function updateImportSource(): void {
+  const local = importSource.value === 'file'
   const remote = importSource.value === 'url'
-  $('layer-import-local').hidden = importFile.disabled = remote
+  const catalog = importSource.value === 'catalog'
+  $('layer-import-local').hidden = importFile.disabled = !local
   $('layer-import-remote').hidden = importUrl.disabled = importSubmit.hidden = importSubmit.disabled = !remote
+  importCatalog.hidden = !catalog
   importError.textContent = ''
+  if (catalog) void sourcePanel.refresh()
+  else sourcePanel.clearPreview()
 }
 
 async function fetchGeoJson(url: URL): Promise<string> {
@@ -334,6 +339,7 @@ $('choose-feature-file').addEventListener('click', () => {
 importSource.addEventListener('change', updateImportSource)
 importUrl.addEventListener('input', () => { importError.textContent = '' })
 importClose.addEventListener('click', () => layerImport.close())
+layerImport.addEventListener('close', () => { if (!layerImport.open) sourcePanel.clearPreview() })
 layerImport.addEventListener('cancel', event => { if (importFields.disabled) event.preventDefault() })
 importFile.addEventListener('change', () => {
   const file = importFile.files?.[0]
@@ -350,22 +356,63 @@ importForm.addEventListener('submit', event => {
   void importLayer(url)
 })
 
-const sourcePanel=mountBusinessLayerPanel($('business-layer-panel'),{reload:refreshCatalog,catalogIssue:()=>catalogIssue,
+async function executeLayerControl(action: MapToolName, params: Record<string, unknown>) {
+  const result = await execute(action, params)
+  if (mapToolWrites[action]) await renderLayers().catch(reportFailure)
+  return result
+}
+const sourcePanel = mountBusinessLayerPanel(importCatalog, {
+  mode: 'source', execute: executeLayerControl, reload: refreshCatalog, catalogIssue: () => catalogIssue,
   preview:async(id,signal)=>{
     if(!session.ready)throw new Error('请等待会话连接后再预览')
     sourceCheck?.abort();const job=new AbortController();sourceCheck=job
     try{return await adapter.previewBusinessSource(id,AbortSignal.any([signal,job.signal]))}
     finally{if(sourceCheck===job)sourceCheck=undefined}
-  },execute:async (action,params)=>{
-  const result=await execute(action,params)
-  if(mapToolWrites[action]) await renderLayers()
-  return result
-}})
-clearSourcePreview=sourcePanel.clearPreview
+  },
+})
+clearSourcePreview = sourcePanel.clearPreview
+
+const layerStyle = $<HTMLDialogElement>('layer-style')
+let styleTrigger = ''
+$('layer-style-close').addEventListener('click', () => layerStyle.close())
+layerStyle.addEventListener('close', () => {
+  if (document.querySelector('dialog[open]') || layerDrawer.getAttribute('aria-hidden') === 'true') return
+  const trigger = layerDrawer.querySelector<HTMLButtonElement>(styleTrigger)
+  if (trigger?.getClientRects().length) trigger.focus()
+  else $('choose-feature-file').focus()
+})
+function openLayerStyle(trigger: string, options: Omit<LayerStyleOptions, 'mode'>) {
+  if (layerStyle.open) return
+  styleTrigger = trigger
+  mountBusinessLayerPanel($('layer-style-panel'), { mode: 'style', ...options })
+  layerStyle.showModal()
+}
+function openSessionLayerStyle(id: string) {
+  openLayerStyle(`[data-layer-id="${CSS.escape(id)}"] .layer-style-action`, {
+    read: async () => {
+      const layers = await execute('list_layers', {}) as MapLayerSummary[]
+      const layer = layers.find(item => item.id === id)
+      if (!layer) throw new Error('图层已移除')
+      if (layer.type !== 'raster') return layer
+      const catalog = await execute('list_business_sources', {}) as Array<{id: string}>
+      return catalog.some(source => source.id === layer.sourceId)
+        ? layer
+        : { ...layer, notice: '此图源当前不可用，暂不加载影像。' }
+    },
+    setOpacity: opacity => executeLayerControl('set_layer_opacity', { id, opacity }),
+    setFieldStyle: fieldStyle => executeLayerControl('set_layer_field_style', { id, fieldStyle }),
+  })
+}
 function reportFailure(error: unknown) { showToast(editingMessage(error)) }
 const defaultTree=mountDefaultTree($('default-layer-tree'),adapter.defaultLayers,
   JSON.stringify([runtimeOrigin,sessionId]),revision=>{
     if(socket?.readyState===OPEN_SOCKET_STATE) socket.send(JSON.stringify({type:'default_layers_read',revision}))
+  }, (id, appearance) => {
+    openLayerStyle(`[data-default-layer-id="${CSS.escape(id)}"] .layer-style-action`, {
+      read: () => ({ ...appearance.read(), type: 'default' }),
+      setOpacity: appearance.setOpacity,
+      resetAppearance: appearance.reset,
+    })
   })
 
 function showToast(message: string): void {
@@ -528,12 +575,13 @@ async function renderLayers(): Promise<void> {
     const name = document.createElement('span')
     name.className = 'layer-name'
     name.textContent = layer.name
+    name.title = layer.name
     const count = document.createElement('span')
     count.className = 'layer-count'
     count.textContent = String(layer.featureCount)
     const download = document.createElement('button')
     download.type = 'button'
-    download.className = 'layer-download'
+    download.className = 'ui-btn layer-row-action'
     download.textContent = '导出'
     download.title = '下载 GeoJSON'
     download.setAttribute('aria-label', '导出 ' + layer.name + ' 为 GeoJSON')
@@ -562,14 +610,22 @@ async function renderLayers(): Promise<void> {
       row.append(note)
       if(layer.viewport?.state==='error'){
         const retry=document.createElement('button');retry.type='button';retry.textContent='重试'
+        retry.className='ui-btn layer-row-action'
         retry.onclick=()=>adapter.refreshViewport(layer.id);actions.append(retry)
       }
     }else if(layer.type!=='raster'){
-      const table=document.createElement('button');table.type='button';table.className='layer-download';table.textContent='属性'
+      const table=document.createElement('button');table.type='button';table.className='ui-btn layer-row-action';table.textContent='属性'
       table.setAttribute('aria-label','属性表 '+layer.name);table.onclick=()=>workflow.open(layer.id)
       actions.append(table,download)
     }
-    actions.append(remove)
+    const style = document.createElement('button')
+    style.type = 'button'
+    style.className = 'ui-btn layer-row-action layer-style-action'
+    style.textContent = '样式'
+    style.setAttribute('aria-label', '样式 ' + layer.name)
+    style.setAttribute('aria-haspopup', 'dialog')
+    style.onclick = () => openSessionLayerStyle(layer.id)
+    actions.append(style, remove)
     row.append(actions)
     return row
   }).reverse())

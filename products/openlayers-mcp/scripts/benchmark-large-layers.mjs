@@ -74,25 +74,30 @@ async function waitPaint(point,overview=false){
 const pan=(p,z=12)=>rpc('set_view',{longitude:p.x,latitude:p.y,zoom:z,durationMs:0})
 async function previewUI(catalog){
   await browser('click','#layer-toggle');await browser('wait','--fn','document.querySelector("#layer-toggle").getAttribute("aria-expanded") === "true"')
-  await browser('click','#business-layer-panel summary');await browser('wait','[data-action=preview-source]')
-  const sel='[data-role=approved-source]'
+  await browser('click','#choose-feature-file')
+  await browser('select','#layer-import[open] #layer-import-source','catalog')
+  const panel='#layer-import-catalog'
+  const sel=panel+' [data-role=approved-source]',test=panel+' [data-action=preview-source]'
+  const previewOutput=panel+' .source-preview'
+  await browser('wait',test)
   async function preview(id,expected){
     await until(async()=>(await browser('get','count',sel+' option[value="'+id+'"]'))==='1')
-    await browser('select',sel,id);await browser('click','[data-action=preview-source]')
-    await until(async()=>(await browser('get','text','.source-preview')).includes(expected))
+    await browser('select',sel,id);await browser('click',test)
+    await until(async()=>(await browser('get','text',previewOutput)).includes(expected))
   }
-  await preview('raster','256 × 256');assert.equal(await browser('eval','document.querySelector(".source-preview img").naturalWidth'),'256')
+  await preview('raster','256 × 256');assert.equal(await evaluate(selector=>document.querySelector(selector).naturalWidth,previewOutput+' img'),'256')
   await preview('wfs','条样本')
   assert.ok(!((await rpc('list_layers',{})).result??[]).length,'preview is read-only')
   const before=snap();assert.equal(traffic.filter(t=>t.path==='/wfs').at(-1)?.count,3)
   await writeFile(join(dist,'business-layers.json'),JSON.stringify([{...catalog[0],url:'/invalid?token=do-not-use'}]))
-  const clickReload=()=>evaluate(()=>[...document.querySelectorAll('#business-layer-panel button')].find(b=>b.textContent==='刷新图源与图层').click())
-  await clickReload();await until(async()=>(await browser('get','text','#business-layer-panel')).includes('目录'))
-  await until(async()=>(await browser('eval','document.querySelector("[data-action=preview-source]").disabled'))==='true')
+  const clickReload=()=>browser('find','role','button','click','--name','刷新图源')
+  const previewDisabled=()=>evaluate(selector=>document.querySelector(selector).disabled,test)
+  await clickReload();await until(async()=>(await browser('get','text',panel)).includes('目录'))
+  await until(async()=>(await previewDisabled())==='true')
   assert.deepEqual(snap(),before,'invalid catalog triggered provider traffic')
   await writeFile(join(dist,'business-layers.json'),JSON.stringify(catalog));await clickReload()
-  await until(async()=>(await browser('eval','document.querySelector("[data-action=preview-source]").disabled'))==='false')
-  await browser('click','#business-layer-panel summary')
+  await until(async()=>(await previewDisabled())==='false')
+  await browser('click','#layer-import-close')
 }
 try{
   providerUrl=await listen(fixture);const free=createServer();origin=await listen(free);await new Promise(done=>free.close(done))

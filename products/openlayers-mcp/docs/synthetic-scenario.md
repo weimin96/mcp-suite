@@ -19,7 +19,7 @@ node products/openlayers-mcp/scripts/demo-synthetic-scenario.mjs
 
 ## 看清 WFS 与本地副本的区别
 
-演示起初加载的是四份完整的本地 GeoJSON。单独添加只读对照层：打开 **业务图源与图层样式**，选择「模拟需求点（只读 WFS）」并添加；也可不用点界面，直接调用 `add_business_layer({"sourceId":"residents-live","id":"residents-live"})` 指定稳定图层 ID。**两种方式选一种即可**；若通过界面添加，以下 WFS 调用的 `layerId` 要换为 `list_layers` 返回的实际 ID。
+演示起初加载的是四份完整的本地 GeoJSON。单独添加只读对照层：点击图层树标题处的「添加图层」，在弹窗的「来源」中选择「已配置图源」，选中「模拟需求点（只读 WFS）」后点击「添加图层」；也可不用点界面，直接调用 `add_business_layer({"sourceId":"residents-live","id":"residents-live"})` 指定稳定图层 ID。**两种方式选一种即可**；若通过界面添加，以下 WFS 调用的 `layerId` 要换为 `list_layers` 返回的实际 ID。
 
 - `query_viewport_features({"layerId":"residents-live","fields":["sourceId","demand"],"limit":10})`：当前场景视口应看到 4 点；换了视口，数量可能不同。它是模拟的 WFS 2.0 GetFeature 服务，不是真实 GeoServer。这里不能编辑、对全库统计或把当前可见记录当作全量数据。
 - `get_feature({"layerId":"residents-live","featureId":7})` 对应需求 1；传字符串 `"7"` 对应需求 2，是两个不同点。本地文件刻意把后者的 ID 映射为 `"R-7"`，保留 `properties.sourceId:"7"`；数字 7 保持原样。本地 OpenLayers 导入器会显式拒绝字符串表示相同的 ID，不会静默丢行。[manifest](../test-fixtures/synthetic-scenario/manifest.json) 记录了这个可逆映射。
