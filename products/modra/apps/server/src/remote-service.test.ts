@@ -196,3 +196,41 @@ test('Worker commits no geometry during exact STEP export and resolves the Modra
       {name:'ConflictError'});
   }finally{await pool.close();}
 });
+
+test('persisted rotated primitive recipe survives a worker restart without separate state',{
+  skip:existsSync(cadExecutable())?false:'OCCT 8.0.2 CLI binary unavailable'
+},async t=>{
+  const root=join(rootFor(t),'projects');
+  const space=crypto.randomUUID();
+  let pool=createRemoteService({projectRoot:root});
+  try{
+    const owner=pool.forSpace(space);
+    const project=await owner.create('rotated exact box');
+    const {id:objectId,params}=project.objects[0];
+    const saved=await owner.commit(project.id,1,'web',{commands:[{
+      op:'update',id:objectId,
+      patch:{position:[10,20,30],scale:[1,2,3],rotation:[15,25,10],
+        params:{...params,width:30,height:50}}
+    }]});
+    const selection={format:'step',objectId} as const;
+    const first=await owner.projectArtifact(project.id,selection,undefined,true);
+    assert.ok(first.buffer);
+    const firstBytes=Buffer.from(first.buffer);
+    assert.match(firstBytes.toString(),/^ISO-10303-21;/);
+    assert.equal(first.revision,saved.revision);
+    assert.equal((await owner.get(project.id)).revision,saved.revision);
+
+    // Reopen the same project directory with a fresh worker. The export must
+    // rebuild the bounded recipe from the persisted snapshot, not from memory.
+    await pool.close();
+    pool=createRemoteService({projectRoot:root});
+    const reopened=pool.forSpace(space);
+    const second=await reopened.projectArtifact(project.id,selection,undefined,true);
+    assert.ok(second.buffer);
+    if(first.format!=='step'||second.format!=='step')throw new Error('expected STEP artifacts');
+    assert.deepEqual(second.inspection,first.inspection);
+    assert.equal(Buffer.compare(Buffer.from(second.buffer),firstBytes),0);
+    assert.equal(second.digest,first.digest);
+    assert.equal(second.revision,saved.revision);
+  }finally{await pool.close();}
+});

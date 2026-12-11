@@ -26,6 +26,11 @@ const command=z.discriminatedUnion('op',[
   z.strictObject({op:z.literal('boolean'),...outputId,operation:z.enum(['union','subtract','intersect']),target:id,tools:uniqueList(id)}),
   z.strictObject({op:z.literal('fillet'),...outputId,source:id,edges,radius:dimension}),
   z.strictObject({op:z.literal('chamfer'),...outputId,source:id,edges,distance:dimension}),
+  z.strictObject({op:z.literal('distance'),a:id,b:id}),
+  z.strictObject({op:z.literal('translate'),...outputId,source:id,offset:point}),
+  z.strictObject({op:z.literal('rotate'),...outputId,source:id,origin:point,
+    axis:point.refine(axis=>axis.some(component=>component!==0)),angle_radians:coordinate}),
+  z.strictObject({op:z.literal('scale'),...outputId,source:id,center:point,factor:dimension}),
   z.strictObject({op:z.literal('import_step'),id}),
   z.strictObject({op:z.literal('inspect'),id}),
   z.strictObject({op:z.literal('topology'),id})
@@ -150,7 +155,7 @@ export function inspectCad(input:CadCommands,stepBase64?:string,selection?:CadSe
   }finally{if(directory)rmSync(directory,{recursive:true,force:true});}
 }
 
-function exactPrimitive(commands:CadCommands,object:ModelObject){
+function exactUnrotatedPrimitive(commands:CadCommands,object:ModelObject){
   const id='shape'+commands.length;
   const add=(command:CadCommands[number])=>{
     if(commands.length>=61)throw new Error('精确 STEP 特征超出 CAD 命令上限');
@@ -159,8 +164,8 @@ function exactPrimitive(commands:CadCommands,object:ModelObject){
   const {kind,params}=object;
   const [x,y,z]=object.position;
   const [sx,sy,sz]=object.scale;
-  if(object.rotation.some(angle=>angle!==0)||object.scale.some(scale=>scale<=0))
-    throw new Error('精确 STEP 仅支持无旋转、各轴正缩放的对象');
+  if(object.scale.some(scale=>scale<=0))
+    throw new Error('精确 STEP 仅支持各轴正缩放的对象');
   if(sourceFeaturesOf(object).length)throw new Error('精确 STEP 不支持依赖其他几何源的对象');
   const center:Vec3=[x,-z,y];
   if(kind==='box'){
@@ -188,6 +193,23 @@ function exactPrimitive(commands:CadCommands,object:ModelObject){
   add({op:'cylinder',id:bore,radius:innerRadius,height,origin});
   add({op:'boolean',id:tube,operation:'subtract',target:id,tools:[bore]});
   return tube;
+}
+
+function exactPrimitive(commands:CadCommands,object:ModelObject){
+  let source=exactUnrotatedPrimitive(commands,object);
+  const [x,y,z]=object.position;
+  const origin:Vec3=[x,-z,y];
+  // The Rust model kernel applies local scale, then X, Y, Z rotations.
+  // Mapping (x, y, z) to (x, -z, y) sends those axes to +X, +Z, -Y.
+  const axes:Vec3[]=[[1,0,0],[0,0,1],[0,-1,0]];
+  for(const [index,angle] of object.rotation.entries()){
+    const degrees=angle%360;
+    if(degrees===0)continue;
+    const id='shape'+commands.length;
+    commands.push({op:'rotate',id,source,origin,axis:axes[index]!,angle_radians:degrees*Math.PI/180});
+    source=id;
+  }
+  return source;
 }
 
 function exactObjectCommands(project:Project,object:ModelObject){

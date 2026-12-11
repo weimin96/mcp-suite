@@ -162,10 +162,29 @@ test('native OCCT inspects explicit solids and exports a transformed revision-bo
   assert.match(step.toString(),/MANIFOLD_SOLID_BREP/);
   assert.equal((await get(artifact.downloadPath,other)).status,404);
   assert.equal((await post(path+'/commit',{baseRevision:2,commands:[
-    {op:'update',id:objectId,patch:{rotation:[0,10,0]}}
+    {op:'update',id:objectId,patch:{rotation:[15,25,10]}}
   ]})).status,200);
   assert.equal((await get(artifact.downloadPath)).status,409);
-  assert.equal((await call('model_export_step',{objectId})).isError,true);
+  const rotated=await tool('model_export_step',{objectId});
+  assert.equal(rotated.revision,3);
+  assert.equal(rotated.inspection.valid,true);
+  close(rotated.inspection.volume,384000);
+  // The persisted rotation is applied around the saved world position. Compare
+  // the exact STEP bounds with the Rust mesh bounds mapped from Y-up to Z-up.
+  const meshResponse=await get(path+'/mesh?revision='+rotated.revision);
+  assert.equal(meshResponse.status,200);
+  const mesh=await meshResponse.json() as {bounds:{min:number[];max:number[]}};
+  const expected={min:[mesh.bounds.min[0],-mesh.bounds.max[2],mesh.bounds.min[1]],
+    max:[mesh.bounds.max[0],-mesh.bounds.min[2],mesh.bounds.max[1]]};
+  for(const side of ['min','max'] as const)
+    rotated.inspection.bounds[side].forEach((value:number,index:number)=>
+      assert.ok(Math.abs(value-expected[side][index]!)<1e-4,`${side}[${index}]`));
+  const rotatedDownload=await get(rotated.downloadPath);
+  assert.equal(rotatedDownload.status,200);
+  const rotatedStep=Buffer.from(await rotatedDownload.arrayBuffer());
+  assert.equal(rotatedStep.length,rotated.byteLength);
+  assert.match(rotatedStep.toString(),/^ISO-10303-21;/);
+  assert.match(rotatedStep.toString(),/MANIFOLD_SOLID_BREP/);
   const tube=createObject('tube','Tube');
   assert.equal((await post(path+'/commit',{baseRevision:3,commands:[{op:'add',object:tube}]})).status,200);
   const tubeArtifact=await tool('model_export_step',{objectId:tube.id});
@@ -188,6 +207,61 @@ test('native OCCT inspects explicit solids and exports a transformed revision-bo
 
 });
 
+test('native OCCT measures distance and applies exact transforms without mutating the source',{
+  timeout:30000,skip:existsSync(cadBin)?false:'OCCT 8.0.2 CLI binary unavailable'
+},async t=>{
+  const {tool,call}=await fixture(t,{MODRA_CAD_KERNEL_BIN:cadBin});
+  const inspected=await tool('model_cad_inspect',{commands:[
+    {op:'box',id:'a',size:[10,20,30],origin:[0,0,0]},
+    {op:'box',id:'b',size:[10,20,30],origin:[25,0,0]},
+    {op:'distance',a:'a',b:'b'},
+    {op:'translate',id:'moved',source:'a',offset:[100,0,0]},
+    {op:'inspect',id:'moved'},
+    {op:'rotate',id:'rotated',source:'a',origin:[0,0,0],axis:[0,1,0],angle_radians:Math.PI/2},
+    {op:'inspect',id:'rotated'},
+    {op:'scale',id:'scaled',source:'a',center:[0,0,0],factor:2},
+    {op:'inspect',id:'scaled'},
+    {op:'inspect',id:'a'}
+  ]});
+  const results=inspected.results as any[];
+  close(results[2].distance,15);
+  close(results[2].on_a[0],10);
+  close(results[2].on_b[0],25);
+  const assertBounds=(actual:typeof results[0],min:number[],max:number[])=>{
+    actual.bounds.min.forEach((value:number,index:number)=>close(value,min[index]!));
+    actual.bounds.max.forEach((value:number,index:number)=>close(value,max[index]!));
+  };
+  assertBounds(results[4],[100,0,0],[110,20,30]);
+  close(results[4].volume,6000);
+  close(results[4].center_of_mass[0],105);
+  assertBounds(results[6],[0,0,-10],[30,20,0]);
+  close(results[6].volume,6000);
+  close(results[6].center_of_mass[2],-5);
+  assertBounds(results[8],[0,0,0],[20,40,60]);
+  close(results[8].volume,48000);
+  close(results[8].center_of_mass[0],10);
+  assertBounds(results[9],[0,0,0],[10,20,30]);
+  close(results[9].volume,6000);
+  for(const origin of [[10,0,0],[5,0,0]] as const){
+    const contact=await tool('model_cad_inspect',{commands:[
+      {op:'box',id:'a',size:[10,10,10],origin:[0,0,0]},
+      {op:'box',id:'b',size:[10,10,10],origin},
+      {op:'distance',a:'a',b:'b'}
+    ]});
+    close((contact.results as any[])[2].distance,0);
+  }
+  const invalidAxis=await call('model_cad_inspect',{commands:[
+    {op:'box',id:'x',size:[1,1,1],origin:[0,0,0]},
+    {op:'rotate',id:'r',source:'x',origin:[0,0,0],axis:[0,0,0],angle_radians:1}
+  ]});
+  assert.equal(invalidAxis.isError,true);
+  const invalidFactor=await call('model_cad_inspect',{commands:[
+    {op:'box',id:'x',size:[1,1,1],origin:[0,0,0]},
+    {op:'scale',id:'s',source:'x',center:[0,0,0],factor:0}
+  ]});
+  assert.equal(invalidFactor.isError,true);
+});
+
 const close=(actual:number,expected:number)=>assert.ok(Math.abs(actual-expected)<1e-6*Math.max(1,expected),
   `expected ${expected}, got ${actual}`);
 
@@ -203,6 +277,7 @@ test('OCCT exports all exact primitives and inspects imported STEP and assembly 
     const object=createObject(kind,kind);
     object.params.topRadius=5;
     object.position=[13,17,19];
+    object.rotation=[15,25,10];
     object.scale=[...scale];
     const project={id:'test',name:'test',revision:1,unit:'mm' as const,objects:[object],createdAt:'',updatedAt:''};
     const artifact=exportCadObject(project,object);

@@ -58,6 +58,7 @@ bash products/modra/scripts/build-cad-kernel.sh test
 - `axis` is a nonzero three-component direction with each component in `[-1000000, 1000000]`. The kernel adapter normalizes it. Rotation follows the right-hand rule around the axis through `origin`. The signed angle is in radians, in `[-1000000, 1000000]`.
 - `factor` is a dimensionless uniform scale in `(0, 1000000]`, applied about `center`. The bounds above apply to individual inputs.
 - Each transform creates a new shape and preserves the source. Results can be used by later commands, including `inspect`, `topology`, and `export_step`. Topology IDs are assigned from the transformed shape under its new feature ID. Transform results contain only the new shape ID.
+- Exact STEP export of a saved primitive compiles its local positive scale and nonzero X/Y/Z rotations into this bounded command recipe. Rotations use the saved object position as `origin`; the full recipe remains bound to the project revision, is rebuilt from the persisted snapshot, and stays within the 64-command batch and 256 KiB input limits described below. No separate CAD session or unversioned shape store is retained.
 
 ## Worker 调用边界
 
