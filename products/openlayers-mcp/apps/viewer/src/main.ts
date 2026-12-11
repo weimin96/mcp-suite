@@ -11,7 +11,7 @@ import { localId, SessionChannel } from './session-channel'
 import { featurePatchFor } from './feature-patch'
 import { mountViewerChrome } from './viewer-chrome'
 import { OpenLayersMapAdapter } from '@openlayers-mcp/openlayers-adapter'
-import type { MapInteractionMode, MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
+import type { MapViewerEvent } from '@openlayers-mcp/openlayers-adapter'
 import { isMapToolName, mapToolWrites, type LayerMetadataPatch, type MapLayerSummary, type MapToolName } from '@openlayers-mcp/contracts'
 import { shouldReconnectViewer, VIEWER_REPLACED_CLOSE_CODE } from '@mcp-suite/map-connection/browser'
 
@@ -52,10 +52,7 @@ const chrome = mountViewerChrome({
   toolbarHost: $('viewer-toolbar-host'),
   drawerHost: $('viewer-tool-drawer-host'),
   handlers: {
-    onModeChange: mode => {
-      adapter.setInteractionMode(mode)
-      modeStatus.textContent = modeLabels[mode]
-    },
+    onModeChange: mode => adapter.setInteractionMode(mode),
     onSnapChange: enabled => adapter.setVertexSnapping(enabled),
     onUndo: () => { void session.history('undo').catch(reportFailure) },
     onRedo: () => { void session.history('redo').catch(reportFailure) },
@@ -69,8 +66,6 @@ const connectionLabel = $('connection-label')
 const layerList = $('layer-list')
 const mapCenter = $('map-center')
 const mapZoom = $('map-zoom')
-const coordinateStatus = $('coordinate-status')
-const modeStatus = $('mode-status')
 const mapToast = $('map-toast')
 
 const layerFilter = $<HTMLInputElement>('layer-filter')
@@ -132,8 +127,6 @@ new MutationObserver(() => {
   filterFrame = requestAnimationFrame(() => { filterFrame = 0; applyLayerFilter() })
 }).observe(layerDrawer, {childList: true, subtree: true})
 
-$('runtime-status').textContent = `Runtime ${new URL(runtimeOrigin).host}`
-
 let socket: WebSocket | undefined
 // A host can wrap the WebSocket constructor without copying its static
 // constants. readyState itself always uses the standard wire value.
@@ -166,7 +159,6 @@ const session = new SessionChannel({
     inspector.close()
     adapter.restore(snapshot)
     chrome.setMode('none')
-    modeStatus.textContent = modeLabels.none
     if (editing && editor.open) {
       reload.hidden = false
       $('geometry-error').textContent = '地图已重新载入。请读取最新版本后再编辑。'
@@ -403,10 +395,6 @@ function handleMapEvent(event: MapViewerEvent): void {
       mapZoom.textContent = state.zoom.toFixed(1)
       if (event.type === 'map:state') void session.saveGesture().catch(reportFailure)
     }
-  }
-  if (event.type === 'map:pointer') {
-    const point = event.data as { longitude: number; latitude: number }
-    coordinateStatus.textContent = `经度 ${point.longitude.toFixed(6)} · 纬度 ${point.latitude.toFixed(6)}`
   }
   if(event.type==='feature:vertices') {
     void execute('replace_feature_geometry',event.data as Record<string,unknown>).then(()=>showToast('已保存顶点修改')).catch(reportFailure)
@@ -750,24 +738,10 @@ $('geometry-form').addEventListener('submit', async event => {
   }
 })
 
-const modeLabels: Record<MapInteractionMode, string> = {
-  none: '浏览模式',
-  select: '点选模式',
-  'box-select': '框选模式',
-  'edit-geometry': '编辑几何：点选要修改的要素',
-  vertices:'顶点编辑：先点选要素',
-  'draw-point': '画点模式',
-  'draw-line': '画线模式',
-  'draw-polygon': '画面模式',
-  'measure-distance': '测距模式',
-  'measure-area': '测面模式',
-}
-
 function resetView(): void {
   void execute('set_view', { longitude: 114.0579, latitude: 22.5431, zoom: 10, durationMs: 350 }).catch(reportFailure)
   chrome.setMode('none')
   adapter.setInteractionMode('none')
-  modeStatus.textContent = modeLabels.none
 }
 
 $('zoom-in').addEventListener('click', () => {
