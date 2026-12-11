@@ -1,5 +1,22 @@
 use std::fmt;
 
+use crate::CadError;
+
+/// Maximum number of vertices accepted in one tessellation result.
+pub const MAX_MESH_VERTICES: usize = 32_768;
+/// Maximum number of triangles accepted in one tessellation result.
+pub const MAX_MESH_TRIANGLES: usize = 65_536;
+/// Smallest accepted absolute chordal deflection, in millimeters.
+pub const MIN_LINEAR_DEFLECTION: f64 = 0.001;
+/// Largest accepted absolute chordal deflection, in millimeters.
+pub const MAX_LINEAR_DEFLECTION: f64 = 1_000_000.0;
+/// Smallest accepted angular deflection, in radians.
+pub const MIN_ANGULAR_DEFLECTION: f64 = 0.02;
+/// Largest accepted angular deflection, in radians.
+pub const MAX_ANGULAR_DEFLECTION: f64 = std::f64::consts::PI;
+/// Maximum bounding-box divisions allowed by the linear deflection budget.
+pub const MAX_TESSELLATION_DIVISIONS: f64 = 6_144.0;
+
 /// Boolean operation applied to exact B-rep shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,8 +209,45 @@ pub struct CadTopologySnapshot {
     pub vertices: Vec<CadVertex>,
 }
 
+/// Tessellation tolerances in native model units: millimeters and radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CadTessellationOptions {
+    pub linear_deflection: f64,
+    pub angular_deflection: f64,
+}
+
+impl CadTessellationOptions {
+    pub const fn new(linear_deflection: f64, angular_deflection: f64) -> Self {
+        Self {
+            linear_deflection,
+            angular_deflection,
+        }
+    }
+
+    /// Rejects non-finite tolerances and values outside the bounded ranges.
+    pub fn validate(self) -> Result<(), CadError> {
+        if !self.linear_deflection.is_finite()
+            || !(MIN_LINEAR_DEFLECTION..=MAX_LINEAR_DEFLECTION).contains(&self.linear_deflection)
+        {
+            return Err(CadError::InvalidInput(format!(
+                "linear deflection must be finite and in [{MIN_LINEAR_DEFLECTION}, {MAX_LINEAR_DEFLECTION}] mm, got {}",
+                self.linear_deflection
+            )));
+        }
+        if !self.angular_deflection.is_finite()
+            || !(MIN_ANGULAR_DEFLECTION..=MAX_ANGULAR_DEFLECTION).contains(&self.angular_deflection)
+        {
+            return Err(CadError::InvalidInput(format!(
+                "angular deflection must be finite and in [{MIN_ANGULAR_DEFLECTION}, {MAX_ANGULAR_DEFLECTION}] radians, got {}",
+                self.angular_deflection
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Plain indexed triangles detached from the native kernel.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct CadMesh {
     pub positions: Vec<[f64; 3]>,
     pub normals: Vec<[f64; 3]>,
@@ -201,6 +255,62 @@ pub struct CadMesh {
 }
 
 impl CadMesh {
+    /// Checks parallel buffers, complete triangles, finite values, index bounds and caps.
+    pub fn validate(&self) -> Result<(), CadError> {
+        if self.positions.len() > MAX_MESH_VERTICES {
+            return Err(CadError::LimitExceeded(format!(
+                "mesh has {} vertices; the maximum is {MAX_MESH_VERTICES}",
+                self.positions.len()
+            )));
+        }
+        if self.normals.len() != self.positions.len() {
+            return Err(CadError::InvalidInput(format!(
+                "mesh has {} normals for {} positions",
+                self.normals.len(),
+                self.positions.len()
+            )));
+        }
+        if self.indices.len() % 3 != 0 {
+            return Err(CadError::InvalidInput(format!(
+                "mesh has {} indices; a triangle mesh needs a multiple of three",
+                self.indices.len()
+            )));
+        }
+        if self.triangle_count() > MAX_MESH_TRIANGLES {
+            return Err(CadError::LimitExceeded(format!(
+                "mesh has {} triangles; the maximum is {MAX_MESH_TRIANGLES}",
+                self.triangle_count()
+            )));
+        }
+        if self
+            .positions
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(CadError::InvalidInput(
+                "mesh positions must be finite".to_owned(),
+            ));
+        }
+        if self
+            .normals
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(CadError::InvalidInput(
+                "mesh normals must be finite".to_owned(),
+            ));
+        }
+        let vertex_count = self.positions.len() as u32;
+        if let Some(index) = self.indices.iter().find(|index| **index >= vertex_count) {
+            return Err(CadError::InvalidInput(format!(
+                "mesh index {index} is outside 0..{vertex_count}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Number of triangles in the mesh.
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
@@ -224,4 +334,12 @@ impl CadMesh {
             })
             .sum()
     }
+}
+
+/// A validated mesh paired with the exact shape ID it was tessellated from.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct CadTessellation {
+    pub id: String,
+    #[serde(flatten)]
+    pub mesh: CadMesh,
 }

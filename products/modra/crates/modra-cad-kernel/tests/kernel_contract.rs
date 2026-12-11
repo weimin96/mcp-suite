@@ -1,8 +1,8 @@
 use std::{collections::HashSet, f64::consts::PI};
 
 use modra_cad_kernel::{
-    BooleanOperation, CadError, CadSession, CadShapeKind, CadTopologySnapshot, TopologyId,
-    TopologyRelation,
+    BooleanOperation, CadError, CadMesh, CadSession, CadShapeKind, CadTessellationOptions,
+    CadTopologySnapshot, TopologyId, TopologyRelation, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES,
 };
 
 fn assert_unique_output_ids(topology: &CadTopologySnapshot) -> HashSet<&TopologyId> {
@@ -308,4 +308,154 @@ fn transforms_reject_nonfinite_inputs_without_inserting_a_shape() {
     }
     assert!(!session.contains("bad"));
     assert_eq!(session.inspect("source").unwrap(), before);
+}
+
+fn triangle_mesh() -> CadMesh {
+    CadMesh {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        normals: vec![[0.0, 0.0, 1.0]; 3],
+        indices: vec![0, 1, 2],
+    }
+}
+
+#[test]
+fn tessellation_options_reject_non_finite_and_out_of_range_values() {
+    for (linear, angular) in [
+        (0.0, 0.1),
+        (-1.0, 0.1),
+        (f64::NAN, 0.1),
+        (f64::INFINITY, 0.1),
+        (1.0, 0.0),
+        (1.0, -0.1),
+        (1.0, f64::NAN),
+        (1.0, f64::INFINITY),
+        (1.0, 4.0),
+    ] {
+        let options = CadTessellationOptions::new(linear, angular);
+        assert!(
+            matches!(options.validate(), Err(CadError::InvalidInput(_))),
+            "({linear}, {angular}) was accepted"
+        );
+    }
+    assert!(CadTessellationOptions::new(0.5, 0.5).validate().is_ok());
+}
+
+#[test]
+fn mesh_validation_rejects_bad_buffers_indices_and_caps() {
+    assert!(triangle_mesh().validate().is_ok());
+
+    let mut mesh = triangle_mesh();
+    mesh.indices[2] = 3;
+    assert!(matches!(mesh.validate(), Err(CadError::InvalidInput(_))));
+
+    let mut mesh = triangle_mesh();
+    mesh.indices.pop();
+    assert!(matches!(mesh.validate(), Err(CadError::InvalidInput(_))));
+
+    let mut mesh = triangle_mesh();
+    mesh.normals.pop();
+    assert!(matches!(mesh.validate(), Err(CadError::InvalidInput(_))));
+
+    let mut mesh = triangle_mesh();
+    mesh.positions[0][0] = f64::NAN;
+    assert!(matches!(mesh.validate(), Err(CadError::InvalidInput(_))));
+
+    let mut mesh = triangle_mesh();
+    mesh.normals[0][1] = f64::INFINITY;
+    assert!(matches!(mesh.validate(), Err(CadError::InvalidInput(_))));
+
+    let vertices = MAX_MESH_VERTICES + 1;
+    let mesh = CadMesh {
+        positions: vec![[0.0; 3]; vertices],
+        normals: vec![[0.0, 0.0, 1.0]; vertices],
+        indices: Vec::new(),
+    };
+    assert!(matches!(mesh.validate(), Err(CadError::LimitExceeded(_))));
+
+    let mut mesh = triangle_mesh();
+    mesh.indices = vec![0; (MAX_MESH_TRIANGLES + 1) * 3];
+    assert!(matches!(mesh.validate(), Err(CadError::LimitExceeded(_))));
+}
+
+#[test]
+fn tessellation_uses_native_coordinates_and_both_tolerances() {
+    let mut session = CadSession::new().unwrap();
+    session
+        .create_box("block", [2.0, 3.0, 4.0], [10.0, -2.0, 1.0])
+        .unwrap();
+    let block = session
+        .tessellate("block", CadTessellationOptions::new(0.2, 0.2))
+        .unwrap();
+    assert_eq!(block.id, "block");
+    assert_eq!(block.mesh.triangle_count(), 12);
+    assert!(block
+        .mesh
+        .positions
+        .iter()
+        .flatten()
+        .all(|value| value.is_finite()));
+    let min = block
+        .mesh
+        .positions
+        .iter()
+        .fold([f64::INFINITY; 3], |min, point| {
+            [
+                min[0].min(point[0]),
+                min[1].min(point[1]),
+                min[2].min(point[2]),
+            ]
+        });
+    let max = block
+        .mesh
+        .positions
+        .iter()
+        .fold([f64::NEG_INFINITY; 3], |max, point| {
+            [
+                max[0].max(point[0]),
+                max[1].max(point[1]),
+                max[2].max(point[2]),
+            ]
+        });
+    assert_eq!(min, [10.0, -2.0, 1.0]);
+    assert_eq!(max, [12.0, 1.0, 5.0]);
+    close(block.mesh.signed_volume(), 24.0, 1e-7);
+
+    session.create_sphere("ball", 2.0, [0.0; 3]).unwrap();
+    let coarse = session
+        .tessellate("ball", CadTessellationOptions::new(0.2, 0.5))
+        .unwrap();
+    let fine = session
+        .tessellate("ball", CadTessellationOptions::new(0.2, 0.05))
+        .unwrap();
+    assert!(
+        fine.mesh.triangle_count() > coarse.mesh.triangle_count(),
+        "angular deflection did not refine the mesh: {} vs {}",
+        fine.mesh.triangle_count(),
+        coarse.mesh.triangle_count()
+    );
+}
+
+#[test]
+fn session_tessellation_rejects_unsafe_tolerances_and_missing_shapes() {
+    let mut session = CadSession::new().unwrap();
+    session
+        .create_box("block", [20.0, 20.0, 4.0], [0.0; 3])
+        .unwrap();
+    for options in [
+        CadTessellationOptions::new(0.001, 0.1),
+        CadTessellationOptions::new(0.0, 0.1),
+        CadTessellationOptions::new(0.1, 0.001),
+    ] {
+        assert!(
+            matches!(
+                session.tessellate("block", options),
+                Err(CadError::InvalidInput(_))
+            ),
+            "{options:?} was accepted"
+        );
+    }
+    assert!(matches!(
+        session.tessellate("missing", CadTessellationOptions::new(0.5, 0.5)),
+        Err(CadError::ShapeNotFound(_))
+    ));
 }

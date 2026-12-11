@@ -11,7 +11,7 @@ measurements, plain triangle buffers and STEP bytes.
 - Per-edge constant-radius fillet and equal-distance chamfer.
 - Face/edge/vertex inspection with feature-scoped topology IDs.
 - Topology history propagation for Boolean and blend operations.
-- Exact measurements, tessellation and STEP import/export.
+- Exact measurements, bounded linear/angular tessellation and STEP import/export.
 
 This is an opt-in Rust library. Modra project evaluation, the Web workbench and MCP
 continue to use the existing Rust mesh kernel, which is the kernel included in the

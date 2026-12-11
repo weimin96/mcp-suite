@@ -18,6 +18,8 @@ pub use error::CadError;
 pub use session::CadSession;
 pub use types::{
     BooleanOperation, CadBounds, CadCurveKind, CadDistance, CadEdge, CadFace, CadInspection,
-    CadKernelInfo, CadMesh, CadShapeKind, CadSurfaceKind, CadTopologyCounts, CadTopologySnapshot,
-    CadVertex, TopologyChange, TopologyId, TopologyKind, TopologyRelation,
+    CadKernelInfo, CadMesh, CadShapeKind, CadSurfaceKind, CadTessellation, CadTessellationOptions,
+    CadTopologyCounts, CadTopologySnapshot, CadVertex, TopologyChange, TopologyId, TopologyKind,
+    TopologyRelation, MAX_ANGULAR_DEFLECTION, MAX_LINEAR_DEFLECTION, MAX_MESH_TRIANGLES,
+    MAX_MESH_VERTICES, MAX_TESSELLATION_DIVISIONS, MIN_ANGULAR_DEFLECTION, MIN_LINEAR_DEFLECTION,
 };

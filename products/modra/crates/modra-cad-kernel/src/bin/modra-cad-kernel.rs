@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use modra_cad_kernel::{
     BooleanOperation, CadDistance, CadError, CadInspection, CadKernelInfo, CadSession,
-    CadTopologySnapshot, TopologyChange, TopologyId,
+    CadTessellation, CadTessellationOptions, CadTopologySnapshot, TopologyChange, TopologyId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
@@ -109,6 +109,11 @@ enum Command {
     Topology {
         id: String,
     },
+    Tessellate {
+        id: String,
+        linear_deflection: f64,
+        angular_deflection: f64,
+    },
     ImportStep {
         id: String,
     },
@@ -134,6 +139,7 @@ enum CommandResult {
     Info(CadKernelInfo),
     Inspection(CadInspection),
     Topology(CadTopologySnapshot),
+    Tessellation(CadTessellation),
 }
 
 struct ResponseBuffer(Vec<u8>);
@@ -193,6 +199,7 @@ impl From<CadError> for Error {
     fn from(error: CadError) -> Self {
         let code = match error {
             CadError::InvalidInput(_) => "invalid_input",
+            CadError::LimitExceeded(_) => "limit_exceeded",
             CadError::ShapeNotFound(_) => "shape_not_found",
             CadError::ShapeAlreadyExists(_) => "shape_already_exists",
             CadError::TopologyNotFound { .. } => "topology_not_found",
@@ -513,6 +520,16 @@ fn evaluate(
         }
         Command::Inspect { id } => return Ok(CommandResult::Inspection(session.inspect(&id)?)),
         Command::Topology { id } => return Ok(CommandResult::Topology(session.topology(&id)?)),
+        Command::Tessellate {
+            id,
+            linear_deflection,
+            angular_deflection,
+        } => {
+            let options = CadTessellationOptions::new(linear_deflection, angular_deflection);
+            return Ok(CommandResult::Tessellation(
+                session.tessellate(&id, options)?,
+            ));
+        }
         Command::ImportStep { id } => {
             let path = paths
                 .step_in

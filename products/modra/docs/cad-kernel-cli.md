@@ -36,6 +36,7 @@ bash products/modra/scripts/build-cad-kernel.sh test
 | `scale` | `id`, `source`, `center`, `factor` | Object containing the new `id` |
 | `inspect` | `id` | `valid`、`kind`、`volume`、`area`、`center_of_mass`、`bounds`、`topology` 计数 |
 | `topology` | `id` | `faces`、`edges`、`vertices`，各条目含 `id` 和 `index`。面含 `area`、`center`、`surface_kind`，边含 `length`、`center`、`curve_kind`，顶点含 `point` |
+| `tessellate` | `id`、`linear_deflection`、`angular_deflection` | `id`、`positions`、`normals`、`indices`。只读取已有形状，不创建新形状 |
 | `import_step` | 新 `id` | `id`。读取启动参数 `--step-in FILE` 指定的文件 |
 | `export_step` | 已有 `id` | `byte_length`。须为末条命令，写入启动参数 `--step-out FILE` 指定的新文件 |
 
@@ -60,9 +61,37 @@ bash products/modra/scripts/build-cad-kernel.sh test
 - Each transform creates a new shape and preserves the source. Results can be used by later commands, including `inspect`, `topology`, and `export_step`. Topology IDs are assigned from the transformed shape under its new feature ID. Transform results contain only the new shape ID.
 - Exact STEP export of a saved primitive compiles its local positive scale and nonzero X/Y/Z rotations into this bounded command recipe. Rotations use the saved object position as `origin`; the full recipe remains bound to the project revision, is rebuilt from the persisted snapshot, and stays within the 64-command batch and 256 KiB input limits described below. No separate CAD session or unversioned shape store is retained.
 
+## 网格细分
+
+`tessellate` 使用 OCCT 实际三角化，同时应用绝对弦高 `linear_deflection` 和角度 `angular_deflection`。位置使用形状自身模型坐标系的毫米值，不施加平移、缩放或单位换算；形状 ID 原样返回。对同一形状再次细分不同的公差会重新三角化，不会复用先前公差下的网格。
+
+- `linear_deflection` 为毫米，须有限、位于 `[0.001, 1000000]`，且不得小于形状包围盒最长边除以 6144。过细的值会返回 `invalid_input`，避免在有限资源内生成不可控的网格。
+- `angular_deflection` 为弧度，须有限、位于 `[0.02, 3.141592653589793]`。两个公差都参与细分；任一不在范围内都返回 `invalid_input`。
+- 单个结果最多 32768 个顶点、65536 个三角形，超过返回 `limit_exceeded`。整个批次的 JSON 响应仍受 8 MiB 上限约束，多个合法的 `tessellate` 结果合计超限时同样返回 `limit_exceeded`，错误位置指向越界的那条命令。
+- `positions` 与 `normals` 等长，每个位置对应一个有限的三维法线；`indices` 是扁平的三元组，按从实体外部观察的逆时针方向排列，所有索引都小于 `positions` 长度。坐标和法线不得为 NaN 或无穷大，索引数量须为 3 的倍数。OCCT 按面三角化，锐边两侧会重复位置以分别携带法线。
+- 细分失败时直接返回错误，不使用包围盒网格、旧网格或其他近似结果替代。无三角化的形状返回 `kernel_failure`。
+
+请求示例：
+
+```json
+{"version":1,"commands":[{"op":"box","id":"plate","size":[2,3,4],"origin":[10,-2,1]},{"op":"tessellate","id":"plate","linear_deflection":0.2,"angular_deflection":0.2}]}
+```
+
+实际成功响应（stdout 末尾另有换行）：
+
+```json
+{"version":1,"ok":true,"results":[{"id":"plate"},{"id":"plate","positions":[[10.0,-2.0,1.0],[10.0,-2.0,5.0],[10.0,1.0,1.0],[10.0,1.0,5.0],[12.0,-2.0,1.0],[12.0,-2.0,5.0],[12.0,1.0,1.0],[12.0,1.0,5.0],[10.0,-2.0,1.0],[12.0,-2.0,1.0],[10.0,-2.0,5.0],[12.0,-2.0,5.0],[10.0,1.0,1.0],[12.0,1.0,1.0],[10.0,1.0,5.0],[12.0,1.0,5.0],[10.0,-2.0,1.0],[10.0,1.0,1.0],[12.0,-2.0,1.0],[12.0,1.0,1.0],[10.0,-2.0,5.0],[10.0,1.0,5.0],[12.0,-2.0,5.0],[12.0,1.0,5.0]],"normals":[[-1.0,-0.0,0.0],[-1.0,-0.0,0.0],[-1.0,-0.0,0.0],[-1.0,-0.0,0.0],[1.0,0.0,-0.0],[1.0,0.0,-0.0],[1.0,0.0,-0.0],[1.0,0.0,-0.0],[0.0,-1.0,-0.0],[0.0,-1.0,-0.0],[0.0,-1.0,-0.0],[0.0,-1.0,-0.0],[-0.0,1.0,0.0],[-0.0,1.0,0.0],[-0.0,1.0,0.0],[-0.0,1.0,0.0],[-0.0,-0.0,-1.0],[-0.0,-0.0,-1.0],[-0.0,-0.0,-1.0],[-0.0,-0.0,-1.0],[0.0,0.0,1.0],[0.0,0.0,1.0],[0.0,0.0,1.0],[0.0,0.0,1.0]],"indices":[1,2,0,1,3,2,5,4,6,5,6,7,11,8,9,11,10,8,15,13,12,15,12,14,19,16,17,19,18,16,23,21,20,23,20,22]}]}
+```
+
+失败响应沿用统一错误封装，例如：
+
+```json
+{"version":1,"ok":false,"error":{"code":"limit_exceeded","message":"CAD limit exceeded: mesh has 70000 triangles; the maximum is 65536","command_index":1}}
+```
+
 ## Worker 调用边界
 
 - Worker 可在一批中重放从基础形状到目标特征的命令。进程退出后该批形状随会话释放。
 - 单批支持 1–64 条命令。JSON 输入上限 256 KiB，JSON 响应上限 8 MiB，STEP 输入和输出各上限 32 MiB。OCCT 本身的运算时间和峰值内存仍随模型复杂度变化。调用方应设置进程超时及资源上限，并处理进程异常退出或无有效响应。
 - STEP 为 OCCT 生成的原始字节。Worker 自行创建受控临时目录，并通过 argv 传递输入和输出路径。JSON 不能提供文件路径。导出使用独占创建，已有文件会导致失败。调用方只消费正常退出且响应成功的文件，并负责清理临时目录。
-- 当前协议覆盖上述精确建模、拓扑、测量和 STEP 交换。Node Worker、Web Viewer 和渲染网格接入属于独立工作。
+- 当前协议覆盖上述精确建模、拓扑、测量、网格细分和 STEP 交换。Node Worker、Web Viewer 等消费端接入属于独立工作。

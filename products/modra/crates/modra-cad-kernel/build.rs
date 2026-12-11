@@ -3,6 +3,8 @@ fn main() {
     if matches!(target_os.as_str(), "macos" | "linux") {
         let lib_dir = std::env::var("DEP_OCCT_CAPI_LIB_DIR")
             .expect("the OCCT bridge must publish its native library directory");
-        println!("cargo:rustc-link-arg-bin=modra-cad-kernel=-Wl,-rpath,{lib_dir}");
+        // Applies to the CLI, integration tests and library tests alike, so the
+        // requested module is also found when the crate is tested from a fresh target.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{lib_dir}");
     }
 }

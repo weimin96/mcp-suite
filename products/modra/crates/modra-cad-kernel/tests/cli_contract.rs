@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::fs;
 use std::io::Write;
@@ -369,5 +370,280 @@ fn transformed_step_roundtrip_retains_volume_and_bounds() {
         192.0,
         [-1.0, -2.0, 1.0],
         [5.0, 2.0, 9.0],
+    );
+}
+
+fn mesh_arrays(result: &Value, id: &str) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<u32>) {
+    let object = result
+        .as_object()
+        .unwrap_or_else(|| panic!("tessellation result is not an object: {result}"));
+    let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["id", "positions", "normals", "indices"]),
+        "{result}"
+    );
+    assert_eq!(result["id"], id);
+    let positions = result["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(triple)
+        .collect::<Vec<_>>();
+    let normals = result["normals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(triple)
+        .collect::<Vec<_>>();
+    let indices = result["indices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|index| u32::try_from(index.as_u64().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(!positions.is_empty());
+    assert!(!indices.is_empty());
+    assert_eq!(positions.len(), normals.len());
+    assert_eq!(indices.len() % 3, 0);
+    assert!(indices
+        .iter()
+        .all(|index| (*index as usize) < positions.len()));
+    assert!(positions.iter().flatten().all(|value| value.is_finite()));
+    assert!(normals.iter().flatten().all(|value| value.is_finite()));
+    for normal in &normals {
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        assert!((length - 1.0).abs() < 1e-5, "normal {normal:?}");
+    }
+    (positions, normals, indices)
+}
+
+fn triple(value: &Value) -> [f64; 3] {
+    let values = value.as_array().unwrap();
+    assert_eq!(values.len(), 3);
+    [
+        values[0].as_f64().unwrap(),
+        values[1].as_f64().unwrap(),
+        values[2].as_f64().unwrap(),
+    ]
+}
+
+fn mesh_bounds(positions: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for position in positions {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
+        }
+    }
+    (min, max)
+}
+
+fn mesh_volume(positions: &[[f64; 3]], indices: &[u32]) -> f64 {
+    indices
+        .chunks_exact(3)
+        .map(|triangle| {
+            let a = positions[triangle[0] as usize];
+            let b = positions[triangle[1] as usize];
+            let c = positions[triangle[2] as usize];
+            let cross = [
+                b[1] * c[2] - b[2] * c[1],
+                b[2] * c[0] - b[0] * c[2],
+                b[0] * c[1] - b[1] * c[0],
+            ];
+            (a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2]) / 6.0
+        })
+        .sum()
+}
+
+fn assert_close3(actual: [f64; 3], expected: [f64; 3], tolerance: f64) {
+    for axis in 0..3 {
+        assert!(
+            (actual[axis] - expected[axis]).abs() <= tolerance,
+            "{actual:?} != {expected:?} ± {tolerance}"
+        );
+    }
+}
+
+#[test]
+fn tessellate_returns_validated_native_meshes_for_box_boolean_and_curved_solid() {
+    let response = run(
+        json!({"version":1,"commands":[
+            box_command(),
+            {"op":"tessellate","id":"plate","linear_deflection":0.5,"angular_deflection":0.5},
+            {"op":"inspect","id":"plate"},
+            {"op":"cylinder","id":"drill","radius":2,"height":6,"origin":[10,10,-1]},
+            {"op":"boolean","id":"drilled","operation":"subtract","target":"plate","tools":["drill"]},
+            {"op":"tessellate","id":"drilled","linear_deflection":0.2,"angular_deflection":0.2},
+            {"op":"inspect","id":"drilled"},
+            {"op":"sphere","id":"ball","radius":2,"center":[10,0,0]},
+            {"op":"tessellate","id":"ball","linear_deflection":0.02,"angular_deflection":0.1},
+            {"op":"inspect","id":"ball"}
+        ]}),
+        &[],
+    );
+    assert_eq!(response["ok"], true, "{response}");
+    let results = response["results"].as_array().unwrap();
+
+    let (positions, _, indices) = mesh_arrays(&results[1], "plate");
+    assert_eq!(indices.len() / 3, 12);
+    let (min, max) = mesh_bounds(&positions);
+    assert_close3(min, [0.0, 0.0, 0.0], 1e-9);
+    assert_close3(max, [20.0, 20.0, 4.0], 1e-9);
+    assert!((mesh_volume(&positions, &indices) - 1600.0).abs() < 1e-6);
+
+    let (positions, _, indices) = mesh_arrays(&results[5], "drilled");
+    assert!(indices.len() / 3 > 12);
+    let (min, max) = mesh_bounds(&positions);
+    assert_close3(min, [0.0, 0.0, 0.0], 1e-7);
+    assert_close3(max, [20.0, 20.0, 4.0], 1e-7);
+    let expected = 1600.0 - 16.0 * PI;
+    close(&results[6]["volume"], expected);
+    assert!((mesh_volume(&positions, &indices) - expected).abs() < 1.0);
+
+    let (positions, normals, indices) = mesh_arrays(&results[8], "ball");
+    assert!(indices.len() / 3 > 100);
+    let (min, max) = mesh_bounds(&positions);
+    assert_close3(min, [8.0, -2.0, -2.0], 0.05);
+    assert_close3(max, [12.0, 2.0, 2.0], 0.05);
+    let expected = 32.0 * PI / 3.0;
+    close(&results[9]["volume"], expected);
+    assert!((mesh_volume(&positions, &indices) - expected).abs() < 0.1);
+    for (position, normal) in positions.iter().zip(&normals) {
+        let offset = [position[0] - 10.0, position[1], position[2]];
+        let radius = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+        assert!((radius - 2.0).abs() < 0.03, "radius {radius}");
+        let radial = [offset[0] / radius, offset[1] / radius, offset[2] / radius];
+        let alignment = radial[0] * normal[0] + radial[1] * normal[1] + radial[2] * normal[2];
+        assert!(alignment > 0.99, "normal {normal:?} at {position:?}");
+    }
+}
+
+#[test]
+fn tessellate_rejects_invalid_tolerances_and_unknown_shapes() {
+    let cases = [
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":0,"angular_deflection":0.1}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":-0.1,"angular_deflection":0.1}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":0.001,"angular_deflection":0.1}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":1000001,"angular_deflection":0.1}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":0.1,"angular_deflection":0}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":0.1,"angular_deflection":0.001}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":0.1,"angular_deflection":4}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":0.1}),
+            "invalid_request",
+        ),
+        (
+            json!({"op":"tessellate","id":"plate","linear_deflection":0.1,"angular_deflection":0.1,"extra":1}),
+            "invalid_request",
+        ),
+        (
+            json!({"op":"tessellate","id":"ghost","linear_deflection":0.1,"angular_deflection":0.1}),
+            "shape_not_found",
+        ),
+    ];
+    for (command, code) in cases {
+        let response = run(
+            json!({"version":1,"commands":[box_command(), command]}),
+            &[],
+        );
+        assert_eq!(response["error"]["code"], code, "{response}");
+        if code == "invalid_request" {
+            assert!(
+                response["error"].get("command_index").is_none(),
+                "{response}"
+            );
+        } else {
+            assert_eq!(response["error"]["command_index"], 1, "{response}");
+        }
+    }
+
+    let response = run_bytes(
+        br#"{"version":1,"commands":[{"op":"tessellate","id":"plate","linear_deflection":1e400,"angular_deflection":0.1}]}"#,
+        &[],
+    );
+    assert_eq!(response["error"]["code"], "invalid_request");
+}
+
+#[test]
+fn tessellate_batch_enforces_aggregate_response_limit() {
+    let seed = run(
+        json!({"version":1,"commands":[
+            {"op":"sphere","id":"ball","radius":100,"center":[0,0,0]},
+            {"op":"tessellate","id":"ball","linear_deflection":0.05,"angular_deflection":0.05}
+        ]}),
+        &[],
+    );
+    assert_eq!(seed["ok"], true, "{seed}");
+    let mesh_bytes = serde_json::to_vec(&seed["results"][1]).unwrap().len();
+    assert!(
+        mesh_bytes > 200_000,
+        "single mesh is only {mesh_bytes} bytes"
+    );
+    assert!(mesh_bytes < 8 * 1024 * 1024);
+    let repeats = (8 * 1024 * 1024 / mesh_bytes) + 2;
+    assert!(repeats <= 64);
+
+    let mut commands = Vec::new();
+    for index in 0..repeats {
+        let id = format!("ball{index}");
+        commands.push(json!({"op":"sphere","id":id,"radius":100,"center":[0,0,0]}));
+        commands.push(json!({
+            "op":"tessellate",
+            "id":id,
+            "linear_deflection":0.05,
+            "angular_deflection":0.05
+        }));
+    }
+    let response = run(json!({"version":1,"commands":commands}), &[]);
+    assert_eq!(
+        response["ok"], false,
+        "batch should exceed the response cap"
+    );
+    assert_eq!(response["error"]["code"], "limit_exceeded", "{response}");
+    assert!(response["error"]["command_index"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn repeated_tessellation_does_not_reuse_a_stale_mesh() {
+    let response = run(
+        json!({"version":1,"commands":[
+            {"op":"sphere","id":"ball","radius":2,"center":[0,0,0]},
+            {"op":"tessellate","id":"ball","linear_deflection":0.2,"angular_deflection":0.5},
+            {"op":"tessellate","id":"ball","linear_deflection":0.2,"angular_deflection":0.05}
+        ]}),
+        &[],
+    );
+    assert_eq!(response["ok"], true, "{response}");
+    let results = response["results"].as_array().unwrap();
+    let (_, _, coarse) = mesh_arrays(&results[1], "ball");
+    let (_, _, fine) = mesh_arrays(&results[2], "ball");
+    assert!(
+        fine.len() > coarse.len() * 2,
+        "the second request reused the coarse mesh: {} vs {}",
+        fine.len() / 3,
+        coarse.len() / 3
     );
 }

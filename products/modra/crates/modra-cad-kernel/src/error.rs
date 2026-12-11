@@ -6,6 +6,7 @@ use crate::TopologyId;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CadError {
     InvalidInput(String),
+    LimitExceeded(String),
     ShapeNotFound(String),
     ShapeAlreadyExists(String),
     TopologyNotFound {
@@ -22,6 +23,7 @@ impl fmt::Display for CadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(message) => write!(f, "invalid CAD input: {message}"),
+            Self::LimitExceeded(message) => write!(f, "CAD limit exceeded: {message}"),
             Self::ShapeNotFound(id) => write!(f, "CAD shape not found: {id}"),
             Self::ShapeAlreadyExists(id) => write!(f, "CAD shape already exists: {id}"),
             Self::TopologyNotFound {

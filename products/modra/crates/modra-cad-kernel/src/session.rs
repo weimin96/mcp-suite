@@ -6,7 +6,8 @@ use occt::{Boolean, BooleanOp, EdgeChamfer, EdgeFillet, Shape};
 use crate::topology::TopologyIndex;
 use crate::{
     BooleanOperation, CadBounds, CadDistance, CadError, CadInspection, CadKernelInfo, CadMesh,
-    CadShapeKind, CadTopologyCounts, CadTopologySnapshot, TopologyChange, TopologyId,
+    CadShapeKind, CadTessellation, CadTessellationOptions, CadTopologyCounts, CadTopologySnapshot,
+    TopologyChange, TopologyId, MAX_TESSELLATION_DIVISIONS, MIN_LINEAR_DEFLECTION,
 };
 
 /// One isolated, in-memory CAD evaluation session.
@@ -325,6 +326,70 @@ impl CadSession {
                 .map(|normal| [normal.x, normal.y, normal.z])
                 .collect(),
             indices: mesh.indices.into_iter().flatten().collect(),
+        })
+    }
+
+    /// Tessellates an exact shape with bounded absolute linear and angular deflection.
+    ///
+    /// Positions use the shape's native model coordinates in millimeters, with no
+    /// translation or unit conversion. Both tolerances shape the result. The mesh is
+    /// rejected instead of approximated when it fails integrity checks or caps.
+    pub fn tessellate(
+        &self,
+        id: &str,
+        options: CadTessellationOptions,
+    ) -> Result<CadTessellation, CadError> {
+        options.validate()?;
+        let item = self.get(id)?;
+        let bounds = item.shape.bounding_box()?;
+        let extent = (bounds.max.x - bounds.min.x)
+            .max(bounds.max.y - bounds.min.y)
+            .max(bounds.max.z - bounds.min.z);
+        if !extent.is_finite() {
+            return Err(CadError::OperationFailed {
+                operation: "tessellate".to_owned(),
+                message: "shape bounds are not finite".to_owned(),
+            });
+        }
+        let minimum = (extent / MAX_TESSELLATION_DIVISIONS).max(MIN_LINEAR_DEFLECTION);
+        if options.linear_deflection < minimum {
+            return Err(CadError::InvalidInput(format!(
+                "linear deflection {} mm is too fine for a shape with bounding-box extent \
+                 {extent} mm; the minimum is {minimum} mm",
+                options.linear_deflection
+            )));
+        }
+        // OCCT stores the triangulation on the shape and an incremental remesh can
+        // reuse it. Copying through a zero transform drops that cache, so a later
+        // request cannot silently return a mesh built with different tolerances.
+        let mesh = item.shape.translated([0.0; 3])?.mesh(
+            MeshOptions::default()
+                .absolute(options.linear_deflection)
+                .angular(Angle::radians(options.angular_deflection)),
+        )?;
+        let mesh = CadMesh {
+            positions: mesh
+                .positions
+                .into_iter()
+                .map(|point| [point.x, point.y, point.z])
+                .collect(),
+            normals: mesh
+                .normals
+                .into_iter()
+                .map(|normal| [normal.x, normal.y, normal.z])
+                .collect(),
+            indices: mesh.indices.into_iter().flatten().collect(),
+        };
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            return Err(CadError::OperationFailed {
+                operation: "tessellate".to_owned(),
+                message: "shape has no tessellatable triangles".to_owned(),
+            });
+        }
+        mesh.validate()?;
+        Ok(CadTessellation {
+            id: id.to_owned(),
+            mesh,
         })
     }
 
