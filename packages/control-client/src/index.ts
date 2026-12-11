@@ -6,6 +6,11 @@ import {
   type ControlGrantReply, type ControlProduct, type MapProduct, type PublishedDefaultLayerTree, type RuntimeCounters,
   type RuntimeHeartbeatRequest,
 } from '@mcp-suite/control-contracts'
+import {
+  MAX_SNAPSHOT_REF_LENGTH, ShareContractError, isShareProduct, isShareToken, validateShareCreateRequest,
+  validateShareIntrospectionRequest, validateShareLinkRecord, type ShareCreateRequest, type ShareCreatedResult,
+  type ShareIntrospectionResult, type ShareLinkRecord, type ShareProduct,
+} from '@mcp-suite/share-contracts'
 export { isControlKey } from '@mcp-suite/control-contracts'
 export interface ControlConfig { readonly url: string; readonly adapterToken: string }
 /** Why a control call failed. `status` is what the calling Runtime exposes to its own
@@ -223,3 +228,122 @@ export function createDefaultLayerReader(config:ControlConfig, product:MapProduc
 // Runtime-facing re-exports; the browser must import the contracts, not this Node client.
 export {validateDefaultLayerTree, MAX_DEFAULT_LAYER_BYTES} from '@mcp-suite/control-contracts'
 export type {DefaultLayerTree, DefaultLayerNode, DefaultLayerSource, PublishedDefaultLayerTree} from '@mcp-suite/control-contracts'
+export type {
+  ShareCapability, ShareCreatedResult, ShareCreateRequest, ShareIntrospectionRequest, ShareIntrospectionResult,
+  ShareLinkRecord, ShareProduct, ShareStatus, WorkDescriptor, WorkVersionDescriptor,
+} from '@mcp-suite/share-contracts'
+
+/** Share calls use the control-plane adapter identity. Unlike the default-layer reader they never
+ * reuse a cached publication or authorization decision: every failure stays fail-closed. */
+const SHARE_RESPONSE_LIMIT = 8192
+const shareSnapshotRefPattern = /^[A-Za-z0-9][A-Za-z0-9._~:/@+=%,-]*$/
+
+function shareControlError(status: number, operation: 'create' | 'introspect'): ControlError {
+  if (status === 400 || status === 409 || status === 413) return new ControlError(400, 'Invalid share request', 'invalid-request')
+  if (status === 401) return new ControlError(503, 'MCP runtime credential rejected', 'runtime-credential')
+  if (status === 403) return new ControlError(403, 'MCP user credential rejected', 'user-credential')
+  if (status === 404) return new ControlError(404, operation === 'create' ? 'MCP share service not configured' : 'MCP share link not found', 'not-configured')
+  return new ControlError(503, 'MCP control unavailable')
+}
+
+async function postShare(config: ControlConfig | null, operation: 'shares' | 'shares/introspect', payload: object): Promise<unknown> {
+  if (!config) throw new ControlError(503, 'MCP control unavailable')
+  let response: Response
+  try {
+    response = await fetch(config.url + '/api/control/v1/' + operation, {
+      method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3000),
+      headers: {authorization: 'Bearer ' + config.adapterToken, 'content-type': 'application/json', accept: 'application/json'},
+      body: JSON.stringify(payload),
+    })
+  } catch {
+    throw new ControlError(503, 'MCP control unavailable')
+  }
+  const accepted = operation === 'shares' ? response.status === 200 || response.status === 201 : response.status === 200
+  if (!accepted) {
+    await response.body?.cancel()
+    throw shareControlError(response.status, operation === 'shares' ? 'create' : 'introspect')
+  }
+  try { return await readSmallJson(response, SHARE_RESPONSE_LIMIT) }
+  catch { throw new ControlError(503, 'Invalid control reply') }
+}
+
+function shareRecord(value: unknown, product: ShareProduct): ShareLinkRecord {
+  let share: ShareLinkRecord
+  try { share = validateShareLinkRecord(value) } catch (error) {
+    if (error instanceof ShareContractError) throw new ControlError(503, 'Invalid control reply')
+    throw error
+  }
+  if (share.product !== product) throw new ControlError(503, 'Invalid control reply')
+  return share
+}
+
+function readCreatedShare(value: unknown, product: ShareProduct): ShareCreatedResult {
+  const body = record(value)
+  if (Object.keys(body).length !== 3 || !Object.hasOwn(body, 'share') ||
+      !Object.hasOwn(body, 'token') || !Object.hasOwn(body, 'publicUrl')) throw new ControlError(503, 'Invalid control reply')
+  const token = body.token
+  if (!isShareToken(token)) throw new ControlError(503, 'Invalid control reply')
+  const share = shareRecord(body.share, product)
+  const publicUrl = body.publicUrl
+  if (typeof publicUrl !== 'string') throw new ControlError(503, 'Invalid control reply')
+  let parsed: URL
+  try { parsed = new URL(publicUrl) } catch { throw new ControlError(503, 'Invalid control reply') }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+      parsed.search || parsed.hash !== '#' + token) throw new ControlError(503, 'Invalid control reply')
+  return {share, token, publicUrl}
+}
+
+function readShareSnapshotRef(value: unknown): string | null {
+  if (value === null) return null
+  if (typeof value !== 'string' || value.length > MAX_SNAPSHOT_REF_LENGTH || !shareSnapshotRefPattern.test(value) ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(value)) throw new ControlError(503, 'Invalid control reply')
+  return value
+}
+
+function readShareSnapshotDigest(value: unknown): string | null {
+  if (value === null) return null
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/i.test(value)) throw new ControlError(503, 'Invalid control reply')
+  return value.toLowerCase()
+}
+
+function readShareIntrospection(value: unknown, product: ShareProduct): ShareIntrospectionResult {
+  const body = record(value)
+  if (Object.keys(body).length !== 3 || !Object.hasOwn(body, 'share') ||
+      !Object.hasOwn(body, 'snapshotRef') || !Object.hasOwn(body, 'snapshotDigest'))
+    throw new ControlError(503, 'Invalid control reply')
+  const share = shareRecord(body.share, product)
+  const snapshotRef = readShareSnapshotRef(body.snapshotRef)
+  const snapshotDigest = readShareSnapshotDigest(body.snapshotDigest)
+  if ((snapshotRef === null) !== (snapshotDigest === null)) throw new ControlError(503, 'Invalid control reply')
+  // Revoked and expired links never reveal snapshot content.
+  if (share.status !== 'active' && snapshotRef !== null) throw new ControlError(503, 'Invalid control reply')
+  return {share, snapshotRef, snapshotDigest}
+}
+
+/** Create a public share link through the control plane's SSO adapter. The plaintext token is
+ * returned exactly once; this client never includes it in error messages or logs. */
+export async function createShareLink(config: ControlConfig | null, product: ShareProduct, input: ShareCreateRequest): Promise<ShareCreatedResult> {
+  if (!config) throw new ControlError(503, 'MCP control unavailable')
+  if (!isShareProduct(product)) throw new ControlError(400, 'Invalid share product', 'invalid-request')
+  if (input?.product !== undefined && input.product !== product)
+    throw new ControlError(400, 'Invalid share request: product', 'invalid-request')
+  let request: ShareCreateRequest
+  try { request = validateShareCreateRequest({...input, product}) } catch (error) {
+    if (error instanceof ShareContractError) throw new ControlError(400, 'Invalid share request: ' + error.field, 'invalid-request')
+    throw error
+  }
+  return readCreatedShare(await postShare(config, 'shares', request), product)
+}
+
+/** Resolve a share token to its share record and, while active, the immutable snapshot it pins.
+ * A missing link is a definitive 404; transport and authority failures never degrade to a cached answer. */
+export async function introspectShareLink(config: ControlConfig | null, product: ShareProduct, token: string): Promise<ShareIntrospectionResult> {
+  if (!config) throw new ControlError(503, 'MCP control unavailable')
+  if (!isShareProduct(product)) throw new ControlError(400, 'Invalid share product', 'invalid-request')
+  let request: {product: ShareProduct; token: string}
+  try { request = validateShareIntrospectionRequest({product, token}) } catch (error) {
+    if (error instanceof ShareContractError) throw new ControlError(400, 'Invalid share request: ' + error.field, 'invalid-request')
+    throw error
+  }
+  return readShareIntrospection(await postShare(config, 'shares/introspect', request), product)
+}
