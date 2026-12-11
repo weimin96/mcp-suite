@@ -184,6 +184,9 @@ vi.mock('cesium', () => ({
   CzmlDataSource: { load: (...args: any[]) => mockCesium.mockLoadCzml(...args) },
   KmlDataSource: { load: (...args: any[]) => mockCesium.mockLoadKml(...args) },
   GeoJsonDataSource: { load: (...args: any[]) => mockCesium.mockLoadGeoJson(...args) },
+  Resource: { createIfNeeded: (url: string) => ({
+    fetchJson: async () => ({ type: 'FeatureCollection', features: [] }), getUrlComponent: () => url,
+  }) },
   ConstantProperty: mockCesium.ConstantProperty,
   ColorMaterialProperty: mockCesium.ColorMaterialProperty,
   LabelGraphics: mockCesium.LabelGraphics,

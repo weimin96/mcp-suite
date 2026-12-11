@@ -12,6 +12,7 @@ import { VIEWER_DRAWING_EDIT_SCRIPT } from './viewer-script-drawing-edit.js'
 import { VIEWER_HISTORY_SCRIPT } from './viewer-script-history.js'
 import { VIEWER_DEFAULT_LAYERS_SCRIPT } from './viewer-script-default-layers.js'
 import { VIEWER_LAYERS_SCRIPT } from './viewer-script-layers.js'
+import { VIEWER_ATTRIBUTE_TABLE_SCRIPT } from './viewer-script-attribute-table.js'
 import { VIEWER_BINDINGS_SCRIPT } from './viewer-script-bindings.js'
 import { serializeCesiumLayerCapabilities } from 'cesium-mcp-contracts'
 
@@ -127,6 +128,13 @@ ${renderViewerShell(authMarkup)}
   var TDT_TOKEN = ${JSON.stringify(tiandituToken).replace(/</g, '\\u003c')}
   var LAYER_TYPE_REGISTRY = ${layerTypeRegistry}
   var UI_TEMPLATES = {
+    layerAttributes: ${JSON.stringify(viewerButton({
+      label: '属性表',
+      className: 'ui-btn-ghost layer-attributes',
+      title: '属性表 __LAYER_NAME__',
+      ariaControls: 'attributeTable',
+      data: { act: 'attributes', id: '__LAYER_ID__' },
+    }))},
     layerAdjust: ${JSON.stringify(viewerButton({
       icon: 'settings',
       className: 'ui-btn-ghost layer-adjust',
@@ -137,7 +145,7 @@ ${renderViewerShell(authMarkup)}
   }
   var SESSION = new URLSearchParams(location.search).get('session') || 'default'
   var minimalLongitudeBounds = (${minimalLongitudeBoundsSource})
-${VIEWER_CORE_SCRIPT}${VIEWER_CONNECTION_SCRIPT}${VIEWER_RESTORATION_SCRIPT}${VIEWER_TOOLS_SCRIPT}${VIEWER_SELECTION_SCRIPT}${VIEWER_IDENTIFY_CLUSTER_SCRIPT}${VIEWER_DRAWING_SCRIPT}${VIEWER_DRAWING_EDIT_SCRIPT}${VIEWER_DEFAULT_LAYERS_SCRIPT}${VIEWER_LAYERS_SCRIPT}${VIEWER_HISTORY_SCRIPT}${VIEWER_BINDINGS_SCRIPT}
+${VIEWER_CORE_SCRIPT}${VIEWER_CONNECTION_SCRIPT}${VIEWER_RESTORATION_SCRIPT}${VIEWER_TOOLS_SCRIPT}${VIEWER_SELECTION_SCRIPT}${VIEWER_IDENTIFY_CLUSTER_SCRIPT}${VIEWER_DRAWING_SCRIPT}${VIEWER_DRAWING_EDIT_SCRIPT}${VIEWER_DEFAULT_LAYERS_SCRIPT}${VIEWER_LAYERS_SCRIPT}${VIEWER_ATTRIBUTE_TABLE_SCRIPT}${VIEWER_HISTORY_SCRIPT}${VIEWER_BINDINGS_SCRIPT}
 })()
 </script>
 </body></html>`

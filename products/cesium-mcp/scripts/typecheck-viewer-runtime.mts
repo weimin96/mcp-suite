@@ -9,6 +9,7 @@ import { VIEWER_CONNECTION_SCRIPT } from '../packages/cesium-mcp-runtime/src/vie
 import { VIEWER_CORE_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-core.ts'
 import { VIEWER_DEFAULT_LAYERS_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-default-layers.ts'
 import { VIEWER_LAYERS_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-layers.ts'
+import { VIEWER_ATTRIBUTE_TABLE_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-attribute-table.ts'
 import { VIEWER_SELECTION_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-selection.ts'
 import { VIEWER_IDENTIFY_CLUSTER_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-identify-cluster.ts'
 import { VIEWER_DRAWING_SCRIPT } from '../packages/cesium-mcp-runtime/src/viewer-script-drawing.ts'
@@ -29,6 +30,7 @@ const executable = [
   VIEWER_HISTORY_SCRIPT,
   VIEWER_DEFAULT_LAYERS_SCRIPT,
   VIEWER_LAYERS_SCRIPT,
+  VIEWER_ATTRIBUTE_TABLE_SCRIPT,
   VIEWER_BINDINGS_SCRIPT,
 ].join('\n')
 
@@ -38,7 +40,7 @@ const bootstrap = `
   var TOK = ''
   var TDT_TOKEN = ''
   var LAYER_TYPE_REGISTRY = []
-  var UI_TEMPLATES = { layerFileIcon: '', layerAdjust: '' }
+  var UI_TEMPLATES = { layerFileIcon: '', layerAdjust: '', layerAttributes: '' }
   var SESSION = 'typecheck-session'
   var minimalLongitudeBounds = function (longitudes) {
     return [longitudes[0] || 0, longitudes[longitudes.length - 1] || 0]

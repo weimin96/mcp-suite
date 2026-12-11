@@ -21,6 +21,16 @@ function inlineScript(html: string): string {
 describe('getViewerHtml', () => {
   const html = getViewerHtml('', false)
 
+  it('generates a nonmodal attribute table with executable shared rendering and download controls', () => {
+    const script = inlineScript(html)
+    expect(html).toContain('id="attributeTable" aria-labelledby="attributeTableTitle" hidden')
+    expect(html).toContain('id="attributeTableExport"')
+    expect(script).toContain('data-act=\\"attributes\\"')
+    expect(script).toContain('cell.textContent = text')
+    expect(script).toContain('application/geo+json')
+    expect(() => new Function(script)).not.toThrow()
+  })
+
   it('loads the runtime-provided bridge bundle without an external fallback', () => {
     expect(html).toContain('src="/bridge.js"')
     expect(html).not.toContain('unpkg.com/cesium-mcp-bridge')

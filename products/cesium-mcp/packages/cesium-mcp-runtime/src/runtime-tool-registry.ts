@@ -294,7 +294,12 @@ export function createRuntimeToolRegistry(locale: string | undefined, trustedSes
         {},
         {},
         async params => {
-          const result = await sendToBrowser(name, params)
+          let result = await sendToBrowser(name, params)
+          if (name === 'addGeoJsonLayer' && result && typeof result === 'object' && 'simplifiedPreview' in result) {
+            // The Viewer uses this flag for display feedback. The MCP result uses the published bridge envelope.
+            const { simplifiedPreview: _preview, ...publicResult } = result
+            result = publicResult
+          }
           return {
             content: [{
               type: 'text' as const,

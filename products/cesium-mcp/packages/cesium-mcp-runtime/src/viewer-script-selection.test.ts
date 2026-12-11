@@ -82,11 +82,12 @@ function harness(responses?: (id: string) => Promise<Response>) {
     },
   )
   const showAnnotationBar = vi.fn()
+  const revealAttributeEntity = vi.fn()
   const setHint = vi.fn()
   const factory = new Function(
     'viewer', 'Cesium', 'document', 'window', '$', 'finishBtn', 'updateDrawingControls',
     'drawingSaving', 'resetDrawingDraft', 'rectEl', 'svgEl', 'setHint',
-    'bridge', 'showAnnotationBar', 'hideAnnotationBar', 'compactFeatureProperties', 'log',
+    'bridge', 'showAnnotationBar', 'hideAnnotationBar', 'compactFeatureProperties', 'log', 'revealAttributeEntity',
     VIEWER_SELECTION_SCRIPT + VIEWER_IDENTIFY_CLUSTER_SCRIPT + `
       return {
         setMode: setMode,
@@ -103,14 +104,14 @@ function harness(responses?: (id: string) => Promise<Response>) {
   }
   const app = factory(viewer, Cesium, document, { addEventListener: vi.fn() }, () => null, null, vi.fn(),
     false, vi.fn(), null, null, setHint, { execute }, showAnnotationBar, vi.fn(),
-    (properties: Record<string, string>) => ({ properties, truncated: false }), vi.fn())
+    (properties: Record<string, string>) => ({ properties, truncated: false }), vi.fn(), revealAttributeEntity)
   const click = (x: number) => {
     const handler = handlers.at(-1)
     if (!handler) throw new Error('No map interaction handler')
     handler.actions.LEFT_CLICK!({ position: { x, y: 50 } })
   }
   return { app, click, button, isActive: () => active, attrs, cameraControls,
-    canvas, handlers, execute, showAnnotationBar, setHint }
+    canvas, handlers, execute, showAnnotationBar, setHint, revealAttributeEntity }
 }
 
 describe('persistent Viewer feature identification', () => {
@@ -128,6 +129,7 @@ describe('persistent Viewer feature identification', () => {
     fixture.click(20)
     await vi.waitFor(() => expect(fixture.showAnnotationBar).toHaveBeenCalledTimes(2))
     expect(fixture.execute).toHaveBeenCalledTimes(2)
+    expect(fixture.revealAttributeEntity.mock.calls.map(([entity]) => entity.id)).toEqual(['feature-a', 'feature-b'])
     expect(fixture.showAnnotationBar).toHaveBeenLastCalledWith(
       { x: 20, y: 50 }, null, null, null,
       expect.objectContaining({ entityId: 'feature-b', name: '项目乙', properties: { level: 'A' } }),

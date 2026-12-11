@@ -650,6 +650,11 @@ export class CesiumBridge {
     return selectByAreaCmd(this._layerManager, params)
   }
 
+  /** Browser-only source snapshot for the built-in attribute table. */
+  getGeoJsonAttributes(layerId: string) {
+    return this._layerManager.getCesiumRefs(layerId)?.geoJsonAttributes
+  }
+
   /** Internal artifact primitive used by Runtime via the built-in Viewer. */
   exportSelectedFeaturesGeoJson(params: SelectByAreaParams): ExportedFeatureCollection {
     return exportSelectedFeaturesGeoJsonCmd(this._layerManager, params)

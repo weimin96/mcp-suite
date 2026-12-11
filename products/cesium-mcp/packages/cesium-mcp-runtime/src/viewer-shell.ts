@@ -183,6 +183,31 @@ ${authMarkup}
   </div>
 </div>
 
+<section class="attribute-table" id="attributeTable" aria-labelledby="attributeTableTitle" hidden>
+  <header class="attribute-table-header">
+    <h2 id="attributeTableTitle" tabindex="-1">属性表</h2>
+    ${viewerButton({ id: 'attributeTableClose', icon: 'close', iconOnly: true, className: 'ui-btn-ghost', title: '关闭属性表' })}
+  </header>
+  <div class="attribute-table-toolbar">
+    <input type="search" id="attributeTableFilter" placeholder="筛选 ID 或属性" aria-label="筛选 ID 或属性">
+    <select id="attributeTableFields" aria-label="属性列" hidden></select>
+    ${viewerButton({ id: 'attributeTableClear', label: '清除选择', className: 'ui-btn-secondary', disabled: true })}
+    ${viewerButton({ id: 'attributeTableExport', label: '导出所选 GeoJSON', icon: 'download', className: 'ui-btn-primary', disabled: true })}
+  </div>
+  <div class="attribute-table-scroll" role="region" aria-label="属性表数据" tabindex="0">
+    <table aria-labelledby="attributeTableTitle"><thead id="attributeTableHead"></thead><tbody id="attributeTableRows"></tbody></table>
+  </div>
+  <footer class="attribute-table-footer">
+    <span id="attributeTablePage" role="status"></span>
+    <span id="attributeTableCount" role="status"></span>
+    <div class="attribute-table-pages" aria-label="分页" role="group">
+      ${viewerButton({ id: 'attributeTablePrev', label: '上一页', className: 'ui-btn-secondary', disabled: true })}
+      ${viewerButton({ id: 'attributeTableNext', label: '下一页', className: 'ui-btn-secondary', disabled: true })}
+    </div>
+    <span id="attributeTableStatus" role="status" hidden></span>
+  </footer>
+</section>
+
 <div class="history-control" id="historyControl">
   <button type="button" class="history-toggle" id="historyToggle" title="会话效果历史" data-tooltip="会话效果历史">历史</button>
   <div class="history-popover" id="historyPopover" aria-label="会话效果版本">

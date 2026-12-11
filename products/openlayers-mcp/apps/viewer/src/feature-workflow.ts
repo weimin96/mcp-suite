@@ -1,4 +1,5 @@
 import type {MapLayerSummary, MapToolName} from '@openlayers-mcp/contracts'
+import {downloadViewerGeoJson as downloadFeatures,viewerTableCell as cell,viewerTablePageText} from '@mcp-suite/viewer-ui'
 import {mountBatchAttributes} from './batch-attributes.js'
 import {editingMessage} from './topology-message.js'
 
@@ -7,15 +8,8 @@ type Row={featureId:Id;revision:string;properties:Record<string,unknown>|null;ge
 type Page={total:number;offset:number;nextOffset:number|null;rows:Row[]}
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e)
-const cell=(tag:'td'|'th',v:string)=>{const el=document.createElement(tag);el.textContent=v;return el}
 function button(text:string,click:()=>void) {const b=document.createElement('button');b.type='button';b.textContent=text;b.onclick=click;return b}
-export function downloadFeatures(value:unknown,name:string) {
-  const blob=new Blob([JSON.stringify(value)],{type:'application/geo+json'})
-  const a=document.createElement('a')
-  a.href=URL.createObjectURL(blob)
-  a.download=(name.replace(/[^\p{L}\p{N} _.-]/gu,'_').replace(/^[. ]+|[. ]+$/g,'').slice(0,100)||'layer')+'.geojson'
-  try {a.click()} finally {window.setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
-}
+export {downloadFeatures}
 export function mountFeatureWorkflow(opts:{
   execute:(action:MapToolName,params:Record<string,unknown>)=>Promise<unknown>
   durable:()=>boolean;revisions:(layerId:string,ids:Id[])=>{featureId:Id;expectedRevision:string}[]
@@ -67,7 +61,7 @@ export function mountFeatureWorkflow(opts:{
         return cell('td',text.length>120?text.slice(0,120)+'…':text)
       }),actions);return tr
     }))
-    $('feature-page').textContent=result.total?(result.rows.length?(offset+1)+'–'+(offset+result.rows.length)+' / '+result.total:'本页无结果 / '+result.total):'没有匹配的要素'
+    $('feature-page').textContent=viewerTablePageText(offset,result.rows.length,result.total)
     $<HTMLButtonElement>('feature-prev').disabled=previous.length===0
     $<HTMLButtonElement>('feature-next').disabled=result.nextOffset===null
     selectionCount()
