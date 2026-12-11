@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
-import {exportCadBox,inspectCad,type CadCommands} from './cad-kernel.js';
+import {exportCadObject,inspectCad,type CadCommands,type CadSelector,type CadIntersection} from './cad-kernel.js';
 import type {HeadGuard,ProjectArtifact} from './artifact-contract.js';
 import {
   towerLayerDefaults,towerLayerKinds,towerLayerNames,
@@ -589,9 +589,7 @@ export class ModraService {
       const project=head.format==='v2'?this.nativeAsProject(head.branch):head.project;
       const object=project.objects.find(object=>object.id===artifact.objectId);
       if(!object)throw new Error('STEP 对象不存在');
-      if(project.objects.some(candidate=>candidate.modifiers?.some(step=>step.toolId===object.id)))
-        throw new Error('精确 STEP 不支持布尔工具对象');
-      const {buffer,engine,inspection}=exportCadBox(object);
+      const {buffer,engine,inspection}=exportCadObject(project,object);
       return {...metadata,format:artifact.format,objectId:object.id,engine,inspection,byteLength:buffer.length,buffer:download?buffer:undefined};
     }
     const mesh=this.renderHeadMesh(head);
@@ -606,10 +604,10 @@ export class ModraService {
     return {projectId:id,revision:head.revision,source:head.format,...summary,
       pairCount:pairs.length,offset,pairs:pairs.slice(offset,offset+limit)};
   }
-  cadInspect(id:string,commands:CadCommands){
+  cadInspect(id:string,commands:CadCommands,stepBase64?:string,selection?:CadSelector,intersection?:CadIntersection){
     const head=this.activeHead(id);
     return {projectId:id,revision:head.revision,source:head.format,input:'explicit-commands' as const,
-      exact:true,...inspectCad(commands)};
+      exact:true,...inspectCad(commands,stepBase64,selection,intersection)};
   }
   private renderHeadMesh(head:ReturnType<ModraService['activeHead']>){
     return head.format==='v2'?this.renderNative(head.branch).mesh:this.render(head.project).mesh;

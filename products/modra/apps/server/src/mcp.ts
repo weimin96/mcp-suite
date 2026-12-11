@@ -1,5 +1,5 @@
 import {artifactPath,svgView,tileSize,type ProjectArtifact} from './artifact-contract.js';
-import {cadCommands} from './cad-kernel.js';
+import {cadCommands,cadStepInput,cadSelector,cadIntersection} from './cad-kernel.js';
 import {GeometryUnavailableError} from './geometry-capability.js';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -441,10 +441,12 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
     offset:z.number().int().nonnegative().max(32640).default(0),
     limit:z.number().int().min(1).max(500).default(100)
   },({projectId,thresholdMm,offset,limit})=>service.projectClearance(projectId,thresholdMm,offset,limit));
-  tool('model_cad_inspect','在独立 OCCT 8.0.2 会话中执行显式毫米制 Z-up 命令，支持精确属性和拓扑查询',{
-    projectId,commands:cadCommands
-  },({projectId,commands})=>service.cadInspect(projectId,commands));
-  tool('model_export_step','精确导出已保存项目中的单个可见无旋转方盒，支持平移和各轴正缩放。使用 OCCT 8.0.2 和毫米制 Z-up',{
+  tool('model_cad_inspect','在独立 OCCT 8.0.2 会话中执行显式毫米制 Z-up 命令，支持精确属性、拓扑选择和相交体积',{
+    projectId,commands:cadCommands,stepBase64:cadStepInput.optional(),
+    selection:cadSelector.optional(),intersection:cadIntersection.optional()
+  },({projectId,commands,stepBase64,selection,intersection})=>
+    service.cadInspect(projectId,commands,stepBase64,selection,intersection));
+  tool('model_export_step','从已保存项目精确导出方盒、球体、圆柱、圆锥、圆管、圆环及受支持的布尔结果。使用 OCCT 8.0.2 和毫米制 Z-up',{
     projectId,objectId:z.string().uuid()
   },({projectId,objectId})=>artifactResult(projectId,{format:'step',objectId}));
   tool('model_export','导出项目 GLB、OBJ 或 STL，也可指定 objectId + component 单独导出建筑构件',{

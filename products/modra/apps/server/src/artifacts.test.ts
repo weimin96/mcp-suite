@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {existsSync} from 'node:fs';
 import {api} from './test-http-fixture.js';
-import {cadExecutable} from './cad-kernel.js';
+import {createObject} from '@modra/shared';
+import {cadExecutable,exportCadObject,inspectCad} from './cad-kernel.js';
 
 async function fixture(t:TestContext,environment:Record<string,string>={}){
   const admin=randomBytes(32).toString('hex');
@@ -165,4 +166,85 @@ test('native OCCT inspects explicit solids and exports a transformed revision-bo
   ]})).status,200);
   assert.equal((await get(artifact.downloadPath)).status,409);
   assert.equal((await call('model_export_step',{objectId})).isError,true);
+  const tube=createObject('tube','Tube');
+  assert.equal((await post(path+'/commit',{baseRevision:3,commands:[{op:'add',object:tube}]})).status,200);
+  const tubeArtifact=await tool('model_export_step',{objectId:tube.id});
+  assert.equal(tubeArtifact.revision,4);
+  close(tubeArtifact.inspection.volume,Math.PI*(20**2-10**2)*40);
+  const tubeDownload=await get(tubeArtifact.downloadPath);
+  assert.equal(tubeDownload.status,200);
+  const imported=await tool('model_cad_inspect',{
+    stepBase64:Buffer.from(await tubeDownload.arrayBuffer()).toString('base64'),
+    commands:[{op:'import_step',id:'tube'},{op:'inspect',id:'tube'}],
+    selection:{kind:'face',id:'tube',surfaceKind:'cylinder',area:2*Math.PI*20*40}
+  });
+  close(imported.results[1].volume,tubeArtifact.inspection.volume);
+  assert.equal(imported.selection.surface_kind,'cylinder');
+  const common=await tool('model_cad_inspect',{commands:[
+    {op:'box',id:'a',size:[10,10,10],origin:[0,0,0]},
+    {op:'box',id:'b',size:[10,10,10],origin:[2,0,0]}
+  ],intersection:{target:'a',tool:'b'}});
+  close(common.intersection.volumeMm3,800);
+
+});
+
+const close=(actual:number,expected:number)=>assert.ok(Math.abs(actual-expected)<1e-6*Math.max(1,expected),
+  `expected ${expected}, got ${actual}`);
+
+test('OCCT exports all exact primitives and inspects imported STEP and assembly queries',{
+  skip:existsSync(cadBin)?false:'OCCT 8.0.2 CLI binary unavailable'
+},()=>{
+  const cases=[
+    ['box',[2,3,4],40**3*24],['sphere',[2,2,2],4/3*Math.PI*40**3],
+    ['cylinder',[2,3,2],Math.PI*40**2*120],['cone',[2,3,2],Math.PI*120*(40**2+40*10+10**2)/3],
+    ['tube',[2,3,2],Math.PI*(40**2-20**2)*120],['torus',[2,2,2],2*Math.PI**2*40*20**2]
+  ] as const;
+  for(const [kind,scale,volume] of cases){
+    const object=createObject(kind,kind);
+    object.params.topRadius=5;
+    object.position=[13,17,19];
+    object.scale=[...scale];
+    const project={id:'test',name:'test',revision:1,unit:'mm' as const,objects:[object],createdAt:'',updatedAt:''};
+    const artifact=exportCadObject(project,object);
+    close(artifact.inspection.volume,volume);
+    const roundTrip=inspectCad([{op:'import_step',id:'input'},{op:'inspect',id:'input'}],
+      artifact.buffer.toString('base64'));
+    const imported=roundTrip.results[1] as typeof artifact.inspection;
+    close(imported.volume,volume);
+    for(const side of ['min','max'] as const)
+      imported.bounds[side].forEach((value,index)=>close(value,artifact.inspection.bounds[side][index]!));
+    if(kind!=='box'){
+      object.scale=[1,1,2];
+      assert.throws(()=>exportCadObject(project,object),/非均匀缩放/);
+    }
+  }
+  const objects=[createObject('box','base'),createObject('box','union'),createObject('cylinder','cutter')];
+  const [base,extension,cutter]=objects as [typeof objects[number],typeof objects[number],typeof objects[number]];
+  extension.position=[30,20,0];
+  cutter.position=[30,20,0];
+  cutter.params={...cutter.params,radius:5,height:60};
+  base.modifiers=[
+    {id:'union',toolId:extension.id,operation:'union'},
+    {id:'cut',toolId:cutter.id,operation:'subtract'}
+  ];
+  const project={id:'test',name:'test',revision:1,unit:'mm' as const,objects,createdAt:'',updatedAt:''};
+  close(exportCadObject(project,base).inspection.volume,70*40**2-Math.PI*25*40);
+  base.modifiers[0]!.enabled=false;
+  close(exportCadObject(project,base).inspection.volume,40**3);
+  assert.throws(()=>exportCadObject(project,cutter),/布尔工具/);
+  const commands=[
+    {op:'box',id:'base',size:[10,10,10],origin:[0,0,0]},
+    {op:'box',id:'tool',size:[10,10,10],origin:[2,0,0]}
+  ] as Parameters<typeof inspectCad>[0];
+  const selected=inspectCad(commands,undefined,{id:'base',kind:'face',surfaceKind:'plane',center:[0,5,5]},
+    {target:'base',tool:'tool'});
+  assert.match(selected.selection!.id,/^base\/face\//);
+  close(selected.intersection!.volumeMm3,800);
+  const edge=inspectCad(commands,undefined,{id:'base',kind:'edge',curveKind:'line',center:[5,0,0],length:10});
+  assert.match(edge.selection!.id,/^base\/edge\//);
+  assert.throws(()=>inspectCad(commands,undefined,{id:'base',kind:'face',surfaceKind:'plane'}),/歧义/);
+  for(const x of [10,20]){
+    commands[1]={op:'box',id:'tool',size:[10,10,10],origin:[x,0,0]};
+    assert.equal(inspectCad(commands,undefined,undefined,{target:'base',tool:'tool'}).intersection!.volumeMm3,0);
+  }
 });
