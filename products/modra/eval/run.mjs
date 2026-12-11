@@ -4,11 +4,12 @@ import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import {
+  scenarios, deadline, classifyToolCall, settleModel, modelPrompt, expectedCutVolume
+} from './support.mjs';
 
 const modra = fileURLToPath(new URL('../', import.meta.url));
-const scenario = 'box-through-hole-v1';
 const profiles = ['full', 'compact'];
 const profile = process.argv[2] ?? 'both';
 const timeoutMs = Number(process.env.MODRA_EVAL_TIMEOUT_MS ?? 180_000);
@@ -36,18 +37,6 @@ function stop({ child }) {
   }
 }
 
-async function deadline(task, ms, signal) {
-  const timer = new AbortController();
-  try {
-    return await Promise.race([
-      task,
-      delay(ms, null, { signal: AbortSignal.any([timer.signal, signal]) })
-    ]);
-  } finally {
-    timer.abort();
-  }
-}
-
 async function json(origin, path, body, headers) {
   const response = await fetch(origin + path, {
     method: body ? 'POST' : 'GET',
@@ -71,16 +60,8 @@ async function catalog(origin, profileName) {
 }
 
 const tokenFields = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
-async function model(origin, cwd, profileName, fixture, toolNames, signal) {
-  const prompt = [
-    'This is a synthetic Modra benchmark. Use only the modra_eval MCP tools.',
-    'Do not use shell commands, local files, other tool servers, or the web.',
-    `Edit the existing project ${fixture.id}. Its starter box has ID ${fixture.objects[0].id}.`,
-    'Keep the starter box dimensions, position and other properties unchanged apart from adding a feature.',
-    'Make one vertical through-hole by subtracting a cylinder named Through-hole cutter,',
-    'with radius 7 mm, height 60 mm and position [4, 20, 0].',
-    'Keep the cutter as the linked tool of the Boolean subtract feature. Save the result in the existing project.'
-  ].join('\n');
+async function model(origin, cwd, profileName, fixture, scenario, toolNames, signal) {
+  const prompt = modelPrompt(fixture, scenario);
   const header = profileName === 'compact' ? ', http_headers = { "x-modra-tool-profile" = "compact" }' : '';
   const server = `{ url = "${origin}/mcp", required = true${header} }`;
   const started = performance.now();
@@ -114,12 +95,7 @@ async function model(origin, cwd, profileName, fixture, toolNames, signal) {
       if (event.type === 'turn.failed') failed = true;
       const item = event.item;
       if (item?.type === 'mcp_tool_call' && item.server === 'modra_eval' && toolNames.has(item.tool)) {
-        calls.set(item.id, {
-          tool: item.tool,
-          ...(item.error?.message?.includes("requires approval") ? { failureCategory: "approval_required" } : {}),
-          outcome: item.status === 'failed' || item.error || (item.result?.isError === true || item.result?.is_error === true)
-            ? 'failed' : item.status === 'completed' ? 'completed' : 'incomplete'
-        });
+        calls.set(item.id, classifyToolCall(item));
       } else if (event.type === 'item.started' && [
         'mcp_tool_call', 'command_execution', 'web_search', 'file_change'
       ].includes(item?.type)) {
@@ -128,20 +104,15 @@ async function model(origin, cwd, profileName, fixture, toolNames, signal) {
     }
   })();
 
-  let status;
-  try {
-    const exit = await deadline(proc.done, timeoutMs, signal);
-    await read;
-    status = !exit ? 'timeout' : exit.spawnFailed ? 'codex_unavailable'
-      : exit.code !== 0 || failed || !completed ? 'model_failed' : 'completed';
-  } catch (error) {
-    if (!signal.aborted) throw error;
-    status = 'interrupted';
-  } finally {
-    stop(proc);
-    await proc.done;
-    await read;
-  }
+  const status = await settleModel({
+    done: proc.done,
+    timeoutMs,
+    signal,
+    stop: () => stop(proc),
+    drain: () => read,
+    completed: () => completed,
+    failed: () => failed
+  });
   const trace = [...calls.values()];
   const writes = new Set([
     'model_execute', 'model_commit', 'model_add_primitive', 'model_update_object', 'model_boolean'
@@ -157,11 +128,13 @@ async function model(origin, cwd, profileName, fixture, toolNames, signal) {
     }
     if (call.outcome !== 'incomplete') failedWritePending = call.outcome === 'failed';
   }
+  const approvalFailures = trace.filter(call => call.failureCategory === 'approval_required').length;
   return {
-    status, elapsedMs: Math.round(performance.now() - started),
+    status, failureCategory: approvalFailures ? 'approval_required' : null,
+    elapsedMs: Math.round(performance.now() - started),
     usage: Object.keys(usage).length ? usage : null,
     toolCalls: trace.length, failedToolCalls: trace.filter(call => call.outcome === 'failed').length,
-    otherToolCalls, repairAttempts, repairSuccesses, trace
+    approvalFailures, otherToolCalls, repairAttempts, repairSuccesses, trace
   };
 }
 
@@ -179,7 +152,7 @@ function meshVolume(mesh, objectId) {
   return Math.abs(volume / 6);
 }
 
-async function persisted(origin, fixture, baseline) {
+async function persisted(origin, fixture, baseline, scenario) {
   const path = '/api/projects/' + fixture.id;
   const head = await json(origin, path);
   const [snapshot, graph, mesh, primary, history, projects] = await Promise.all([
@@ -192,7 +165,8 @@ async function persisted(origin, fixture, baseline) {
   ]);
   const starter = fixture.objects[0];
   const box = snapshot.objects.find(object => object.id === starter.id);
-  const cutter = snapshot.objects.find(object => object.name === 'Through-hole cutter');
+  const spec = scenario.cutter;
+  const cutter = snapshot.objects.find(object => object.name === spec.name);
   const modifier = box?.modifiers?.[0];
   const step = graph.steps?.[0];
   const { modifiers, ...boxProperties } = box ?? {};
@@ -200,8 +174,8 @@ async function persisted(origin, fixture, baseline) {
   const equal = (a, b) => {
     try { assert.deepEqual(a, b); return true; } catch { return false; }
   };
-  // The 32-segment cutter approximates a circle, and the mesh uses floating-point vertices.
-  const expectedCut = Math.PI * 7 ** 2 * starter.params.height;
+  // The cutter mesh is tessellated, so compare the removed volume within tolerance.
+  const expectedCut = expectedCutVolume(scenario, starter.params.height);
   const actualCut = meshVolume(baseline, starter.id) - meshVolume(mesh, starter.id);
   return {
     singleProject: projects.length === 1 && projects[0].id === fixture.id,
@@ -209,9 +183,9 @@ async function persisted(origin, fixture, baseline) {
       && history.some(item => item.revision === head.revision),
     legacyPrimary: primary.format === 'v1',
     originalBox: equal(boxProperties, starterProperties),
-    cutter: snapshot.objects.length === 2 && cutter?.kind === 'cylinder'
-      && cutter.params.radius === 7 && cutter.params.height === 60
-      && equal(cutter.position, [4, 20, 0]),
+    cutter: snapshot.objects.length === 2 && cutter?.kind === spec.kind
+      && Object.entries(spec.params).every(([key, value]) => cutter.params[key] === value)
+      && equal(cutter.position, spec.position),
     subtractFeature: Boolean(modifiers?.length === 1 && cutter && modifier.toolId === cutter.id
       && modifier.operation === 'subtract' && graph.steps?.length === 1
       && step.id === modifier.id && step.targetId === starter.id
@@ -261,10 +235,12 @@ try {
   const compactSupported = compact.length > 0 && compact.length < full.length
     && compact.every(tool => fullNames.has(tool.name));
 
-  for (const name of profile === 'both' ? profiles : [profile]) {
+  const runs = scenarios.flatMap(scenario =>
+    (profile === 'both' ? profiles : [profile]).map(name => ({ scenario, name })));
+  for (const { scenario, name } of runs) {
     controller.signal.throwIfAborted();
     const tools = name === 'compact' ? compact : full;
-    const result = { scenario, profile: name, advertisedTools: tools.length, passed: false };
+    const result = { scenario: scenario.id, profile: name, advertisedTools: tools.length, passed: false };
     results.push(result);
     if (name === 'compact' && !compactSupported) {
       result.status = 'unsupported';
@@ -272,16 +248,16 @@ try {
     }
 
     stage = 'fixture_setup';
-    const cwd = join(scratch, name);
+    const cwd = join(scratch, `${scenario.id}-${name}`);
     await mkdir(cwd);
-    const fixture = await json(origin, '/api/projects', { name: `Synthetic ${scenario}` });
+    const fixture = await json(origin, '/api/projects', { name: `Synthetic ${scenario.id}` });
     const baseline = await json(origin, `/api/projects/${fixture.id}/mesh?revision=${fixture.revision}`);
     stage = 'model_run';
-    Object.assign(result, await model(origin, cwd, name, fixture, new Set(tools.map(tool => tool.name)),
+    Object.assign(result, await model(origin, cwd, name, fixture, scenario, new Set(tools.map(tool => tool.name)),
       controller.signal));
     stage = 'persisted_validation';
     try {
-      result.assertions = await persisted(origin, fixture, baseline);
+      result.assertions = await persisted(origin, fixture, baseline, scenario);
     } catch {
       result.assertions = null;
       result.validation = 'read_failed';
