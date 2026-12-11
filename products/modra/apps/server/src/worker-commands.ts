@@ -17,6 +17,7 @@ export const projectCommands=[
   'nativeDrop','nativeMesh','nativeExport','nativeSceneHierarchy','nativeFeatureGraph','nativeObjects',
   'nativeRenderPlan','nativeGeometryImpact',
   'nativeBrepShell','nativeBrepShellMeshSummary','nativeExportBrepShell',
+  'createShareSnapshot','readShareSnapshot','shareMesh',
   'previewMesh','cancelPreview','revisionSnapshot'
 ] as const satisfies readonly ProjectOperation[];
 

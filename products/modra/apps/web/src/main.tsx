@@ -4,7 +4,10 @@ import './style.css';
 
 const root=createRoot(document.getElementById('root')!);
 const path=window.location.pathname;
-if(path==='/admin/keys'||path==='/admin/monitor'){
+if(path==='/share'){
+  void import('./ShareViewer').then(({ShareViewer})=>root.render(<ShareViewer/>))
+    .catch(()=>root.render(<p role="alert">无法加载分享页面。</p>));
+}else if(path==='/admin/keys'||path==='/admin/monitor'){
   // Includes the Vite dev server, which serves the SPA rather than the production HTTP redirect.
   void (async()=>{
     const response=await fetch('/api/health',{cache:'no-store'});

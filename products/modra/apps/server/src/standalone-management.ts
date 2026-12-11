@@ -69,6 +69,7 @@ export function installStandaloneManagement(app:express.Express,pool:ModraWorker
   app.use((req,res,next)=>{
     if(!req.path.startsWith('/api/')&&req.path!=='/mcp')return next();
     if(!productOriginAllowed(req,res))return;
+    if(req.path.startsWith('/api/share/'))return next();
     if(req.path==='/api/health'||req.path==='/api/login'||req.path.startsWith('/api/admin/'))
       return next();
     const bearer=req.get('authorization')?.startsWith('Bearer ')

@@ -687,3 +687,22 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{ou
 .revision-review ul{padding:0;list-style:none}.revision-review li{border-top:1px solid #344254;padding:9px 0;overflow-wrap:anywhere}
 .revision-review dl{margin:5px 0}.revision-review dl div{display:flex;align-items:baseline;gap:8px}
 .revision-review dt{min-width:4em;color:#aebccd}.revision-review dd{margin:0}.revision-review .review-counts{font-weight:600}
+
+.share-shell{height:100dvh;display:flex;flex-direction:column;min-width:0;background:#11151e}
+.share-header{height:56px;min-height:56px;display:flex;align-items:center;gap:14px;padding:0 20px;background:#161b25;border-bottom:1px solid #2b3542;z-index:5}
+.share-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:#e3eaf3;font-weight:600}
+.share-revision{flex:none;padding:3px 8px;border:1px solid #40566b;border-radius:5px;color:#b9d3e8;font-size:11px;font-variant-numeric:tabular-nums}
+.share-readonly{margin-left:auto;flex:none;display:flex;align-items:center;gap:6px;color:#9db2c5;font-size:12px}
+.share-stage{flex:1;min-height:0;min-width:0;position:relative;overflow:hidden;background:#171d27}
+.share-stage canvas{display:block;width:100%;height:100%}
+.share-centered{display:grid;place-items:center;color:#a7bed3;font-size:13px}
+.share-error{display:flex;flex-direction:column;align-items:center;gap:9px;max-width:420px;padding:26px;border:1px solid #405367;border-radius:10px;background:#19232f;text-align:center}
+.share-error strong{font-size:15px;color:#e4edf6}.share-error span{color:#a8bdcc;font-size:13px;line-height:1.55}
+.share-dialog-state{margin:0;color:#a8bdcc;font-size:12px}
+.share-dialog-error{margin:0;color:#eda8b0;font-size:12px;line-height:1.5}
+.share-dialog-note{margin:0;color:#8fa5ba;font-size:11px;line-height:1.5}
+@media(max-width:600px){
+  .share-header{height:52px;min-height:52px;padding:0 12px;gap:10px}
+  .share-header .brand span{display:none}
+  .share-title{font-size:13px}.share-readonly{font-size:11px}
+}

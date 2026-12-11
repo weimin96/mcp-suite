@@ -148,6 +148,16 @@ export class ProjectRepository {
     const original=this.getVersion(id,revision);
     const file=this.v2Path(id,revision);
     if(!existsSync(file))throw new Error('此版本尚未生成 v2 迁移文件');
+    return this.readVersionV2Envelope(original,file,id,revision);
+  }
+  /** Read a migration sidecar only when it exists; used by immutable share
+   * snapshots so an un-migrated v1 revision stays a v1-only snapshot. */
+  readVersionV2Optional(id:string,revision:number):MigrationEnvelope|null{
+    const original=this.getVersion(id,revision);
+    const file=this.v2Path(id,revision);
+    return existsSync(file)?this.readVersionV2Envelope(original,file,id,revision):null;
+  }
+  private readVersionV2Envelope(original:Project,file:string,id:string,revision:number):MigrationEnvelope{
     const value=JSON.parse(readFileSync(file,'utf8')) as MigrationEnvelope;
     if(value.format!=='modra-model-document'||value.schemaVersion!==2||
       value.projectId!==id||value.revision!==revision||
