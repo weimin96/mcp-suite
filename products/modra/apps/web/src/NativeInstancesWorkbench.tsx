@@ -9,6 +9,8 @@ import {api,RevisionChangedError} from './api';
 import {NativeSceneTree} from './NativeSceneTree';
 import {NativeParametricEditors} from './NativeParametricEditors';
 import {BrepShellDialog} from './BrepShellDialog';
+import {planNativeV2Preview,type NativeV2PreviewPlan} from './nativeV2PreviewPlan';
+import {nativeV2Preview,warmNativeV2Preview} from './nativeV2Preview';
 
 const Viewport=lazy(async()=>({default:(await import('./Viewport')).Viewport}));
 type HistoryItem={sha256:string;revision:number;sceneCount:number;geometryCount:number;updatedAt:string};
@@ -102,17 +104,48 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
   const [arrayOffset,setArrayOffset]=useState<Vec3>([60,0,0]);
   const [arrayIndependent,setArrayIndependent]=useState(false);
   const [shellOpen,setShellOpen]=useState(false);
+  const [preview,setPreview]=useState<{mesh:MeshResult;objects:ModelObject[];baseRevision:number}|null>(null);
   const generation=useRef(0);
   const revisionRef=useRef(0);
   const busyRef=useRef(false);
   const projectionPending=useRef(true);
   const mounted=useRef(false);
+  const previewSequence=useRef(0);
+  const previewRequest=useRef<AbortController|null>(null);
+  const clearPreview=useCallback(()=>{
+    previewSequence.current++;
+    previewRequest.current?.abort();
+    previewRequest.current=null;
+    setPreview(null);
+  },[]);
+  const startPreview=useCallback((plan:NativeV2PreviewPlan|undefined)=>{
+    if(!plan||plan.projectId!==projectId||plan.baseRevision!==revisionRef.current){
+      clearPreview();return;
+    }
+    const sequence=++previewSequence.current;
+    previewRequest.current?.abort();
+    const request=new AbortController();
+    previewRequest.current=request;
+    void nativeV2Preview(plan,request.signal).then(module=>{
+      if(!module||request.signal.aborted||!mounted.current||
+        sequence!==previewSequence.current||plan.projectId!==projectId||
+        plan.baseRevision!==revisionRef.current)return;
+      setPreview({mesh:module,objects:plan.objects,baseRevision:plan.baseRevision});
+    }).catch(()=>{/* The server commit remains the only result. */});
+  }, [projectId,clearPreview]);
+  useEffect(()=>()=>{
+    previewSequence.current++;
+    previewRequest.current?.abort();
+    previewRequest.current=null;
+  },[]);
+  useEffect(()=>{if(branch)warmNativeV2Preview();},[branch]);
   useEffect(()=>{onBusyChange?.(saving);},[saving,onBusyChange]);
   useEffect(()=>()=>onBusyChange?.(false),[onBusyChange]);
 
   const refresh=useCallback(async()=>{
     const token=++generation.current;
     const isCurrent=()=>mounted.current&&token===generation.current;
+    clearPreview();
     projectionPending.current=true;
     setReading(true);setReadError('');
     try{
@@ -164,7 +197,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     }finally{
       if(isCurrent())setReading(false);
     }
-  },[projectId]);
+  },[projectId,clearPreview]);
   useEffect(()=>{
     mounted.current=true;
     void refresh();
@@ -193,13 +226,15 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
       events.close();
     };
   },[projectId,refresh]);
-  const submit=async(action:()=>Promise<InstanceBranch|{format:'v1'|'v2';revision:number}>)=>{
+  const submit=async(action:()=>Promise<InstanceBranch|{format:'v1'|'v2';revision:number}>,
+    plan?:NativeV2PreviewPlan)=>{
     if(projectionPending.current)return false;
     // A second action can arrive before React commits the disabled controls.
     if(busyRef.current){
       setError('上一项编辑仍在保存，请完成后重试');
       return false;
     }
+    if(plan)startPreview(plan);else clearPreview();
     busyRef.current=true;
     setSaving(true);setError('');
     try{
@@ -221,11 +256,17 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
         if(cause instanceof RevisionChangedError)void refresh();
       }
       return false;
-    }finally{busyRef.current=false;if(mounted.current)setSaving(false);}
+    }finally{
+      busyRef.current=false;
+      clearPreview();
+      if(mounted.current)setSaving(false);
+    }
   };
-  const commit=(commands:InstanceCommand[])=>{
+  const commit=(commands:InstanceCommand[],
+    previewCommand?:()=>NativeV2PreviewPlan|undefined)=>{
     if(!branch)return Promise.resolve(false);
-    return submit(()=>api.native.commit(projectId,revisionRef.current,commands));
+    return submit(()=>api.native.commit(projectId,revisionRef.current,commands),
+      previewCommand?.());
   };
   const switchPrimary=()=>{
     if(!branch)return;
@@ -292,11 +333,14 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     const object=placeNewObject(createObject(newKind),branch.document.scene.length);
     void commit([{op:'add',object}]).then(ok=>{if(ok)setSelectedId(object.id);});
   };
+  const planPreview=(commands:InstanceCommand[])=>branch?
+    planNativeV2Preview({projectId,revision:branch.document.metadata.revision,
+      document:branch.document,objects,commands}):undefined;
   const addBoolean=()=>{
     if(!selected||!booleanToolId||selected.id===booleanToolId)return;
-    void commit([{op:'add_boolean',targetId:selected.id,toolId:booleanToolId,
-      operation:booleanOperation,featureId:crypto.randomUUID()
-    }]);
+    const command={op:'add_boolean' as const,targetId:selected.id,toolId:booleanToolId,
+      operation:booleanOperation,featureId:crypto.randomUUID()};
+    void commit([command],()=>planPreview([command]));
   };
   const createGroup=()=>{
     if(!branch||groupMembers.length<2||!groupName.trim())return;
@@ -314,10 +358,13 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     void commit([{op:'detach',id:selected.id,geometryId:crypto.randomUUID()}]);
   };
   const scenePatch=(id:string,patch:Extract<InstanceCommand,{op:'scene_update'}>['patch'])=>{
-    void commit([{op:'scene_update',id,patch}]);
+    const command={op:'scene_update' as const,id,patch};
+    void commit([command],()=>planPreview([command]));
   };
   const geometryPatch=(patch:Extract<InstanceCommand,{op:'geometry_update'}>['patch'])=>{
-    if(geometryId)void commit([{op:'geometry_update',geometryId,patch}]);
+    if(!geometryId)return;
+    const command={op:'geometry_update' as const,geometryId,patch};
+    void commit([command],()=>planPreview([command]));
   };
   const sourcePatch=(patch:Extract<InstanceCommand,{op:'source_update'}>['patch'])=>{
     if(selected)void commit([{op:'source_update',id:selected.id,patch}]);
@@ -356,6 +403,10 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
     window.addEventListener('keydown',keydown);
     return()=>window.removeEventListener('keydown',keydown);
   },[branch,projectId,selectedId,booleanSteps.length,refresh,onPrimaryChanged,onCommitted]);
+
+  const displayMesh=preview?.mesh??mesh;
+  const displayObjects=preview?.objects??objects;
+  const displayPlan=preview?null:renderPlan?.mode==='instanced'?renderPlan:null;
 
   return <div className={`native-overlay ${presentation==='workspace'?'native-integrated':''}`}
     role={presentation==='workspace'?'region':'dialog'}
@@ -476,8 +527,8 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
       </aside>
       <section className="native-view">
         <Suspense fallback={<div className="native-prompt">加载三维视口…</div>}>
-          <Viewport mesh={mesh} ghostMesh={null} objects={objects}
-            nativePlan={renderPlan?.mode==='instanced'?renderPlan:null}
+          <Viewport mesh={displayMesh} ghostMesh={null} objects={displayObjects}
+            nativePlan={displayPlan}
             selectedId={selectedId} selectedComponent={null} selectedFloor={null}
             mode={busy||(booleanSteps.length>0&&mode!=='translate')?null:mode}
             projectId={projectId+':native'} fitToken={fitToken}
@@ -493,6 +544,9 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
             </button>)}
           <button type="button" onClick={()=>setFitToken(n=>n+1)}>聚焦全部</button>
         </div>
+        {preview&&<div className="preview-actions" role="status">
+          <div className="preview-label">本地 WASM 预览 · 等待服务端确认</div>
+        </div>}
       </section>
       <aside className="native-properties">
         <div className="native-section-title">{selectedGroup?'分组变换':'实例属性'}</div>
@@ -625,9 +679,7 @@ export function NativeInstancesWorkbench({projectId,onClose,onPrimaryChanged,
                 if(Number.isFinite(value)&&value>=(key==='topRadius'||key==='bevel'?0:0.001)&&
                   (key!=='segments'||Number.isInteger(value)&&value>=6&&value<=128)&&
                   value!==selected.params[key]&&geometryId)
-                  void commit([{op:'geometry_update',geometryId,patch:{
-                    params:{...selected.params,[key]:value}}}]);
-              }}/>
+                  geometryPatch({params:{...selected.params,[key]:value}});              }}/>
           </label>)}
           <NativeParametricEditors key={selected.id} object={selected}
             objects={objects} project={{...branch.document.metadata,objects,

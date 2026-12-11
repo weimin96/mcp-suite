@@ -1,4 +1,4 @@
-import type {ModelCommand,ModelObject,Project} from '@modra/shared';
+import type {BooleanOperation,ModelCommand,ModelObject,Project} from '@modra/shared';
 
 type AddBoolean=Extract<ModelCommand,{op:'add_boolean'}>;
 
@@ -18,30 +18,15 @@ function expensiveObject(object:ModelObject){
 }
 
 /**
- * Projects the dialog's intent onto a complete scene for the portable kernel.
- * It accepts either the legacy new-tool pair or a Boolean using an existing
- * standalone object, and rejects anything the whole-scene kernel would reject.
- *
- * Every original object is retained so IDs, feature order, visibility and
- * disabled modifiers keep their meaning; referenced tools stay in the scene
- * because the kernel hides them, including tools of disabled features. Only
- * the new feature is appended, and no input object or project is mutated.
+ * Applies one Boolean feature to a complete world-space scene projection.
+ * The v1 dialog and the v2 workbench both use this exact mesh-level rule:
+ * retain every object, append only the new feature to the target, and keep
+ * referenced tools because the kernel hides them throughout, including tools
+ * of disabled features. No input object or project is mutated.
  */
-export function planBooleanPreview(project:Project,commands:ModelCommand[]):ModelObject[]|undefined{
-  if(project.brepShells?.length)return;
-  let added:ModelObject|undefined;
-  let feature:AddBoolean;
-  if(commands.length===2){
-    const [first,second]=commands;
-    if(first.op!=='add'||second.op!=='add_boolean'||second.toolId!==first.object.id)return;
-    added=first.object;feature=second;
-  }else if(commands.length===1){
-    const [only]=commands;
-    if(only.op!=='add_boolean')return;
-    feature=only;
-  }else return;
-
-  const objects=added?[...project.objects,added]:[...project.objects];
+export function planBooleanAddition(objects:ModelObject[],
+  feature:{targetId:string;toolId:string;operation:BooleanOperation;featureId:string}
+):ModelObject[]|undefined{
   if(objects.length>maxObjects)return;
   const byId=new Map<string,ModelObject>();
   for(const object of objects){
@@ -80,4 +65,31 @@ export function planBooleanPreview(project:Project,commands:ModelCommand[]):Mode
   }:object);
   if(projected.filter(expensiveObject).length>1)return;
   return projected;
+}
+
+/**
+ * Projects the dialog's intent onto a complete scene for the portable kernel.
+ * It accepts either the legacy new-tool pair or a Boolean using an existing
+ * standalone object, and rejects anything the whole-scene kernel would reject.
+ *
+ * Every original object is retained so IDs, feature order, visibility and
+ * disabled modifiers keep their meaning; referenced tools stay in the scene
+ * because the kernel hides them, including tools of disabled features. Only
+ * the new feature is appended, and no input object or project is mutated.
+ */
+export function planBooleanPreview(project:Project,commands:ModelCommand[]):ModelObject[]|undefined{
+  if(project.brepShells?.length)return;
+  let added:ModelObject|undefined;
+  let feature:AddBoolean;
+  if(commands.length===2){
+    const [first,second]=commands;
+    if(first.op!=='add'||second.op!=='add_boolean'||second.toolId!==first.object.id)return;
+    added=first.object;feature=second;
+  }else if(commands.length===1){
+    const [only]=commands;
+    if(only.op!=='add_boolean')return;
+    feature=only;
+  }else return;
+  const objects=added?[...project.objects,added]:[...project.objects];
+  return planBooleanAddition(objects,feature);
 }
