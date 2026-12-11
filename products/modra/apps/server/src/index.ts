@@ -293,6 +293,14 @@ app.get('/api/projects/:id/exact-cad/step',modelRoute(async(service,req,res)=>{
     'Content-Disposition':`attachment; filename="exact-cad-r${revision}-${outputId}.step"`});
   res.send(Buffer.from(result.buffer));
 }));
+app.get('/api/projects/:id/exact-cad/mesh.bin',modelRoute(async(service,req,res)=>{
+  const revision=revisionSchema.parse(z.coerce.number().parse(req.query.revision));
+  const outputId=exactCadOutputId.parse(req.query.outputId);
+  const result=await service.exactCadMesh(projectId(req),revision,outputId);
+  res.set({'Content-Type':'application/octet-stream','Cache-Control':'no-store',
+    'X-Content-Type-Options':'nosniff'});
+  res.send(Buffer.from(encodeMeshBinary(result.mesh)));
+}));
 // IFC4 reference attachment. The body is exact file bytes, never a path. The
 // parser runs inside the project worker with its own bounded process limits.
 app.post('/api/projects/:id/ifc-references',

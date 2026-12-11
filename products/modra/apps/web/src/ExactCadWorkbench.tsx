@@ -1,8 +1,9 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {
-  Check,Download,DraftingCompass,FileJson,Info,RefreshCcw,Trash2,X
+  Box,Check,Download,DraftingCompass,FileJson,Info,RefreshCcw,Trash2,X
 } from 'lucide-react';
 import {api,downloadExactCadStep,RevisionChangedError} from './api';
+import {ExactCadMesh} from './ExactCadMesh';
 import {
   buildExactCadFeaturePatch,exactCadFeatureLabel,exactCadParameterFields,
   formatExactCadDocument,formatMeasurement,formatMeasurementVector,
@@ -155,18 +156,24 @@ function ParameterField({field,feature,value,options,disabled,onChange}:{
   </fieldset>;
 }
 
-function OutputCard({output,revision,downloading,disabled,onDownload}:{
-  output:ExactCadOutput;revision:number;downloading:boolean;disabled:boolean;
-  onDownload:()=>void;
+function OutputCard({output,revision,downloading,disabled,viewing,onDownload,onToggleMesh}:{
+  output:ExactCadOutput;revision:number;downloading:boolean;disabled:boolean;viewing:boolean;
+  onDownload:()=>void;onToggleMesh:()=>void;
 }){
   const inspection:ExactCadInspection=output.inspection;
   return <article className="exact-cad-output">
     <div className="exact-cad-output-heading">
       <strong title={output.outputId}>{output.outputId}</strong>
       <span title={output.featureId}>{output.featureId}</span>
-      <button type="button" className="icon-button" disabled={disabled||downloading}
-        title={`下载 ${output.outputId} STEP`} aria-label={`下载 ${output.outputId} STEP`}
-        onClick={onDownload}><Download size={15}/></button>
+      <span className="exact-cad-output-actions">
+        <button type="button" className="icon-button" disabled={disabled}
+          title={viewing?'关闭精确三角化':'查看精确三角化'}
+          aria-label={viewing?'关闭精确三角化':'查看精确三角化'}
+          aria-pressed={viewing} onClick={onToggleMesh}><Box size={15}/></button>
+        <button type="button" className="icon-button" disabled={disabled||downloading}
+          title={`下载 ${output.outputId} STEP`} aria-label={`下载 ${output.outputId} STEP`}
+          onClick={onDownload}><Download size={15}/></button>
+      </span>
     </div>
     {!inspection.valid&&<span className="exact-cad-output-invalid">无效几何</span>}
     <dl className="exact-cad-metrics">
@@ -202,6 +209,7 @@ export function ExactCadWorkbench({projectId,projectRevision,onClose,onRevisionC
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [stepOutput,setStepOutput]=useState<string|null>(null);
+  const [viewedOutput,setViewedOutput]=useState<string|null>(null);
   const dialogRef=useRef<HTMLDivElement|null>(null);
   const mounted=useRef(false);
   const generation=useRef(0);
@@ -232,6 +240,7 @@ export function ExactCadWorkbench({projectId,projectRevision,onClose,onRevisionC
     }
     const nextSnapshot={projectId:response.projectId,revision:response.revision,document,outputs};
     snapshotRef.current=nextSnapshot;setSnapshot(nextSnapshot);
+    setViewedOutput(null);
     setOutputError(nextOutputError);
     const features=document?.features??[];
     const previous=options.preserveDraft
@@ -536,6 +545,8 @@ export function ExactCadWorkbench({projectId,projectRevision,onClose,onRevisionC
           </section>
           <aside className="exact-cad-pane exact-cad-outputs">
             <div className="exact-cad-pane-header"><strong>精确输出</strong><span>{snapshot.outputs.length}</span></div>
+            {viewedOutput&&<ExactCadMesh projectId={projectId} revision={snapshot.revision}
+              outputId={viewedOutput} onClose={()=>setViewedOutput(null)}/>}
             <div className="exact-cad-output-list">
               {outputError
                 ?<p className="exact-cad-field-error" role="alert">{outputError}</p>
@@ -544,6 +555,9 @@ export function ExactCadWorkbench({projectId,projectRevision,onClose,onRevisionC
                   :snapshot.outputs.map(output=><OutputCard key={output.outputId}
                     output={output} revision={snapshot.revision}
                     downloading={stepOutput===output.outputId} disabled={busy||loading}
+                    viewing={viewedOutput===output.outputId}
+                    onToggleMesh={()=>setViewedOutput(current=>
+                      current===output.outputId?null:output.outputId)}
                     onDownload={()=>void downloadStep(output)}/>)}
             </div>
           </aside>

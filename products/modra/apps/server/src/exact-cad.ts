@@ -9,12 +9,13 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {z} from 'zod';
 import {
-  CadError,applyParameterPatch,createCadSnapshot,createCliInvoker,parseCadDocument,
-  replayDocument,replaySnapshot,type CadCliInvoker,type CadDocument,type CadParameterPatch
+  CadError,MAX_MESH_LINEAR_DEFLECTION_MM,applyParameterPatch,createCadSnapshot,
+  createCliInvoker,parseCadDocument,replayDocument,replaySnapshot,tessellateDocument,
+  type CadCliInvoker,type CadDocument,type CadParameterPatch
 } from '@modra/cad-features';
 import {
   exactCadStepPath,type ExactCadDocumentView,type ExactCadOutputMetadata,
-  type ExactCadSnapshot,type ExactCadView
+  type ExactCadSnapshot,type ExactCadView,type MeshPart,type MeshResult
 } from '@modra/shared';
 import {cadExecutable} from './cad-kernel.js';
 import {GeometryUnavailableError} from './geometry-capability.js';
@@ -179,8 +180,8 @@ export function exactCadView(projectId:string,revision:number,source:'v1'|'v2',
       mesh:null
     })),
     // The ordinary project mesh is a separate representation and must not be
-    // presented as the exact shape. A future kernel tessellate command can add
-    // an explicit exact tessellation without changing this contract.
+    // presented as the exact shape. The explicit exact tessellation is served
+    // by the separate bounded mesh endpoint instead of this metadata view.
     mesh:null
   };
   return {projectId,revision,source,exactCad};
@@ -230,4 +231,89 @@ export async function replayExactCadStep(projectId:string,revision:number,
   }finally{
     rmSync(directory,{recursive:true,force:true});
   }
+}
+
+export interface ExactCadMeshResult{
+  projectId:string;
+  revision:number;
+  outputId:string;
+  featureId:string;
+  mesh:MeshResult;
+}
+
+const EXACT_MESH_MIN_DEFLECTION_MM=0.2;
+const EXACT_MESH_BOUNDING_DIVISIONS=1024;
+const EXACT_MESH_ANGULAR_DEFLECTION_RADIANS=0.35;
+
+/** Re-validate the committed revision with a real replay, then tessellate only
+ * the selected output in an independent kernel process. The result is a real
+ * OCCT triangle mesh converted from CAD Z-up to Modra Y-up; it never reuses the
+ * ordinary project mesh. */
+export async function replayExactCadMesh(projectId:string,revision:number,
+  outputId:string,snapshot:ExactCadSnapshot):Promise<ExactCadMeshResult>{
+  const stored=parseExactCadSnapshot(snapshot);
+  const output=stored.document.outputs.find(candidate=>candidate.id===outputId);
+  if(!output)
+    throw new ExactCadError('exact_cad_output_not_found',
+      `精确 CAD 输出不存在：${outputId}`,404,{projectId,revision,outputId});
+  const cadInvoker=invoker();
+  const validation=await replaySnapshot(cadInvoker,
+    createCadSnapshot(stored.document,String(revision)),
+    {expectedRevision:String(revision)}).catch(cadFailure);
+  const measured=validation.outputs.find(candidate=>candidate.outputId===outputId);
+  if(!measured)
+    throw new ExactCadError('exact_cad_mesh_mismatch',
+      '精确 CAD 回放没有返回要求的输出',500,{projectId,revision,outputId});
+  const bounds=measured.inspection.bounds;
+  const extent=Math.max(
+    bounds.max[0]-bounds.min[0],
+    bounds.max[1]-bounds.min[1],
+    bounds.max[2]-bounds.min[2]
+  );
+  const linearDeflection=Math.min(MAX_MESH_LINEAR_DEFLECTION_MM,
+    Math.max(EXACT_MESH_MIN_DEFLECTION_MM,extent/EXACT_MESH_BOUNDING_DIVISIONS));
+  const tessellation=await tessellateDocument(cadInvoker,stored.document,{
+    outputId,linearDeflection,
+    angularDeflection:EXACT_MESH_ANGULAR_DEFLECTION_RADIANS
+  }).catch(cadFailure);
+  if(tessellation.outputId!==outputId||
+    tessellation.featureId!==output.featureId)
+    throw new ExactCadError('exact_cad_mesh_mismatch',
+      '三角化结果与要求的精确 CAD 输出不一致',500,{outputId});
+  return {projectId,revision,outputId,featureId:output.featureId,
+    mesh:toMeshResult(outputId,tessellation.positions,tessellation.normals,
+      tessellation.indices)};
+}
+
+type CadVector=readonly [number,number,number];
+
+function toMeshResult(outputId:string,positions:readonly CadVector[],
+  normals:readonly CadVector[],indices:readonly number[]):MeshResult{
+  const vertexCount=positions.length;
+  const modraPositions=new Float32Array(vertexCount*3);
+  const modraNormals=new Float32Array(vertexCount*3);
+  const min:[number,number,number]=[Infinity,Infinity,Infinity];
+  const max:[number,number,number]=[-Infinity,-Infinity,-Infinity];
+  for(let index=0;index<vertexCount;index++){
+    const position=positions[index]!;
+    const normal=normals[index]!;
+    // CAD kernel coordinates are Z-up millimeters; Modra world is Y-up.
+    const value:[number,number,number]=[position[0],position[2],-position[1]];
+    modraPositions[index*3]=value[0];
+    modraPositions[index*3+1]=value[1];
+    modraPositions[index*3+2]=value[2];
+    modraNormals[index*3]=normal[0];
+    modraNormals[index*3+1]=normal[2];
+    modraNormals[index*3+2]=-normal[1];
+    for(let axis=0;axis<3;axis++){
+      if(value[axis]<min[axis])min[axis]=value[axis];
+      if(value[axis]>max[axis])max[axis]=value[axis];
+    }
+  }
+  const part:MeshPart={
+    id:outputId,name:outputId,ownerId:outputId,color:'#7fc8ff',
+    positions:modraPositions,normals:modraNormals,
+    indices:Uint32Array.from(indices)
+  };
+  return {parts:[part],triangles:indices.length/3,bounds:{min,max}};
 }

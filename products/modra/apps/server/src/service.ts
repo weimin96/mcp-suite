@@ -4,7 +4,7 @@ import {z} from 'zod';
 import {exportCadObject,inspectCad,type CadCommands,type CadSelector,type CadIntersection} from './cad-kernel.js';
 import {
   ExactCadError,exactCadView,parseExactCadSnapshot,patchExactCadDocument,
-  replayExactCadDocument,replayExactCadStep
+  replayExactCadDocument,replayExactCadMesh,replayExactCadStep
 } from './exact-cad.js';
 import type {CadDocument,CadParameterPatch} from '@modra/cad-features';
 import type {ExactCadSnapshot} from '@modra/shared';
@@ -706,6 +706,13 @@ export class ModraService {
     if(!snapshot)
       throw new ExactCadError('exact_cad_not_found','此项目修订没有精确 CAD 文档',404);
     return replayExactCadStep(id,revision,outputId,snapshot);
+  }
+  async exactCadMesh(id:string,revision:number,outputId:string){
+    const project=this.getVersion(id,revision);
+    const snapshot=project.exactCad;
+    if(!snapshot)
+      throw new ExactCadError('exact_cad_not_found','此项目修订没有精确 CAD 文档',404);
+    return replayExactCadMesh(id,revision,outputId,snapshot);
   }
   private renderHeadMesh(head:ReturnType<ModraService['activeHead']>){
     return head.format==='v2'?this.renderNative(head.branch).mesh:this.render(head.project).mesh;

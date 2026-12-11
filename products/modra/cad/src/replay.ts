@@ -8,6 +8,7 @@
  * The probe is never skipped when a blend exists, so a stale edge fails before
  * the final batch, STEP export or output measurements are produced.
  */
+import { Buffer } from 'node:buffer';
 import { isAbsolute } from 'node:path';
 import {
   compileDocument,
@@ -17,14 +18,24 @@ import {
 import type { CadCliInvoker } from './cli.ts';
 import { CadError } from './errors.ts';
 import type {
+  CadCliCommand,
   CadCliSuccess,
   CadDistance,
   CadInspection,
+  CadTessellation,
   CadTopologyEdge,
   CadTopologySnapshot,
 } from './protocol.ts';
 import {
+  MAX_CLI_COMMANDS,
+  MAX_MESH_ANGULAR_DEFLECTION_RADIANS,
+  MAX_MESH_LINEAR_DEFLECTION_MM,
+  MAX_MESH_TRIANGLES,
+  MAX_MESH_VERTICES,
+  MAX_REQUEST_BYTES,
   MAX_STEP_BYTES,
+  MIN_MESH_ANGULAR_DEFLECTION_RADIANS,
+  MIN_MESH_LINEAR_DEFLECTION_MM,
   parseCadDocument,
   type CadDocument,
   type CadEdgeReference,
@@ -238,6 +249,182 @@ export async function replaySnapshot(
   const { expectedRevision: _expectedRevision, ...replayOptions } = options;
   const result = await replayDocument(invoker, snapshot.document, replayOptions);
   return { ...result, revision: snapshot.revision };
+}
+
+export interface CadTessellateOptions {
+  /** Output node to tessellate. The command targets its source feature. */
+  readonly outputId: string;
+  readonly linearDeflection: number;
+  readonly angularDeflection: number;
+}
+
+export interface CadTessellatedOutput {
+  readonly outputId: string;
+  readonly featureId: string;
+  readonly positions: readonly Vec3[];
+  readonly normals: readonly Vec3[];
+  readonly indices: readonly number[];
+}
+
+/** Rebuild the full feature batch and tessellate one output in a fresh kernel
+ * process. The caller must validate topology with `replaySnapshot` first; this
+ * function only parses the bounded tessellation result. */
+export async function tessellateDocument(
+  invoker: CadCliInvoker,
+  document: CadDocument,
+  options: CadTessellateOptions,
+): Promise<CadTessellatedOutput> {
+  if (typeof invoker !== 'function') {
+    throw new CadError('invalid_option', 'invoker must be a function');
+  }
+  validateTessellateOptions(options);
+  const plan = compileDocument(document);
+  const output = plan.outputs.find(
+    (candidate) => candidate.id === options.outputId,
+  );
+  if (output === undefined) {
+    throw new CadError(
+      'invalid_option',
+      `tessellate output does not exist: ${options.outputId}`,
+      { outputId: options.outputId },
+    );
+  }
+
+  const commands: CadCliCommand[] = [
+    ...plan.featureCommands,
+    {
+      op: 'tessellate',
+      id: output.featureId,
+      linear_deflection: options.linearDeflection,
+      angular_deflection: options.angularDeflection,
+    },
+  ];
+  if (commands.length > MAX_CLI_COMMANDS) {
+    throw new CadError(
+      'limit_exceeded',
+      `tessellate batch must contain at most ${MAX_CLI_COMMANDS} commands`,
+      { commandCount: commands.length, maximum: MAX_CLI_COMMANDS },
+    );
+  }
+  const request = { version: 1 as const, commands };
+  const requestBytes = Buffer.byteLength(JSON.stringify(request), 'utf8');
+  if (requestBytes > MAX_REQUEST_BYTES) {
+    throw new CadError(
+      'limit_exceeded',
+      `tessellate request exceeds ${MAX_REQUEST_BYTES} bytes`,
+      { requestBytes, maximum: MAX_REQUEST_BYTES },
+    );
+  }
+
+  const response = await invoker(request);
+  const value = resultAt(
+    response,
+    commands.length - 1,
+    `tessellate ${options.outputId}`,
+  );
+  const tessellation = parseTessellation(value, output.featureId);
+  return {
+    outputId: output.id,
+    featureId: output.featureId,
+    positions: tessellation.positions,
+    normals: tessellation.normals,
+    indices: tessellation.indices,
+  };
+}
+
+function validateTessellateOptions(options: CadTessellateOptions): void {
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new CadError('invalid_option', 'tessellate options must be an object');
+  }
+  for (const key of Object.keys(options)) {
+    if (!['outputId', 'linearDeflection', 'angularDeflection'].includes(key)) {
+      throw new CadError(
+        'invalid_option',
+        `tessellate option is not supported: ${key}`,
+      );
+    }
+  }
+  if (
+    typeof options.outputId !== 'string' ||
+    !/^[A-Za-z0-9_-]{1,128}$/u.test(options.outputId)
+  ) {
+    throw new CadError('invalid_option', 'tessellate outputId is invalid');
+  }
+  if (
+    !Number.isFinite(options.linearDeflection) ||
+    options.linearDeflection < MIN_MESH_LINEAR_DEFLECTION_MM ||
+    options.linearDeflection > MAX_MESH_LINEAR_DEFLECTION_MM
+  ) {
+    throw new CadError(
+      'invalid_option',
+      `linearDeflection must be between ${MIN_MESH_LINEAR_DEFLECTION_MM} and ${MAX_MESH_LINEAR_DEFLECTION_MM} mm`,
+    );
+  }
+  if (
+    !Number.isFinite(options.angularDeflection) ||
+    options.angularDeflection < MIN_MESH_ANGULAR_DEFLECTION_RADIANS ||
+    options.angularDeflection > MAX_MESH_ANGULAR_DEFLECTION_RADIANS
+  ) {
+    throw new CadError(
+      'invalid_option',
+      `angularDeflection must be between ${MIN_MESH_ANGULAR_DEFLECTION_RADIANS} and ${MAX_MESH_ANGULAR_DEFLECTION_RADIANS} radians`,
+    );
+  }
+}
+
+function parseTessellation(
+  value: unknown,
+  expectedId: string,
+): CadTessellation {
+  const mesh = recordValue(value, 'tessellate');
+  if (mesh.id !== expectedId) {
+    throw invalidResponse(
+      `tessellate id ${String(mesh.id)} does not match ${expectedId}`,
+    );
+  }
+  if (
+    !Array.isArray(mesh.positions) ||
+    !Array.isArray(mesh.normals) ||
+    !Array.isArray(mesh.indices)
+  ) {
+    throw invalidResponse('tessellate must contain positions, normals and indices');
+  }
+  const vertexCount = mesh.positions.length;
+  if (vertexCount < 1 || vertexCount > MAX_MESH_VERTICES) {
+    throw invalidResponse(
+      `tessellate vertex count must be 1-${MAX_MESH_VERTICES}`,
+    );
+  }
+  if (mesh.normals.length !== vertexCount) {
+    throw invalidResponse(
+      `tessellate has ${mesh.normals.length} normals for ${vertexCount} vertices`,
+    );
+  }
+  if (
+    mesh.indices.length < 3 ||
+    mesh.indices.length > MAX_MESH_TRIANGLES * 3 ||
+    mesh.indices.length % 3 !== 0
+  ) {
+    throw invalidResponse(
+      `tessellate index count must be 3-${MAX_MESH_TRIANGLES * 3} and a multiple of three`,
+    );
+  }
+  const positions = mesh.positions.map((position, index) =>
+    vectorValue(position, `tessellate.positions[${index}]`),
+  );
+  const normals = mesh.normals.map((normal, index) =>
+    vectorValue(normal, `tessellate.normals[${index}]`),
+  );
+  const indices = mesh.indices.map((index, position) => {
+    const parsed = countValue(index, `tessellate.indices[${position}]`);
+    if (parsed >= vertexCount) {
+      throw invalidResponse(
+        `tessellate.indices[${position}] is outside ${vertexCount} vertices`,
+      );
+    }
+    return parsed;
+  });
+  return { id: expectedId, positions, normals, indices };
 }
 
 function validateReplayOptions(options: CadReplayOptions): void {

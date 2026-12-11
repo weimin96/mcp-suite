@@ -20,7 +20,7 @@ export const projectCommands=[
   'nativeBrepShell','nativeBrepShellMeshSummary','nativeExportBrepShell',
   'createShareSnapshot','readShareSnapshot','shareMesh',
   'previewMesh','cancelPreview','revisionSnapshot','projectArtifact','projectClearance','cadInspect',
-  'exactCadGet','exactCadSet','exactCadPatch','exactCadClear','exactCadStep'
+  'exactCadGet','exactCadSet','exactCadPatch','exactCadClear','exactCadStep','exactCadMesh'
 ] as const satisfies readonly ProjectOperation[];
 
 type ProjectCommand=typeof projectCommands[number];

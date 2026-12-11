@@ -14,6 +14,15 @@ export interface CadCliRequest {
   commands: CadCliCommand[];
 }
 
+/** Exact output tessellation. Tolerances are absolute chordal deflection in
+ * millimeters and angular deflection in radians. */
+export interface CadTessellationRequest {
+  op: 'tessellate';
+  id: string;
+  linear_deflection: number;
+  angular_deflection: number;
+}
+
 export type CadCliCommand =
   | { op: 'kernel_info' }
   | { op: 'box'; id: string; size: Vec3; origin: Vec3 }
@@ -80,7 +89,8 @@ export type CadCliCommand =
   | { op: 'distance'; a: string; b: string }
   | { op: 'inspect'; id: string }
   | { op: 'topology'; id: string }
-  | { op: 'export_step'; id: string };
+  | { op: 'export_step'; id: string }
+  | CadTessellationRequest;
 
 export interface CadCliFailure {
   version: 1;
@@ -145,4 +155,12 @@ export interface CadDistance {
   distance: number;
   on_a: Vec3;
   on_b: Vec3;
+}
+
+/** Raw kernel tessellation in the shape's Z-up millimeter model coordinates. */
+export interface CadTessellation {
+  id: string;
+  positions: readonly Vec3[];
+  normals: readonly Vec3[];
+  indices: readonly number[];
 }

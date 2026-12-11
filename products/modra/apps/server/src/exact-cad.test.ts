@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import type {ExactCadView} from '@modra/shared';
+import {decodeMeshBinary} from '@modra/shared';
 import {ProjectRepository} from './repository.js';
 import {ConflictError,ModraService} from './service.js';
 import {createRemoteService} from './remote-service.js';
@@ -15,7 +16,7 @@ import {ExactCadError,parseExactCadSnapshot} from './exact-cad.js';
 import {api} from './test-http-fixture.js';
 
 const KERNEL_BINARY=process.env.MODRA_CAD_KERNEL_BIN??process.env.MODRA_CAD_KERNEL??
-  '/tmp/modra-t28-target.w9Nh1q/release/modra-cad-kernel';
+  '/tmp/modra-t39-occt-target/release/modra-cad-kernel';
 const KERNEL_SKIP=existsSync(KERNEL_BINARY)?false:
   `exact CAD kernel not found at ${KERNEL_BINARY}; set MODRA_CAD_KERNEL_BIN`;
 process.env.MODRA_CAD_KERNEL_BIN=KERNEL_BINARY;
@@ -38,7 +39,7 @@ function exactCadService(root:string){
   return new ModraService(new ProjectRepository(root));
 }
 
-test('exact CAD commits replay real volume, preserve ordinary mesh and survive travel, share and restart',{
+test('exact CAD commits replay real volume and tessellation, preserve ordinary mesh and survive travel, share and restart',{
   skip:KERNEL_SKIP,timeout:180_000
 },async()=>{
   const root=mkdtempSync(join(tmpdir(),'modra-exact-v1-'));
@@ -58,6 +59,30 @@ test('exact CAD commits replay real volume, preserve ordinary mesh and survive t
     assert.match(set.exactCad!.outputs[0]!.stepDownloadPath,
       new RegExp(`/api/projects/${project.id}/exact-cad/step\\?revision=2&outputId=plate-out$`));
     assert.equal(set.exactCad!.outputs[0]!.centerOfMassMm[0],10);
+
+    // The tessellation is real triangle geometry in Modra's Y-up frame. A
+    // 20x20x4 OCCT box at the origin becomes [0,0,-20]..[20,4,0].
+    const mesh=await service.exactCadMesh(project.id,2,'plate-out');
+    assert.equal(mesh.revision,2);
+    assert.equal(mesh.outputId,'plate-out');
+    assert.equal(mesh.featureId,'plate');
+    assert.equal(mesh.mesh.triangles,12);
+    assert.equal(mesh.mesh.parts.length,1);
+    const part=mesh.mesh.parts[0]!;
+    assert.equal(part.id,'plate-out');
+    assert.equal(part.name,'plate-out');
+    assert.equal(part.positions.length,24*3);
+    assert.equal(part.normals.length,part.positions.length);
+    assert.equal(part.indices.length,36);
+    for(const index of part.indices)assert.ok(index<24,'index must address a tessellated vertex');
+    const meshBounds=mesh.mesh.bounds!;
+    closeTo(meshBounds.min[0],0);
+    closeTo(meshBounds.min[1],0);
+    closeTo(meshBounds.min[2],-20);
+    closeTo(meshBounds.max[0],20);
+    closeTo(meshBounds.max[1],4);
+    closeTo(meshBounds.max[2],0);
+    await assert.rejects(service.exactCadMesh(project.id,2,'missing-out'),/输出不存在/);
 
     // The exact document is revision metadata only. It must not alter the
     // ordinary parametric mesh, mesh quality or existing mesh exports.
@@ -141,6 +166,9 @@ test('exact CAD is stored in ModelDocument metadata for v2 and follows native hi
 
     const step=await service.exactCadStep(project.id,2,'plate-out');
     assert.equal(step.buffer.subarray(0,13).toString('ascii'),'ISO-10303-21;');
+    const v2Mesh=await service.exactCadMesh(project.id,2,'plate-out');
+    assert.equal(v2Mesh.mesh.triangles,12);
+    closeTo(v2Mesh.mesh.bounds!.max[1],4);
 
     const undone=service.nativeTravel(project.id,2,'undo');
     assert.equal(undone.document.metadata.revision,3);
@@ -265,7 +293,7 @@ test('MCP exact CAD tools use a scoped worker, real STEP bytes and revision guar
   assert.equal(cleared.exactCad,null);
 });
 
-test('HTTP exact CAD contract returns typed DTOs, guarded STEP bytes and space/version errors',{
+test('HTTP exact CAD contract returns typed DTOs, guarded STEP and mesh bytes and space/version errors',{
   skip:KERNEL_SKIP,timeout:180_000
 },async t=>{
   const admin=randomBytes(32).toString('hex');
@@ -312,6 +340,29 @@ test('HTTP exact CAD contract returns typed DTOs, guarded STEP bytes and space/v
   const bytes=Buffer.from(await step.arrayBuffer());
   assert.equal(bytes.subarray(0,13).toString('ascii'),'ISO-10303-21;');
   assert.ok(bytes.length>100);
+
+  const meshResponse=await request(`${path}/mesh.bin?revision=3&outputId=plate-out`,'GET',owner);
+  assert.equal(meshResponse.status,200);
+  assert.match(meshResponse.headers.get('content-type')!, /^application\/octet-stream/);
+  assert.equal(meshResponse.headers.get('cache-control'),'no-store');
+  const mesh=decodeMeshBinary(await meshResponse.arrayBuffer());
+  assert.equal(mesh.triangles,12);
+  assert.equal(mesh.parts.length,1);
+  const meshPart=mesh.parts[0]!;
+  assert.equal(meshPart.name,'plate-out');
+  assert.equal(meshPart.indices.length,36);
+  const meshBounds=mesh.bounds!;
+  closeTo(meshBounds.min[0],0);
+  closeTo(meshBounds.min[1],0);
+  closeTo(meshBounds.min[2],-20);
+  closeTo(meshBounds.max[0],24);
+  closeTo(meshBounds.max[1],4);
+  closeTo(meshBounds.max[2],0);
+
+  assert.equal((await request(`${path}/mesh.bin?revision=3&outputId=missing`,'GET',owner)).status,404);
+  assert.equal((await request(`${path}/mesh.bin?revision=3&outputId=plate-out`,'GET',other)).status,404);
+  assert.equal((await request(`${path}/mesh.bin?revision=3`,'GET',owner)).status,400);
+  assert.equal((await request(`${path}/mesh.bin?revision=3&outputId=..%2Fescape`,'GET',owner)).status,400);
 
   assert.equal((await request(`${path}/step?revision=3&outputId=missing`,'GET',owner)).status,404);
   assert.equal((await request(`${path}/step?revision=3&outputId=plate-out`,'GET',other)).status,404);

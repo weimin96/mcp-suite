@@ -27,6 +27,14 @@ export const MAX_COORDINATE_MM = 1_000_000;
 export const MAX_DIMENSION_MM = 1_000_000;
 export const MAX_TRANSFORM_SCALAR = 1_000_000;
 
+/** One kernel tessellation is bounded independently of the JSON batch limit. */
+export const MAX_MESH_VERTICES = 32_768;
+export const MAX_MESH_TRIANGLES = 65_536;
+export const MIN_MESH_LINEAR_DEFLECTION_MM = 0.001;
+export const MAX_MESH_LINEAR_DEFLECTION_MM = 1_000_000;
+export const MIN_MESH_ANGULAR_DEFLECTION_RADIANS = 0.02;
+export const MAX_MESH_ANGULAR_DEFLECTION_RADIANS = Math.PI;
+
 export type Vec3 = readonly [number, number, number];
 export type CadBooleanOperation = 'union' | 'subtract' | 'intersect';
 export type CadCurveKind = 'line' | 'circle' | 'ellipse' | 'spline' | 'other';
