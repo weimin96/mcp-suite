@@ -14,7 +14,7 @@ COPY packages/share-contracts ./packages/share-contracts
 
 FROM workspace AS frontend
 RUN npm ci --no-audit --no-fund --include=dev --workspace @modra/server --workspace @modra/web --include-workspace-root
-RUN npm run build:control-client && npm run build -w @modra/server && npm run build -w @modra/web
+RUN npm run build:share-contracts && npm run build:control-client && npm run build -w @modra/server && npm run build -w @modra/web
 
 FROM workspace AS runtime-deps
 RUN npm ci --no-audit --no-fund --omit=dev --workspace @modra/server \

@@ -8,7 +8,7 @@ COPY packages/control-contracts ./packages/control-contracts
 COPY packages/share-contracts ./packages/share-contracts
 COPY packages/sqlite-file-backup ./packages/sqlite-file-backup
 COPY apps/control-plane ./apps/control-plane
-RUN npm run build -w @mcp-suite/control-plane && npm prune --omit=dev --workspace @mcp-suite/control-plane --include-workspace-root=false
+RUN npm run build -w @mcp-suite/share-contracts && npm run build -w @mcp-suite/control-plane && npm prune --omit=dev --workspace @mcp-suite/control-plane --include-workspace-root=false
 FROM node:24-bookworm-slim
 WORKDIR /suite/apps/control-plane
 COPY --from=build /suite/node_modules /suite/node_modules
