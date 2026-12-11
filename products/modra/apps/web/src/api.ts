@@ -1,5 +1,6 @@
 import type {ControlProduct,RuntimeSummary} from '@mcp-suite/control-contracts';
 import {decodeMeshBinary,type BrepSewReport,type BrepShellMeshSummary,type FeatureGraph,type FeatureRebuildPlan,type GeometryStatus,type IfcReferenceDetail,type IfcReferenceSummary,type InstanceBranch,type InstanceCommand,type MeshResult,type ModelCommand,type ModelObject,type NativeGeometryImpact,type NativeRenderPlan,type Project,type SceneHierarchy,type VersionSummary,type RevisionObjectComparison,type WorkbenchSnapshot} from '@modra/shared';
+import {decodeExactCadView,exactCadStepFileName,type ExactCadFeaturePatch} from './exactCad';
 
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
   const res=await fetch(path,{
@@ -57,6 +58,27 @@ export async function downloadMeshArtifact(project:Pick<Project,'id'|'revision'>
   const link=document.createElement('a');
   link.href=url;
   link.download=`model-${source}-r${project.revision}.${format}`;
+  link.click();
+  window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+/** Download the real STEP bytes produced for one exact output revision.
+ * The URL contains only revision and output ID; no path is accepted.
+ */
+export async function downloadExactCadStep(id:string,revision:number,outputId:string){
+  const query=new URLSearchParams({revision:String(revision),outputId});
+  const response=await fetch(`/api/projects/${id}/exact-cad/step?${query}`,{cache:'no-store'});
+  if(!response.ok){
+    const body=await response.json().catch(()=>({error:response.statusText}));
+    if(response.status===409)throw new RevisionChangedError(body.error??'项目版本已变化');
+    throw new Error(body.error??'STEP 下载失败');
+  }
+  const blob=await response.blob();
+  if(!blob.size)throw new Error('STEP 文件为空');
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement('a');
+  link.href=url;
+  link.download=exactCadStepFileName(outputId,revision);
   link.click();
   window.setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
@@ -122,6 +144,19 @@ export const api={
   mesh:(id:string,revision?:number)=>binaryMesh(`/api/projects/${id}/mesh.bin${revision===undefined?'':`?revision=${revision}`}`),
   geometryStatus:(id:string,revision?:number)=>request<GeometryStatus>(
     `/api/projects/${id}/geometry-status${revision===undefined?'':`?revision=${revision}`}`),
+  exactCad:{
+    get:(id:string,revision:number)=>request<unknown>(
+      `/api/projects/${id}/exact-cad?revision=${revision}`).then(decodeExactCadView),
+    save:(id:string,baseRevision:number,document:unknown)=>post<unknown>(
+      `/api/projects/${id}/exact-cad`,{baseRevision,document}).then(decodeExactCadView),
+    patch:(id:string,baseRevision:number,patch:ExactCadFeaturePatch)=>
+      request<unknown>(`/api/projects/${id}/exact-cad`,{
+        method:'PATCH',body:JSON.stringify({baseRevision,patch})
+      }).then(decodeExactCadView),
+    /** A successful clear may return the new snapshot or an empty body. */
+    remove:(id:string,baseRevision:number)=>request<unknown>(
+      `/api/projects/${id}/exact-cad`,{method:'DELETE',body:JSON.stringify({baseRevision})}).then(value=>value===undefined?undefined:decodeExactCadView(value))
+  },
   featureGraph:(id:string,revision?:number,changedIds:string[]=[])=>{
     const query=new URLSearchParams();
     if(revision!==undefined)query.set('revision',String(revision));

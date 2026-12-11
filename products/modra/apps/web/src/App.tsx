@@ -1,6 +1,6 @@
 import {lazy,Suspense,useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {
-  Box,Check,ChevronDown,ChevronRight,ChevronUp,Clock3,Code2,Copy,Download,Eye,EyeOff,
+  Box,Check,ChevronDown,ChevronRight,ChevronUp,Clock3,Code2,Copy,Download,DraftingCompass,Eye,EyeOff,
   Building2,FileBox,FolderOpen,History,Info,Layers3,Move3D,MoreHorizontal,Pencil,Plus,RefreshCcw,Scan,
   Rotate3D,RotateCcw,Scaling,Scissors,Settings2,Shapes,Share2,Trash2,X,Link2
 } from 'lucide-react';
@@ -25,6 +25,7 @@ import {GeometryReferences} from './GeometryReferences';
 import {FeatureGraphPanel} from './FeatureGraphPanel';
 import {NativeInstancesWorkbench} from './NativeInstancesWorkbench';
 import {IfcReferencePanel} from './IfcReferencePanel';
+import {ExactCadWorkbench} from './ExactCadWorkbench';
 
 const Viewport=lazy(async()=>({default:(await import('./Viewport')).Viewport}));
 type GizmoMode='translate'|'rotate'|'scale'|null;
@@ -393,6 +394,7 @@ export function App(){
   const [mcpOpen,setMcpOpen]=useState(false);
   const [shareOpen,setShareOpen]=useState(false);
   const [nativeWorkbenchOpen,setNativeWorkbenchOpen]=useState(false);
+  const [exactCadOpen,setExactCadOpen]=useState(false);
   const [ifcRefId,setIfcRefId]=useState<string|null>(null);
   const [ifcMeshes,setIfcMeshes]=useState<Array<{id:string;name:string;mesh:MeshResult}>>([]);
   const [ifcBusy,setIfcBusy]=useState(false);
@@ -584,6 +586,7 @@ export function App(){
       setProject(null);current.current=null;
       setMesh(null);meshRevision.current=null;setMeshError(null);setNativeWorkbenchOpen(false);
       setPendingPreview(null);setGhostMesh(null);setShareOpen(false);setBooleanOpen(false);
+      setExactCadOpen(false);
       setIfcRefId(null);setIfcMeshes([]);setIfcMeshError('');
     }
     if(resetSelection){setProjectMenuOpen(false);setExportOpen(false);setQualityOpen(false);}
@@ -613,7 +616,7 @@ export function App(){
     const changed=primaryRef.current!==head.format;
     headRevision.current=changed?head.revision:Math.max(head.revision,headRevision.current);
     primaryRef.current=head.format;setPrimaryFormat(head.format);
-    setPendingPreview(null);setNativeWorkbenchOpen(false);setBooleanOpen(false);
+    setPendingPreview(null);setNativeWorkbenchOpen(false);setBooleanOpen(false);setExactCadOpen(false);
     if(changed){
       current.current=null;
       setMesh(null);meshRevision.current=null;setMeshError(null);
@@ -878,6 +881,7 @@ export function App(){
       await api.remove(project.id);
       active.current=null;openGeneration.current++;
       current.current=null;setProject(null);setProjectMenuOpen(false);setNativeWorkbenchOpen(false);
+      setExactCadOpen(false);
       setModelRead(null);setMesh(null);setMeshError(null);meshRevision.current=null;
       setPendingPreview(null);setGhostMesh(null);setFeatureGraph(null);setVersions([]);setGeometryStatus(null);
       setIfcRefId(null);setIfcMeshes([]);setIfcMeshError('');
@@ -1303,6 +1307,8 @@ export function App(){
           <IconButton label="重新加载模型" onClick={()=>project&&void openProject(project.id,false)}><RefreshCcw size={16}/></IconButton>
           <IconButton label="布尔运算" onClick={openBoolean}
             disabled={!booleanTarget||['latticeTower','nurbsCurve','nurbsSurface'].includes(booleanTarget.kind)||editDisabled||Boolean(pendingPreview)}><Scissors size={17}/></IconButton>
+          <IconButton label="精确 CAD 特征" onClick={()=>setExactCadOpen(true)}
+            disabled={!project||editDisabled||Boolean(pendingPreview)}><DraftingCompass size={17}/></IconButton>
           <IconButton label="阵列复制" onClick={()=>setArrayOpen(true)}
             disabled={!selected||editDisabled||Boolean(pendingPreview)}><Layers3 size={17}/></IconButton>
           <IconButton label="聚焦整个模型 (F)" onClick={()=>setFitToken(n=>n+1)}><Scan size={17}/></IconButton>
@@ -1391,6 +1397,14 @@ export function App(){
       onSelectObject={id=>{chooseObject(id);setShellOpen(false);}}/>}
     {shareOpen&&project&&<ShareDialog projectId={project.id} revision={project.revision}
       onClose={()=>setShareOpen(false)}/>}
+    {exactCadOpen&&primaryFormat==='v1'&&project&&<ExactCadWorkbench key={project.id}
+      projectId={project.id} projectRevision={project.revision}
+      onClose={()=>setExactCadOpen(false)}
+      onRevisionChanged={revision=>{
+        if(active.current!==project.id||primaryRef.current!=='v1')return;
+        headRevision.current=Math.max(headRevision.current,revision);
+        refreshProject(project.id,false,revision,true);
+      }}/>}
     {mcpOpen&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setMcpOpen(false);}}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="MCP 连接">
         <div className="modal-header"><div><h2>连接 MCP</h2><p>让外部 AI 客户端操作当前工作空间</p></div>
