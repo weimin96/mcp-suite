@@ -8,6 +8,12 @@ import {join} from 'node:path';
 import {createRemoteService} from './remote-service.js';
 import {DEFAULT_SPACE_ID} from './request-context.js';
 
+// OCCT writes the current second into the STEP FILE_NAME header. Byte-for-byte
+// comparison still proves the recipe is identical after removing that field,
+// without turning a correct restart into a timing-dependent test.
+const withoutStepTimestamp=(buffer:Buffer)=>buffer.toString('utf8')
+  .replace(/(FILE_NAME\('[^']*',')\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(')/,'$1<timestamp>$2');
+
 test('worker API preserves previews, history, MCP-equivalent service semantics and CAS',async()=>{
   const root=mkdtempSync(join(tmpdir(),'modra-worker-'));
   const pool=createRemoteService({projectRoot:root,workerCount:2});
@@ -229,7 +235,8 @@ test('persisted rotated primitive recipe survives a worker restart without separ
     assert.ok(second.buffer);
     if(first.format!=='step'||second.format!=='step')throw new Error('expected STEP artifacts');
     assert.deepEqual(second.inspection,first.inspection);
-    assert.equal(Buffer.compare(Buffer.from(second.buffer),firstBytes),0);
+    assert.equal(withoutStepTimestamp(Buffer.from(second.buffer)),
+      withoutStepTimestamp(firstBytes));
     assert.equal(second.digest,first.digest);
     assert.equal(second.revision,saved.revision);
   }finally{await pool.close();}

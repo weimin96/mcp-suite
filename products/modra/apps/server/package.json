@@ -16,7 +16,8 @@
     "zod": "^4.1.12",
     "@mcp-suite/control-contracts": "1.0.0",
     "@mcp-suite/control-client": "1.0.0",
-    "@mcp-suite/share-contracts": "1.0.0"
+    "@mcp-suite/share-contracts": "1.0.0",
+    "@modra/cad-features": "0.1.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.3",

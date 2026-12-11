@@ -1,3 +1,5 @@
+import type {CadDocument,CadParameterPatch} from '@modra/cad-features';
+
 export const primitiveKinds = ['box', 'cylinder', 'cone', 'sphere', 'tube', 'torus',
   'polyline', 'spline', 'nurbsCurve', 'nurbsSurface',
   'profile', 'extrusion', 'revolve', 'loft', 'sweep', 'latticeTower'] as const;
@@ -310,6 +312,58 @@ export type IfcReferenceDetail = {
   spatial:IfcReferenceSpatial;
   elements:{total:number;offset:number;items:IfcReferenceElement[]};
 };
+/** One exact output measured by a real OCCT replay. It is deliberately not a
+ * render mesh: the normal parametric scene is a separate representation. */
+export type ExactCadOutputMetadata = {
+  outputId:string;
+  featureId:string;
+  /** Kernel inspection kind (for example solid or compound). */
+  kind:string;
+  volumeMm3:number;
+  areaMm2:number;
+  centerOfMassMm:Vec3;
+  bounds:{min:Vec3;max:Vec3};
+  topology:{faces:number;edges:number;vertices:number};
+};
+export type ExactCadReplayMetadata = {
+  probeCommands:number;
+  buildCommands:number;
+  validatedAt:string;
+};
+/** Persisted, revision-bound exact CAD state. `schemaVersion` is the
+ * integration envelope version and is intentionally separate from the CAD
+ * document version. Only version 1 is currently accepted. */
+export type ExactCadSnapshot = {
+  schemaVersion:1;
+  document:CadDocument;
+  outputs:ExactCadOutputMetadata[];
+  replay:ExactCadReplayMetadata;
+};
+export type ExactCadOutputView = ExactCadOutputMetadata & {
+  exact:true;
+  stepDownloadPath:string;
+  /** No fake tessellation: ordinary project mesh is not an exact shape. */
+  mesh:null;
+};
+export type ExactCadDocumentView = {
+  schemaVersion:1;
+  document:CadDocument;
+  outputs:ExactCadOutputView[];
+  replay:ExactCadReplayMetadata;
+  mesh:null;
+};
+export type ExactCadView = {
+  projectId:string;
+  revision:number;
+  source:'v1'|'v2';
+  exactCad:ExactCadDocumentView|null;
+};
+export type ExactCadSetInput = {baseRevision:number;document:CadDocument};
+export type ExactCadPatchInput = {baseRevision:number;patch:CadParameterPatch};
+export function exactCadStepPath(projectId:string,revision:number,outputId:string):string{
+  const query=new URLSearchParams({revision:String(revision),outputId});
+  return `/api/projects/${projectId}/exact-cad/step?${query}`;
+}
 export type Project = {
   id: string;
   name: string;
@@ -320,6 +374,9 @@ export type Project = {
   brepShells?:BrepShell[];
   /** Read-only IFC4 reference attachments bound to this committed revision. */
   ifcReferences?:IfcReferenceSummary[];
+  /** Optional exact feature document bound to this revision. It is independent
+   * of the ordinary parametric mesh and never used as render geometry. */
+  exactCad?:ExactCadSnapshot;
   /** Snapshot revision references, retained across server restarts. */
   undoStack?: number[];
   redoStack?: number[];

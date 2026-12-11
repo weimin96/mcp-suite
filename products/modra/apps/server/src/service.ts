@@ -2,6 +2,12 @@ import {exportIfc} from './ifc-export.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {exportCadObject,inspectCad,type CadCommands,type CadSelector,type CadIntersection} from './cad-kernel.js';
+import {
+  ExactCadError,exactCadView,parseExactCadSnapshot,patchExactCadDocument,
+  replayExactCadDocument,replayExactCadStep
+} from './exact-cad.js';
+import type {CadDocument,CadParameterPatch} from '@modra/cad-features';
+import type {ExactCadSnapshot} from '@modra/shared';
 import type {HeadGuard,ProjectArtifact} from './artifact-contract.js';
 import {
   towerLayerDefaults,towerLayerKinds,towerLayerNames,
@@ -42,6 +48,9 @@ const clearanceResult=z.object({
 
 type ExportFormat='glb'|'obj'|'stl';
 type ExportComponent={objectId:string;component:TowerLayerKind;floor?:number};
+type ExactCadWriteHead=
+  |{format:'v1';revision:number;project:Project}
+  |{format:'v2';revision:number;branch:InstanceBranch};
 export type RevisionStream='project'|'native';
 export type ProjectChange={projectId:string;revision:number;source:string;format?:'v1'|'v2';removed?:boolean};
 
@@ -624,6 +633,79 @@ export class ModraService {
     const head=this.activeHead(id);
     return {projectId:id,revision:head.revision,source:head.format,input:'explicit-commands' as const,
       exact:true,...inspectCad(commands,stepBase64,selection,intersection)};
+  }
+  /** Exact CAD is revision metadata, not a second mutable store. Both the v1
+   * project snapshot and the v2 ModelDocument metadata carry the same
+   * optional value; revision allocation remains owned by the existing format. */
+  private exactCadWriteHead(id:string,expectedRevision:number,
+    expectedFormat?:'v1'|'v2'):ExactCadWriteHead{
+    const head=this.activeHead(id);
+    if(expectedFormat!==undefined&&head.format!==expectedFormat)
+      throw new ConflictError(head.revision);
+    this.requireRevision(head.revision,expectedRevision);
+    return head.format==='v1'?{format:'v1',revision:head.revision,project:head.project}:
+      {format:'v2',revision:head.revision,branch:head.branch};
+  }
+  private persistExactCad(id:string,head:ExactCadWriteHead,
+    snapshot:ExactCadSnapshot|null,source:string){
+    // exactCadView returns a UI projection. Persist the validated source value,
+    // never the projection with per-revision download paths.
+    const stored=snapshot===null?null:parseExactCadSnapshot(snapshot);
+    if(head.format==='v1'){
+      const project={...head.project,revision:head.revision+1,
+        updatedAt:new Date().toISOString(),
+        ...afterRevisionCommit(head.project,head.revision)};
+      if(stored===null)delete project.exactCad;
+      else project.exactCad=stored;
+      const saved=this.publishLegacy(project,source);
+      return exactCadView(id,saved.revision,'v1',saved.exactCad??null);
+    }
+    const candidate=structuredClone(head.branch);
+    if(stored===null)delete candidate.document.metadata.exactCad;
+    else candidate.document.metadata.exactCad=stored;
+    const saved=this.publishNative(id,'v2',head.revision,candidate,source);
+    return exactCadView(id,saved.document.metadata.revision,'v2',
+      saved.document.metadata.exactCad??null);
+  }
+  exactCadGet(id:string,revision?:number){
+    const head=this.activeHead(id);
+    const project=revision===undefined?this.get(id):this.getVersion(id,revision);
+    return exactCadView(id,project.revision,head.format,project.exactCad??null);
+  }
+  async exactCadSet(id:string,baseRevision:number,document:CadDocument){
+    const initial=this.exactCadWriteHead(id,baseRevision);
+    const stored=await replayExactCadDocument(document);
+    // Replay yields to the kernel process. Re-read the same authoritative
+    // format and revision before saving, so a concurrent commit is a conflict.
+    const current=this.exactCadWriteHead(id,baseRevision,initial.format);
+    return this.persistExactCad(id,current,stored,'exact-cad-set');
+  }
+  async exactCadPatch(id:string,baseRevision:number,patch:CadParameterPatch){
+    const initial=this.exactCadWriteHead(id,baseRevision);
+    const existing=initial.format==='v1'?initial.project.exactCad:
+      initial.branch.document.metadata.exactCad;
+    if(!existing)
+      throw new ExactCadError('exact_cad_not_found','当前项目修订没有精确 CAD 文档',404);
+    const document=patchExactCadDocument(parseExactCadSnapshot(existing).document,patch);
+    const stored=await replayExactCadDocument(document);
+    const current=this.exactCadWriteHead(id,baseRevision,initial.format);
+    return this.persistExactCad(id,current,stored,'exact-cad-patch');
+  }
+  exactCadClear(id:string,baseRevision:number){
+    const initial=this.exactCadWriteHead(id,baseRevision);
+    const current=this.exactCadWriteHead(id,baseRevision,initial.format);
+    const existing=current.format==='v1'?current.project.exactCad:
+      current.branch.document.metadata.exactCad;
+    if(!existing)
+      throw new ExactCadError('exact_cad_not_found','当前项目修订没有精确 CAD 文档',404);
+    return this.persistExactCad(id,current,null,'exact-cad-clear');
+  }
+  async exactCadStep(id:string,revision:number,outputId:string){
+    const project=this.getVersion(id,revision);
+    const snapshot=project.exactCad;
+    if(!snapshot)
+      throw new ExactCadError('exact_cad_not_found','此项目修订没有精确 CAD 文档',404);
+    return replayExactCadStep(id,revision,outputId,snapshot);
   }
   private renderHeadMesh(head:ReturnType<ModraService['activeHead']>){
     return head.format==='v2'?this.renderNative(head.branch).mesh:this.render(head.project).mesh;

@@ -7,7 +7,7 @@ import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import type {Request,Response} from 'express';
 import {z} from 'zod';
 import {
-  booleanOperations,createObject,createTowerFromTemplate,placeNewObject,
+  booleanOperations,createObject,createTowerFromTemplate,exactCadStepPath,placeNewObject,
   primitiveKinds,towerLayerKinds,towerTemplateIds,towerTemplates,versionExportPath
 } from '@modra/shared';
 import {commandSchema,objectSchema,towerFloorOverridesSchema,towerLayersSchema,towerSchema} from './domain.js';
@@ -19,6 +19,7 @@ import {IFC_MCP_BASE64_MAX} from './ifc-import.js';
 import type {RuntimeMonitor} from './monitor.js';
 import {workContract,workVersionContract} from './work-contract.js';
 import type {ProductShareService} from './share-service.js';
+import type {CadDocument,CadParameterPatch} from '@modra/cad-features';
 
 const jsonResult=(data:ToolValue):CallToolResult=>({
   content:[{type:'text' as const,text:JSON.stringify(data)}]
@@ -482,6 +483,32 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
   tool('model_export_step','从已保存项目精确导出方盒、球体、圆柱、圆锥、圆管、圆环及受支持的布尔结果，支持平移、正缩放和旋转。使用 OCCT 8.0.2 和毫米制 Z-up',{
     projectId,objectId:z.string().uuid()
   },({projectId,objectId})=>artifactResult(projectId,{format:'step',objectId}));
+  const exactCadDocument=z.record(z.string(),z.unknown())
+    .describe('有界精确 CAD 特征文档 v1（mm、Z-up），由现有编译器完整校验');
+  const exactCadPatch=z.record(z.string(),z.unknown())
+    .describe('类型化参数补丁：kind、featureId、params；不能修改 ID 或特征类型');
+  tool('model_exact_cad_get','读取当前或指定项目修订绑定的精确 CAD 特征文档、真实 OCCT 输出体积/面积/包围盒和拓扑计数。普通参数化网格不在此响应中',{
+    projectId,revision:revision.optional()
+  },({projectId,revision})=>service.exactCadGet(projectId,revision));
+  tool('model_exact_cad_set','用完整精确 CAD 特征文档替换项目修订绑定值。提交前在独立 OCCT 进程真实重放并测量；普通参数化网格、质量和 GLB/OBJ/STL 导出保持不变',{
+    projectId,baseRevision:revision,document:exactCadDocument
+  },({projectId,baseRevision,document})=>service.exactCadSet(projectId,baseRevision,
+    document as unknown as CadDocument));
+  tool('model_exact_cad_patch','按稳定 featureId 和 kind 应用类型化参数补丁，重新校验并真实重放精确 CAD 文档；不能修改 ID、kind 或引入悬空/循环依赖',{
+    projectId,baseRevision:revision,patch:exactCadPatch
+  },({projectId,baseRevision,patch})=>service.exactCadPatch(projectId,baseRevision,
+    patch as unknown as CadParameterPatch));
+  tool('model_exact_cad_clear','从项目新修订中移除精确 CAD 文档，不删除普通网格对象或历史版本',{
+    projectId,baseRevision:revision
+  },({projectId,baseRevision})=>service.exactCadClear(projectId,baseRevision));
+  tool('model_exact_cad_step','按已提交修订和输出 ID 使用真实 OCCT 内核重新生成精确 STEP，返回受版本保护的下载路径；不会返回或伪造三角网格',{
+    projectId,revision,outputId:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
+  },async({projectId,revision,outputId})=>{
+    const result=await service.exactCadStep(projectId,revision,outputId);
+    return {projectId,revision,outputId,featureId:result.featureId,
+      byteLength:result.buffer.byteLength,
+      downloadPath:exactCadStepPath(projectId,revision,outputId)};
+  });
   tool('model_export','导出项目 GLB、OBJ 或 STL，也可指定 objectId + component 单独导出建筑构件',{
     projectId,format:z.enum(['glb','obj','stl']),
     objectId:z.string().uuid().optional(),

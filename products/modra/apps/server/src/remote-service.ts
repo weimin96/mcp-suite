@@ -1,4 +1,5 @@
 import {GeometryUnavailableError} from './geometry-capability.js';
+import {ExactCadError} from './exact-cad.js';
 import {IfcImportError} from './ifc-import.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
@@ -67,8 +68,12 @@ export function createRemoteService(options:{projectRoot?:string;workerCount?:nu
       slot.load--;
       if(msg.ok)waiting.resolve(msg.result);
       else if(msg.error.actualRevision!==undefined)waiting.reject(new ConflictError(msg.error.actualRevision));
-      else if(msg.error.code==='geometry_unavailable')waiting.reject(new GeometryUnavailableError(msg.error.message));
-      else if(msg.error.code!==undefined&&msg.error.status!==undefined)
+      else if(msg.error.type==='geometry_unavailable'||msg.error.code==='geometry_unavailable')
+        waiting.reject(new GeometryUnavailableError(msg.error.message));
+      else if(msg.error.type==='exact_cad'&&msg.error.code!==undefined)
+        waiting.reject(new ExactCadError(msg.error.code,msg.error.message,msg.error.status??400,
+          msg.error.details as Readonly<Record<string,unknown>>|undefined));
+      else if(msg.error.type==='ifc'&&msg.error.code!==undefined&&msg.error.status!==undefined)
         waiting.reject(new IfcImportError(msg.error.code,msg.error.message,msg.error.status,msg.error.details));
       else waiting.reject(new Error(msg.error.message));
     });

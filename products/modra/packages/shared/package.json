@@ -2,5 +2,10 @@
   "name": "@modra/shared",
   "version": "0.1.0",
   "type": "module",
-  "exports": {".": "./src/index.ts"}
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@modra/cad-features": "0.1.0"
+  }
 }

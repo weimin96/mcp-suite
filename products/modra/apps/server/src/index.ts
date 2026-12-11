@@ -11,6 +11,7 @@ import {validateComparison} from './version-comparison.js';
 import {ConflictError,type ProjectChange,type RevisionStream} from './service.js';
 import {createRemoteService} from './remote-service.js';
 import {handleMcp} from './mcp.js';
+import {ExactCadError} from './exact-cad.js';
 import {requestSpace} from './request-context.js';
 import type {ScopedModraService} from './worker-commands.js';
 import {RuntimeMonitor} from './monitor.js';
@@ -259,6 +260,39 @@ app.get('/api/projects/:id/model-document',modelRoute(async(service,req,res)=>{
   if(revision!==undefined&&actual!==revision)throw new ConflictError(actual);
   res.json(document);
 }));
+// Exact CAD is revision metadata, not render geometry. Both the v1 project
+// snapshot and the v2 ModelDocument metadata carry the same optional value;
+// every write is replayed by the real OCCT CLI before a new revision exists.
+const exactCadOutputId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const exactCadBaseRevision=(req:express.Request)=>revisionSchema.parse(
+  req.body?.baseRevision??z.coerce.number().parse(req.query.baseRevision));
+app.get('/api/projects/:id/exact-cad',modelRoute(async(service,req,res)=>{
+  res.set('Cache-Control','no-store').json(await service.exactCadGet(projectId(req),
+    expectedVersion(req)));
+}));
+app.post('/api/projects/:id/exact-cad',modelRoute(async(service,req,res)=>{
+  const result=await service.exactCadSet(projectId(req),
+    revisionSchema.parse(req.body?.baseRevision),req.body?.document);
+  res.set('Cache-Control','no-store').status(201).json(result);
+}));
+app.patch('/api/projects/:id/exact-cad',modelRoute(async(service,req,res)=>{
+  const result=await service.exactCadPatch(projectId(req),
+    revisionSchema.parse(req.body?.baseRevision),req.body?.patch);
+  res.set('Cache-Control','no-store').json(result);
+}));
+app.delete('/api/projects/:id/exact-cad',modelRoute(async(service,req,res)=>{
+  const result=await service.exactCadClear(projectId(req),exactCadBaseRevision(req));
+  res.set('Cache-Control','no-store').json(result);
+}));
+app.get('/api/projects/:id/exact-cad/step',modelRoute(async(service,req,res)=>{
+  const revision=revisionSchema.parse(z.coerce.number().parse(req.query.revision));
+  const outputId=exactCadOutputId.parse(req.query.outputId);
+  const result=await service.exactCadStep(projectId(req),revision,outputId);
+  res.set({'Content-Type':'model/step','Cache-Control':'no-store',
+    'X-Content-Type-Options':'nosniff',
+    'Content-Disposition':`attachment; filename="exact-cad-r${revision}-${outputId}.step"`});
+  res.send(Buffer.from(result.buffer));
+}));
 // IFC4 reference attachment. The body is exact file bytes, never a path. The
 // parser runs inside the project worker with its own bounded process limits.
 app.post('/api/projects/:id/ifc-references',
@@ -490,6 +524,10 @@ const errorHandler:ErrorRequestHandler=(err,req,res,_next)=>{
       ...(err.details===undefined?{}:{details:err.details})});return;
   }
   if(err?.type==='entity.too.large'){res.status(413).json({error:'请求内容超过允许大小'});return;}
+  if(err instanceof ExactCadError){
+    res.set('Cache-Control','no-store').status(err.status).json({error:err.message,code:err.code,
+      ...(err.details===undefined?{}:{details:err.details})});return;
+  }
   if(err instanceof GeometryUnavailableError){
     res.status(503).json({error:err.message,code:err.code});return;
   }

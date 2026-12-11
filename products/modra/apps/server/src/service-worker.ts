@@ -1,3 +1,4 @@
+import {ExactCadError} from './exact-cad.js';
 import {GeometryUnavailableError} from './geometry-capability.js';
 import {IfcImportError} from './ifc-import.js';
 import {parentPort,workerData} from 'node:worker_threads';
@@ -36,8 +37,11 @@ port.on('message',(request:WorkerRequest)=>{
   }catch(error){
     send({kind:'reply',id:request.id,ok:false,error:{
       message:error instanceof Error?error.message:String(error),
-      ...(error instanceof GeometryUnavailableError?{code:error.code}:{}),
-      ...(error instanceof IfcImportError?{code:error.code,status:error.status,details:error.details}:{}),
+      ...(error instanceof GeometryUnavailableError?{code:error.code,type:'geometry_unavailable' as const}:{}),
+      ...(error instanceof ExactCadError?{code:error.code,status:error.status,details:error.details,
+        type:'exact_cad' as const}:{}),
+      ...(error instanceof IfcImportError?{code:error.code,status:error.status,details:error.details,
+        type:'ifc' as const}:{}),
       ...(error instanceof ConflictError?{actualRevision:error.actualRevision}:{})
     }});
   }

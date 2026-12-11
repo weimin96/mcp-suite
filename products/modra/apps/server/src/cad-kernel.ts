@@ -1,7 +1,8 @@
 import {spawnSync} from 'node:child_process';
 import {existsSync,lstatSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {z} from 'zod';
 import type {ModelObject,Project,Vec3} from '@modra/shared';
 import {sourceFeaturesOf} from './model-document.js';
@@ -38,9 +39,13 @@ const command=z.discriminatedUnion('op',[
 export const cadCommands=z.array(command).min(1).max(63);
 export type CadCommands=z.infer<typeof cadCommands>;
 const pin='8.0.2';
-export const cadExecutable=()=>process.env.MODRA_CAD_KERNEL_BIN??resolve(process.cwd(),
-  '../../crates/modra-cad-kernel/target/occt-8.0.2/release',
-  process.platform==='win32'?'modra-cad-kernel.exe':'modra-cad-kernel');
+// Resolve the workspace default relative to this module, not process.cwd().
+// The same URL depth works for source (tsx) and tsup's bundled dist output.
+const defaultCadExecutable=()=>fileURLToPath(new URL(
+  '../../../crates/modra-cad-kernel/target/occt-8.0.2/release/'+
+  (process.platform==='win32'?'modra-cad-kernel.exe':'modra-cad-kernel'),
+  import.meta.url));
+export const cadExecutable=()=>process.env.MODRA_CAD_KERNEL_BIN||defaultCadExecutable();
 const engineInfo=z.object({engine:z.literal('OCCT'),version:z.literal(pin),license_notice:z.string()});
 const reply=z.discriminatedUnion('ok',[
   z.object({version:z.literal(1),ok:z.literal(true),results:z.array(z.unknown())}),

@@ -197,6 +197,18 @@ MODRA_IFC_VALIDATION_PYTHON="$HOME/Library/Caches/modra/ifc-validation/bin/pytho
 
 两项工具均为只读，使用项目现有空间授权。导入接口只接收 STEP 字节，下载由服务在独占临时目录生成。
 
+### 精确 CAD 特征文档
+
+项目修订可绑定一个可选的 `exactCad` 特征文档。它由 `@modra/cad-features` 的现有编译器生成 OCCT 协议命令，并在独立 `modra-cad-kernel` 进程中真实重放；不是第二套几何引擎、可变工程存储或渲染网格。
+
+- **两种权威格式**：v1 `project.json` 保存在项目快照的 `exactCad` 字段，v2 原生分支保存在 `ModelDocument.metadata.exactCad`。两个入口都按当前主格式读写；切换主格式后，历史与撤销/重做/恢复沿用该格式原有的修订、快照和历史语义。
+- **文档语义**：只接受特征文档 `version: 1`、`units: "mm"` 和 Z-up 命令。未知版本、单位、feature kind、未知字段、悬空引用、循环依赖、ID/kind 补丁及超出协议上限的值明确拒绝。持久化信封当前只接受 `schemaVersion: 1`，其他版本失败关闭。
+- **提交前验证**：`POST` 完整文档和 `PATCH` 类型化参数补丁都在提交前真实重放，返回精确体积、面积、质心、包围盒和面/边/顶点计数；重放会让出事件循环，因此保存前重新读取权威格式和 `baseRevision`，期间发生提交则返回 409。失败不会推进版本。
+- **HTTP 合同**：`GET /api/projects/:id/exact-cad?revision=` 读取当前或指定修订；`POST /api/projects/:id/exact-cad` 接收 `{baseRevision, document}`；`PATCH /api/projects/:id/exact-cad` 接收 `{baseRevision, patch}`；`DELETE /api/projects/:id/exact-cad` 接收 `baseRevision`；`GET /api/projects/:id/exact-cad/step?revision=&outputId=` 由服务在自有临时目录重新生成并清理 STEP 字节。所有入口沿用项目现有空间和修订授权，不接受客户端文件系统路径。
+- **MCP**：`model_exact_cad_get`、`model_exact_cad_set`、`model_exact_cad_patch`、`model_exact_cad_clear`、`model_exact_cad_step`；STEP 工具返回受版本保护的下载路径和真实字节数。
+- **独立于普通网格**：精确 CAD 文档不会参与参数化网格求值、质量报告或 GLB / OBJ / STL 导出。读取 DTO 对文档和每个输出都显式返回 `mesh: null`；普通网格不能冒充精确 B-rep。若以后增加真实内核 tessellate 命令，再单独扩展精确输出的网格字段。
+- **分享**：固定修订的不可变分享快照会原样保存该修订的 `exactCad` 元数据，匿名 Viewer 仍只读取普通网格；没有新增匿名精确 CAD 或 STEP 下载入口。
+
 ### 示例：AI 建一个支架
 
 1. `project_create` 创建项目，读取 `projectId` 和 `revision`。
