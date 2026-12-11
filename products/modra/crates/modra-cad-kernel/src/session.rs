@@ -5,8 +5,8 @@ use occt::{Boolean, BooleanOp, EdgeChamfer, EdgeFillet, Shape};
 
 use crate::topology::TopologyIndex;
 use crate::{
-    BooleanOperation, CadBounds, CadError, CadInspection, CadKernelInfo, CadMesh, CadShapeKind,
-    CadTopologyCounts, CadTopologySnapshot, TopologyChange, TopologyId,
+    BooleanOperation, CadBounds, CadDistance, CadError, CadInspection, CadKernelInfo, CadMesh,
+    CadShapeKind, CadTopologyCounts, CadTopologySnapshot, TopologyChange, TopologyId,
 };
 
 /// One isolated, in-memory CAD evaluation session.
@@ -203,6 +203,67 @@ impl CadSession {
         }
         let modeled = builder.build()?;
         self.insert_modeled(output_id, modeled, &[source])
+    }
+
+    /// Measures the shortest distance and returns one pair of OCCT witness points.
+    pub fn distance(&self, a: &str, b: &str) -> Result<CadDistance, CadError> {
+        let distance = self.get(a)?.shape.distance_to(&self.get(b)?.shape)?;
+        Ok(CadDistance {
+            distance: distance.value,
+            on_a: [distance.on_a.x, distance.on_a.y, distance.on_a.z],
+            on_b: [distance.on_b.x, distance.on_b.y, distance.on_b.z],
+        })
+    }
+
+    /// Stores a translated copy with its own topology IDs.
+    pub fn translate(&mut self, id: &str, source: &str, offset: [f64; 3]) -> Result<(), CadError> {
+        self.ensure_new_id(id)?;
+        let shape = self.get(source)?.shape.translated(offset)?;
+        self.insert_new(id, shape)
+    }
+
+    /// Stores a copy rotated about an axis by the right-hand rule.
+    pub fn rotate(
+        &mut self,
+        id: &str,
+        source: &str,
+        origin: [f64; 3],
+        axis: [f64; 3],
+        angle_radians: f64,
+    ) -> Result<(), CadError> {
+        self.ensure_new_id(id)?;
+        if !axis.iter().all(|component| component.is_finite()) {
+            return Err(CadError::InvalidInput(
+                "rotation axis must be finite".to_owned(),
+            ));
+        }
+        let max = axis.into_iter().map(f64::abs).fold(0.0, f64::max);
+        if max == 0.0 {
+            return Err(CadError::InvalidInput(
+                "rotation axis must be nonzero".to_owned(),
+            ));
+        }
+        // Rescale first so the direction norm cannot overflow or underflow.
+        let direction = Dir3::new(axis.map(|component| component / max))
+            .map_err(|error| CadError::InvalidInput(error.to_string()))?;
+        let shape = self.get(source)?.shape.rotated(
+            Axis::new(origin.into(), direction),
+            Angle::radians(angle_radians),
+        )?;
+        self.insert_new(id, shape)
+    }
+
+    /// Stores a copy uniformly scaled about a center by a positive factor.
+    pub fn scale(
+        &mut self,
+        id: &str,
+        source: &str,
+        center: [f64; 3],
+        factor: f64,
+    ) -> Result<(), CadError> {
+        self.ensure_new_id(id)?;
+        let shape = self.get(source)?.shape.scaled(center, factor)?;
+        self.insert_new(id, shape)
     }
 
     /// Imports a STEP solid or assembly as a new feature result.

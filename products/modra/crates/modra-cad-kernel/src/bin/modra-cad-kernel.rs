@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use modra_cad_kernel::{
-    BooleanOperation, CadError, CadInspection, CadKernelInfo, CadSession, CadTopologySnapshot,
-    TopologyChange, TopologyId,
+    BooleanOperation, CadDistance, CadError, CadInspection, CadKernelInfo, CadSession,
+    CadTopologySnapshot, TopologyChange, TopologyId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
@@ -20,6 +20,7 @@ const MAX_STEP: usize = 32 * 1024 * 1024;
 const MAX_COMMANDS: usize = 64;
 const MAX_SELECTION: usize = 32;
 const MAX_MM: f64 = 1_000_000.0;
+const MAX_TRANSFORM_SCALAR: f64 = 1_000_000.0;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +81,28 @@ enum Command {
         edges: Vec<TopologyId>,
         distance: f64,
     },
+    Distance {
+        a: String,
+        b: String,
+    },
+    Translate {
+        id: String,
+        source: String,
+        offset: [f64; 3],
+    },
+    Rotate {
+        id: String,
+        source: String,
+        origin: [f64; 3],
+        axis: [f64; 3],
+        angle_radians: f64,
+    },
+    Scale {
+        id: String,
+        source: String,
+        center: [f64; 3],
+        factor: f64,
+    },
     Inspect {
         id: String,
     },
@@ -107,6 +130,7 @@ enum CommandResult {
     Step {
         byte_length: usize,
     },
+    Distance(CadDistance),
     Info(CadKernelInfo),
     Inspection(CadInspection),
     Topology(CadTopologySnapshot),
@@ -439,6 +463,53 @@ fn evaluate(
             validate_edges(&selectors)?;
             let changes = session.chamfer(&id, &source, &selectors, distance)?;
             return Ok(CommandResult::Modeled { id, changes });
+        }
+        Command::Distance { a, b } => {
+            return Ok(CommandResult::Distance(session.distance(&a, &b)?))
+        }
+        Command::Translate { id, source, offset } => {
+            point(offset)?;
+            session.translate(&id, &source, offset)?;
+            id
+        }
+        Command::Rotate {
+            id,
+            source,
+            origin,
+            axis,
+            angle_radians,
+        } => {
+            point(origin)?;
+            if !axis
+                .iter()
+                .all(|component| component.abs() <= MAX_TRANSFORM_SCALAR)
+            {
+                return Err(Error::invalid(
+                    "rotation axis components must be between -1000000 and 1000000",
+                ));
+            }
+            if !(angle_radians.abs() <= MAX_TRANSFORM_SCALAR) {
+                return Err(Error::invalid(
+                    "rotation angle must be between -1000000 and 1000000 radians",
+                ));
+            }
+            session.rotate(&id, &source, origin, axis, angle_radians)?;
+            id
+        }
+        Command::Scale {
+            id,
+            source,
+            center,
+            factor,
+        } => {
+            point(center)?;
+            if !(factor > 0.0 && factor <= MAX_TRANSFORM_SCALAR) {
+                return Err(Error::invalid(
+                    "scale factor must be positive and at most 1000000",
+                ));
+            }
+            session.scale(&id, &source, center, factor)?;
+            id
         }
         Command::Inspect { id } => return Ok(CommandResult::Inspection(session.inspect(&id)?)),
         Command::Topology { id } => return Ok(CommandResult::Topology(session.topology(&id)?)),

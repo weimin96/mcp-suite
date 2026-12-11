@@ -17,7 +17,7 @@ mod types;
 pub use error::CadError;
 pub use session::CadSession;
 pub use types::{
-    BooleanOperation, CadBounds, CadCurveKind, CadEdge, CadFace, CadInspection, CadKernelInfo,
-    CadMesh, CadShapeKind, CadSurfaceKind, CadTopologyCounts, CadTopologySnapshot, CadVertex,
-    TopologyChange, TopologyId, TopologyKind, TopologyRelation,
+    BooleanOperation, CadBounds, CadCurveKind, CadDistance, CadEdge, CadFace, CadInspection,
+    CadKernelInfo, CadMesh, CadShapeKind, CadSurfaceKind, CadTopologyCounts, CadTopologySnapshot,
+    CadVertex, TopologyChange, TopologyId, TopologyKind, TopologyRelation,
 };

@@ -30,6 +30,10 @@ bash products/modra/scripts/build-cad-kernel.sh test
 | `boolean` | 输出 `id`、`operation`、`target`、`tools` | `id`、`changes`。操作为 `union`、`subtract` 或 `intersect`，工具列表不能含目标 |
 | `fillet` | 输出 `id`、`source`、`edges`、`radius` | `id`、`changes`，等半径圆角 |
 | `chamfer` | 输出 `id`、`source`、`edges`、`distance` | `id`、`changes`，等距倒角 |
+| `distance` | `a`, `b` | `{"distance":3,"on_a":[2,0,0],"on_b":[5,0,0]}` (example) |
+| `translate` | `id`, `source`, `offset` | `{"id":"moved"}` |
+| `rotate` | `id`, `source`, `origin`, `axis`, `angle_radians` | Object containing the new `id` |
+| `scale` | `id`, `source`, `center`, `factor` | Object containing the new `id` |
 | `inspect` | `id` | `valid`、`kind`、`volume`、`area`、`center_of_mass`、`bounds`、`topology` 计数 |
 | `topology` | `id` | `faces`、`edges`、`vertices`，各条目含 `id` 和 `index`。面含 `area`、`center`、`surface_kind`，边含 `length`、`center`、`curve_kind`，顶点含 `point` |
 | `import_step` | 新 `id` | `id`。读取启动参数 `--step-in FILE` 指定的文件 |
@@ -46,6 +50,14 @@ bash products/modra/scripts/build-cad-kernel.sh test
 ```json
 {"version":1,"ok":false,"error":{"code":"shape_not_found","message":"CAD shape not found: base","command_index":0}}
 ```
+
+## 精确测量与变换
+
+- Distance and its witness points use millimeters. `on_a` and `on_b` follow operand order. OCCT may choose any of several equally close pairs. Contact and solid overlap give zero distance. An overlap witness can lie inside a solid.
+- `offset`, `origin`, and `center` are three-component vectors in millimeters. Their components must lie in `[-1000000, 1000000]`.
+- `axis` is a nonzero three-component direction with each component in `[-1000000, 1000000]`. The kernel adapter normalizes it. Rotation follows the right-hand rule around the axis through `origin`. The signed angle is in radians, in `[-1000000, 1000000]`.
+- `factor` is a dimensionless uniform scale in `(0, 1000000]`, applied about `center`. The bounds above apply to individual inputs.
+- Each transform creates a new shape and preserves the source. Results can be used by later commands, including `inspect`, `topology`, and `export_step`. Topology IDs are assigned from the transformed shape under its new feature ID. Transform results contain only the new shape ID.
 
 ## Worker 调用边界
 

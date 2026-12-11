@@ -195,3 +195,179 @@ fn protocol_rejects_unsupported_inputs_and_reports_command_failure() {
     assert_eq!(response["error"]["command_index"], 1);
     assert!(response.get("results").is_none());
 }
+
+fn coordinates(actual: &Value, expected: [f64; 3]) {
+    assert_eq!(actual.as_array().unwrap().len(), 3);
+    for (component, expected) in actual.as_array().unwrap().iter().zip(expected) {
+        close(component, expected);
+    }
+}
+
+fn transformed_box_commands() -> [Value; 4] {
+    [
+        json!({"op":"box","id":"source","size":[2,3,4],"origin":[0,0,0]}),
+        json!({"op":"translate","id":"moved","source":"source","offset":[5,-2,1]}),
+        json!({"op":"rotate","id":"turned","source":"moved","origin":[5,-2,1],"axis":[0,0,2],"angle_radians":PI/2.0}),
+        json!({"op":"scale","id":"scaled","source":"turned","center":[5,-2,1],"factor":2}),
+    ]
+}
+
+fn assert_box_inspection(value: &Value, volume: f64, min: [f64; 3], max: [f64; 3]) {
+    assert_eq!(value["valid"], true);
+    close(&value["volume"], volume);
+    coordinates(&value["bounds"]["min"], min);
+    coordinates(&value["bounds"]["max"], max);
+}
+
+#[test]
+fn transforms_preserve_source_and_index_result_topology() {
+    let mut commands = Vec::from(transformed_box_commands());
+    commands
+        .extend(["source", "moved", "turned", "scaled"].map(|id| json!({"op":"inspect","id":id})));
+    commands.push(json!({"op":"topology","id":"scaled"}));
+    let response = run(json!({"version":1,"commands":commands}), &[]);
+    assert_eq!(response["ok"], true, "{response}");
+    let results = response["results"].as_array().unwrap();
+
+    for (index, id) in ["moved", "turned", "scaled"].into_iter().enumerate() {
+        assert_eq!(results[index + 1], json!({"id":id}));
+    }
+    assert_box_inspection(&results[4], 24.0, [0.0, 0.0, 0.0], [2.0, 3.0, 4.0]);
+    assert_box_inspection(&results[5], 24.0, [5.0, -2.0, 1.0], [7.0, 1.0, 5.0]);
+    assert_box_inspection(&results[6], 24.0, [2.0, -2.0, 1.0], [5.0, 0.0, 5.0]);
+    assert_box_inspection(&results[7], 192.0, [-1.0, -2.0, 1.0], [5.0, 2.0, 9.0]);
+    let vertices = results[8]["vertices"].as_array().unwrap();
+    assert_eq!(vertices.len(), 8);
+    for (index, vertex) in vertices.iter().enumerate() {
+        assert_eq!(vertex["id"], format!("scaled/vertex/{index}"));
+        for (component, (low, high)) in
+            vertex["point"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip([(-1.0, 5.0), (-2.0, 2.0), (1.0, 9.0)])
+        {
+            let component = component.as_f64().unwrap();
+            assert!((component - low).abs() < 1e-7 || (component - high).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn distance_reports_shortest_witnesses_for_separation_touch_and_overlap() {
+    let response = run(
+        json!({"version":1,"commands":[
+            {"op":"box","id":"a","size":[1,1,1],"origin":[0,0,0]},
+            {"op":"translate","id":"apart","source":"a","offset":[4,5,1]},
+            {"op":"translate","id":"touch","source":"a","offset":[1,0,0]},
+            {"op":"translate","id":"overlap","source":"a","offset":[0.5,0.5,0.5]},
+            {"op":"distance","a":"a","b":"apart"},
+            {"op":"distance","a":"apart","b":"a"},
+            {"op":"distance","a":"a","b":"touch"},
+            {"op":"distance","a":"a","b":"overlap"}
+        ]}),
+        &[],
+    );
+    assert_eq!(response["ok"], true, "{response}");
+    let results = response["results"].as_array().unwrap();
+    let on_a = [1.0, 1.0, 1.0];
+    let on_b = [4.0, 5.0, 1.0];
+    for (result, first, second) in [(&results[4], on_a, on_b), (&results[5], on_b, on_a)] {
+        close(&result["distance"], 5.0);
+        coordinates(&result["on_a"], first);
+        coordinates(&result["on_b"], second);
+    }
+    for (result, min) in [(&results[6], [1.0, 0.0, 0.0]), (&results[7], [0.5; 3])] {
+        close(&result["distance"], 0.0);
+        let first = result["on_a"].as_array().unwrap();
+        let second = result["on_b"].as_array().unwrap();
+        for ((a, b), low) in first.iter().zip(second).zip(min) {
+            let point = a.as_f64().unwrap();
+            assert!((low..=1.0).contains(&point));
+            close(b, point);
+        }
+    }
+}
+
+#[test]
+fn transform_and_distance_commands_reject_invalid_inputs() {
+    for (command, code) in [
+        (
+            json!({"op":"distance","a":"plate","b":"missing"}),
+            "shape_not_found",
+        ),
+        (
+            json!({"op":"translate","id":"plate","source":"plate","offset":[0,0,0]}),
+            "shape_already_exists",
+        ),
+        (
+            json!({"op":"translate","id":"moved","source":"plate","offset":[1000001,0,0]}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"rotate","id":"turned","source":"plate","origin":[0,0,0],"axis":[0,0,0],"angle_radians":1}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"rotate","id":"turned","source":"plate","origin":[0,0,0],"axis":[1000001,0,0],"angle_radians":1}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"rotate","id":"turned","source":"plate","origin":[0,0,0],"axis":[0,0,1],"angle_radians":1000001}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"scale","id":"scaled","source":"plate","center":[0,0,0],"factor":0}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"scale","id":"scaled","source":"plate","center":[0,0,0],"factor":-2}),
+            "invalid_input",
+        ),
+        (
+            json!({"op":"scale","id":"scaled","source":"plate","center":[0,0,0],"factor":1000001}),
+            "invalid_input",
+        ),
+    ] {
+        let response = run(
+            json!({"version":1,"commands":[box_command(), command]}),
+            &[],
+        );
+        assert_eq!(response["error"]["code"], code, "{response}");
+        assert_eq!(response["error"]["command_index"], 1);
+    }
+    let response = run_bytes(
+        br#"{"version":1,"commands":[{"op":"scale","id":"x","source":"plate","center":[0,0,0],"factor":1e400}]}"#,
+        &[],
+    );
+    assert_eq!(response["error"]["code"], "invalid_request");
+}
+
+#[test]
+fn transformed_step_roundtrip_retains_volume_and_bounds() {
+    let path = std::env::temp_dir().join(format!("modra-cad-transformed-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    let step = scratch.0.join("transformed.step");
+    let mut commands = Vec::from(transformed_box_commands());
+    commands.push(json!({"op":"export_step","id":"scaled"}));
+    let exported = run(
+        json!({"version":1,"commands":commands}),
+        &[Path::new("--step-out"), step.as_path()],
+    );
+    assert_eq!(exported["ok"], true, "{exported}");
+    let imported = run(
+        json!({"version":1,"commands":[
+            {"op":"import_step","id":"restored"},
+            {"op":"inspect","id":"restored"}
+        ]}),
+        &[Path::new("--step-in"), step.as_path()],
+    );
+    assert_eq!(imported["ok"], true, "{imported}");
+    assert_box_inspection(
+        &imported["results"][1],
+        192.0,
+        [-1.0, -2.0, 1.0],
+        [5.0, 2.0, 9.0],
+    );
+}

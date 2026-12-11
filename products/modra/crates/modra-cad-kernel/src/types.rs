@@ -83,6 +83,14 @@ pub struct CadKernelInfo {
     pub license_notice: String,
 }
 
+/// Minimum shape distance and one pair of witness points, in millimeters.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct CadDistance {
+    pub distance: f64,
+    pub on_a: [f64; 3],
+    pub on_b: [f64; 3],
+}
+
 /// Axis-aligned bounds in model millimeters.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct CadBounds {

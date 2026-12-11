@@ -285,3 +285,27 @@ fn session_rejects_invalid_ids_duplicate_shapes_and_foreign_edges() {
     assert!(!session.contains("invalid"));
     assert!(!session.contains("too-large"));
 }
+
+#[test]
+fn transforms_reject_nonfinite_inputs_without_inserting_a_shape() {
+    let mut session = CadSession::new().unwrap();
+    session.create_box("source", [1.0; 3], [0.0; 3]).unwrap();
+    let before = session.inspect("source").unwrap();
+    let axis = [0.0, 0.0, 1.0];
+
+    for result in [
+        session.translate("bad", "source", [f64::NAN, 0.0, 0.0]),
+        session.rotate("bad", "source", [f64::INFINITY; 3], axis, 1.0),
+        session.rotate("bad", "source", [0.0; 3], [f64::NAN; 3], 1.0),
+        session.rotate("bad", "source", [0.0; 3], axis, f64::INFINITY),
+        session.scale("bad", "source", [f64::NAN; 3], 1.0),
+        session.scale("bad", "source", [0.0; 3], f64::INFINITY),
+    ] {
+        assert!(
+            matches!(result, Err(CadError::InvalidInput(_))),
+            "{result:?}"
+        );
+    }
+    assert!(!session.contains("bad"));
+    assert_eq!(session.inspect("source").unwrap(), before);
+}
