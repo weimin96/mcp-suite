@@ -57,6 +57,7 @@ npm run dev
 - Rust 自研网格生成、法线与包围盒计算，GLB、OBJ、二进制 STL 导出。
 - Web 网格使用 MSH1 二进制协议（Float32 顶点/法线、Uint32 索引）传输；布尔网格会复用共享顶点，减少预览数据量。
 - MCP Streamable HTTP，AI 可创建项目、预演和提交模型修改、检查、导出。
+- 作品与匿名分享：`work_list` / `work_get` / `work_open` 以项目 ID 作为 Work ID，按 revision 长期重新打开项目；可将固定 revision 生成不可变快照并通过 `/share#<token>` 匿名只读查看，详见 [docs/work-share.md](docs/work-share.md)。
 - 支持多个独立 API Key；每个 Key 自动拥有独立项目空间。本机可免认证运行；Web 使用 API Key 登录后只访问对应空间。
 
 ## MCP 接入

@@ -14,6 +14,7 @@ import {NativeTemplateCache} from './native-template-cache.js';
 import {brepTopology} from './brep-topology.js';
 import {inspectShell,prepareShellMesh} from './brep-shell.js';
 import {ProjectRepository} from './repository.js';
+import {ShareSnapshotStore,type ShareSnapshot} from './share-snapshots.js';
 import {NativeInstanceRepository} from './native-instance-repository.js';
 import {applyInstanceCommands,instanceCommandsSchema} from './native-instances.js';
 import {materializeSharedObjects} from './model-document.js';
@@ -33,6 +34,7 @@ export class ModraService {
   readonly instanceCache=new MeshCache();
   readonly nativeTemplates=new NativeTemplateCache();
   readonly instanceRepo:NativeInstanceRepository;
+  readonly shareSnapshots:ShareSnapshotStore;
   private latest=new Map<string,{
     stats:MeshEvaluationStats;revision:number;quality:MeshQualityReport;signature:string
   }>();
@@ -40,6 +42,7 @@ export class ModraService {
   constructor(readonly repo=new ProjectRepository(),
     private readonly publishChange?:(stream:RevisionStream,change:ProjectChange)=>void){
     this.instanceRepo=new NativeInstanceRepository(repo);
+    this.shareSnapshots=new ShareSnapshotStore(repo.root);
   }
   private activeHead(id:string){
     const {project,format}=this.repo.readPrimary(id);
@@ -258,6 +261,40 @@ export class ModraService {
     return this.activeHead(id).format==='v2'?
       this.nativeAsProject(this.instanceRepo.readVersion(id,revision)):
       this.repo.getVersion(id,revision);
+  }
+  /** Copy one committed revision (and its v2 sidecar/native branch) into the
+   * product-owned immutable share snapshot store. Reading the result never
+   * consults the mutable project head again. */
+  createShareSnapshot(id:string,revision:number){
+    const head=this.activeHead(id);
+    if(!Number.isSafeInteger(revision)||revision<1)throw new Error('无效的分享版本号');
+    if(revision>head.revision)throw new Error('版本尚未提交');
+    const project=this.getVersion(id,revision);
+    let v2:unknown=null;
+    let v2Kind:'native-branch'|'migration-v2'|null=null;
+    if(head.format==='v2'){
+      v2=this.instanceRepo.readVersion(id,revision);
+      v2Kind='native-branch';
+    }else{
+      const migration=this.repo.readVersionV2Optional(id,revision);
+      if(migration){v2=migration;v2Kind='migration-v2';}
+    }
+    const snapshot=this.shareSnapshots.create({
+      workId:id,revision,projectFormat:head.format,project,v2,v2Kind
+    });
+    return {
+      snapshotRef:this.shareSnapshots.snapshotRef(id,revision),
+      snapshotDigest:snapshot.digest,projectFormat:head.format
+    };
+  }
+  readShareSnapshot(workId:string,revision:number):ShareSnapshot{
+    return this.shareSnapshots.read(workId,revision);
+  }
+  shareMesh(workId:string,revision:number){
+    const snapshot=this.shareSnapshots.read(workId,revision);
+    const rendered=this.meshCache.render(snapshot.project);
+    if(!rendered.quality.valid)throw new Error('分享快照网格质量不符合要求');
+    return {revision,mesh:rendered.mesh,quality:rendered.quality};
   }
   legacyVersion(id:string,revision:number){return this.repo.getVersion(id,revision);}
   private geometrySignature(project:Project){

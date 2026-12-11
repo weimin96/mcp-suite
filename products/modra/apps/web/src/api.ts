@@ -16,6 +16,13 @@ export class RevisionChangedError extends Error{}
 const post=<T>(path:string,value:unknown)=>request<T>(path,{method:'POST',body:JSON.stringify(value)});
 export type ApiKeyInfo={grants:ControlProduct[];id:string;name:string;keyHint:string;enabled:boolean;createdAt:string};
 export type ApiKeyIssue={key:string;record:ApiKeyInfo};
+export type ShareCreateResponse={
+  workId:string;revision:number;
+  share:{id:string;workId:string;product:'modra';spaceId:string;title:string;revision:number;
+    status:'active'|'revoked'|'expired';capabilities:string[];createdAt:string;updatedAt:string;
+    expiresAt:string|null;lastViewedAt:string|null;viewCount:number};
+  token:string;publicUrl:string;snapshotRef:string;snapshotDigest:string;
+};
 export type MonitorActivity={id:string;kind:'http'|'connection'|'tool';label:string;projectId?:string;startedAt:string};
 export type MonitorPreview={projectId:string;previewId:string;baseRevision:number;createdAt:string};
 export type MonitorProject={id:string;name:string;revision:number;objectCount:number;
@@ -63,6 +70,7 @@ export const api={
   },
   list:()=>request<Project[]>('/api/projects'),
   create:(name:string)=>post<Project>('/api/projects',{name}),
+  createShare:(id:string,revision:number)=>post<ShareCreateResponse>(`/api/projects/${id}/share`,{revision}),
   get:(id:string)=>request<Project>(`/api/projects/${id}`),
   /** One revision-bound workbench read. The mesh is deferred to `mesh(id,revision)`. */
   workbench:(id:string,revision?:number)=>request<WorkbenchSnapshot>(

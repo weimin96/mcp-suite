@@ -1,7 +1,9 @@
 import express,{type ErrorRequestHandler} from 'express';
+import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
 import {existsSync} from 'node:fs';
 import {z,ZodError} from 'zod';
+import {validateSharePublicBase} from '@mcp-suite/share-contracts';
 import {validateComparison} from './version-comparison.js';
 import {ConflictError,type ProjectChange,type RevisionStream} from './service.js';
 import {createRemoteService} from './remote-service.js';
@@ -15,6 +17,8 @@ import {ControlError,readControlConfig} from '@mcp-suite/control-client';
 import {asAsync,authorizePath} from './http-auth.js';
 import {installManagedRuntime} from './managed-runtime.js';
 import {installStandaloneManagement} from './standalone-management.js';
+import {ProductShareService} from './share-service.js';
+import {installShareRoutes,sendShareError} from './share-routes.js';
 
 const app=express();
 const host=process.env.HOST??'127.0.0.1';
@@ -22,8 +26,20 @@ const port=Number(process.env.PORT??3211);
 const workerCount=Number(process.env.MODRA_WORKERS??2);
 if(!Number.isInteger(workerCount)||workerCount<1||workerCount>16)
   throw new Error('MODRA_WORKERS 必须是 1–16 之间的整数');
+const sharePublicOrigin=(()=>{
+  const raw=process.env.MODRA_PUBLIC_ORIGIN;
+  if(!raw)return undefined;
+  try{return validateSharePublicBase(raw);}
+  catch{throw new Error('MODRA_PUBLIC_ORIGIN 必须是含协议且不含凭据、查询和片段的 HTTP(S) 公开地址');}
+})();
+const shareSessionSecret=(()=>{
+  const secret=process.env.MODRA_SHARE_SESSION_SECRET??process.env.MODRA_SESSION_SECRET;
+  if(secret!==undefined&&secret.length<24)throw new Error('MODRA_SHARE_SESSION_SECRET 至少需要 24 个字符');
+  return secret??randomBytes(32).toString('hex');
+})();
 const pool=createRemoteService({workerCount,projectRoot:process.env.MODRA_PROJECT_ROOT});
 const controlConfig=readControlConfig(process.env);
+const shares=new ProductShareService(controlConfig,sharePublicOrigin);
 const monitor=new RuntimeMonitor();
 app.disable('x-powered-by');
 const startHeartbeat=controlConfig?installManagedRuntime(app,controlConfig):null;
@@ -38,6 +54,14 @@ app.get('/api/health',(_req,res)=>res.json({status:'ok',engine:'rust-modra-kerne
 app.get('/api/projects',modelRoute(async(service,_req,res)=>res.json(await service.list())));
 app.post('/api/projects',modelRoute(async(service,req,res)=>res.status(201).json(await service.create(z.string().max(120).optional().parse(req.body?.name)))));
 app.get('/api/projects/:id',modelRoute(async(service,req,res)=>res.json(await service.get(projectId(req)))));
+app.post('/api/projects/:id/share',modelRoute(async(service,req,res)=>{
+  const revision=req.body?.revision===undefined?undefined:revisionSchema.parse(req.body.revision);
+  const title=z.string().trim().min(1).max(120).optional().parse(req.body?.title);
+  const expiresAt=z.string().max(40).nullable().optional().parse(req.body?.expiresAt);
+  res.set('Cache-Control','no-store');
+  try{res.status(201).json(await shares.create(service,projectId(req),{revision,title,expiresAt},req));}
+  catch(error){if(!sendShareError(res,error))throw error;}
+}));
 app.get('/api/projects/:id/primary-format',modelRoute(async(service,req,res)=>
   res.json(await service.primaryStatus(projectId(req)))));
 app.post('/api/projects/:id/primary-format/v2',modelRoute(async(service,req,res)=>
@@ -372,14 +396,22 @@ app.get('/api/projects/:id/export',modelRoute(async(service,req,res)=>{
 app.get('/api/projects/:id/events',modelRoute((service,req,res)=>
   streamRevisions(service,req,res,'project')));
 
-app.post('/mcp',modelRoute((service,req,res)=>handleMcp(service,req,res,controlConfig?undefined:monitor)));
+app.post('/mcp',modelRoute((service,req,res)=>handleMcp(service,req,res,
+  controlConfig?undefined:monitor,
+  controlConfig?{product:shares,request:req}:undefined)));
 app.get('/mcp',(_req,res)=>res.set('Allow','POST').status(405).send('Method Not Allowed'));
 app.delete('/mcp',(_req,res)=>res.set('Allow','POST').status(405).send('Method Not Allowed'));
+
+// Anonymous share API. Mounted before the SPA catch-all and excluded from the
+// normal product auth middleware; it can only read fixed share snapshots.
+installShareRoutes(app,pool,shares,{sessionSecret:shareSessionSecret});
 
 const webDist=resolve(process.cwd(),'../web/dist');
 if(existsSync(webDist)){
   app.get('/admin/keys',(_req,res)=>res.sendFile('index.html',{root:webDist}));
   app.get('/admin/monitor',(_req,res)=>res.sendFile('index.html',{root:webDist}));
+  app.get('/share',(_req,res)=>res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
+    .sendFile('index.html',{root:webDist}));
   app.use(express.static(webDist));
   app.get('/{*path}',(_req,res)=>res.sendFile(resolve(webDist,'index.html')));
 }
@@ -391,6 +423,8 @@ const errorHandler:ErrorRequestHandler=(err,req,res,_next)=>{
     // A rejected Runtime adapter identity is an operator fault, never the user's Key being wrong.
     if(err.kind==='runtime-credential'){res.status(503).json({error:'统一管理中心服务凭据无效'});return;}
     if(err.kind==='user-credential'){res.status(401).json({error:'访问密钥无效或无产品授权'});return;}
+    if(err.kind==='not-configured'){res.status(503).json({error:'统一管理中心未配置该服务'});return;}
+    if(err.kind==='invalid-request'){res.status(400).json({error:'请求参数无效'});return;}
     res.status(err.status).json({error:err.status===503?'统一管理中心不可用':'访问密钥无效或无产品授权'});return;
   }
   if(req.path===authorizePath){res.status(err?.type==='entity.too.large'?413:err instanceof SyntaxError?400:500)

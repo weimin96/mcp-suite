@@ -83,7 +83,8 @@ export function installManagedRuntime(app:express.Express,config:ControlConfig){
     res.set('Cache-Control','no-store').json({authenticated:true});
   });
   app.use(async(req,res,next)=>{
-    if((!req.path.startsWith('/api/')&&req.path!=='/mcp')||req.path==='/api/health')return next();
+    if((!req.path.startsWith('/api/')&&req.path!=='/mcp')||req.path==='/api/health'||
+      req.path.startsWith('/api/share/'))return next();
     if(!productOriginAllowed(req,res))return;
     const auth=req.get('authorization');
     let grant:Grant;

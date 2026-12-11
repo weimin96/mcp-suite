@@ -2,7 +2,7 @@ import {lazy,Suspense,useCallback,useEffect,useLayoutEffect,useRef,useState} fro
 import {
   Box,Check,ChevronDown,ChevronRight,ChevronUp,Clock3,Code2,Copy,Download,Eye,EyeOff,
   Building2,FileBox,FolderOpen,History,Info,Layers3,Move3D,MoreHorizontal,Pencil,Plus,RefreshCcw,Scan,
-  Rotate3D,RotateCcw,Scaling,Scissors,Settings2,Shapes,Trash2,X,Link2
+  Rotate3D,RotateCcw,Scaling,Scissors,Settings2,Shapes,Share2,Trash2,X,Link2
 } from 'lucide-react';
 import {
   cantonTowerDefaults,createObject,createTowerFromTemplate,placeNewObject,
@@ -12,6 +12,7 @@ import {
   type VersionSummary,type WorkbenchSnapshot
 } from '@modra/shared';
 import {VersionReviewButton} from './VersionReview';
+import {ShareDialog} from './ShareDialog';
 import {api,RevisionChangedError} from './api';
 import {BooleanDialog} from './BooleanDialog';
 import {SketchEditor} from './SketchEditor';
@@ -388,6 +389,7 @@ export function App(){
   const [panel,setPanel]=useState<'objects'|'features'|'history'>('objects');
   const [addOpen,setAddOpen]=useState(false);
   const [mcpOpen,setMcpOpen]=useState(false);
+  const [shareOpen,setShareOpen]=useState(false);
   const [nativeWorkbenchOpen,setNativeWorkbenchOpen]=useState(false);
   const [primaryFormat,setPrimaryFormat]=useState<'v1'|'v2'>('v1');
   const [exportOpen,setExportOpen]=useState(false);
@@ -548,7 +550,7 @@ export function App(){
       setLoading(true);
       setProject(null);current.current=null;
       setMesh(null);meshRevision.current=null;setMeshError(null);setNativeWorkbenchOpen(false);
-      setPendingPreview(null);setGhostMesh(null);
+      setPendingPreview(null);setGhostMesh(null);setShareOpen(false);
     }
     if(resetSelection){setProjectMenuOpen(false);setExportOpen(false);setQualityOpen(false);}
     try{
@@ -854,6 +856,10 @@ export function App(){
               </div>}
             </div>
           </div>
+          <IconButton label="分享当前版本" onClick={()=>setShareOpen(true)}
+            disabled={loading||!project||nativeBusy}>
+            <Share2 size={18}/>
+          </IconButton>
           <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}>
             <Code2 size={18}/>
           </IconButton>
@@ -933,6 +939,10 @@ export function App(){
         <button type="button" className="quality-trigger"
           onClick={()=>setNativeWorkbenchOpen(true)} disabled={!project||editDisabled||Boolean(pendingPreview)}>
           <Link2 size={16}/>共享实例
+        </button>
+        <button type="button" className="quality-trigger"
+          onClick={()=>setShareOpen(true)} disabled={!project||editDisabled||Boolean(pendingPreview)}>
+          <Share2 size={16}/>分享
         </button>
         <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}><Code2 size={18}/></IconButton>
         <div className="menu-anchor">
@@ -1213,6 +1223,8 @@ export function App(){
     {shellOpen&&project&&<BrepShellDialog project={project}
       busy={editDisabled} onClose={()=>setShellOpen(false)} onCommands={command}
       onSelectObject={id=>{chooseObject(id);setShellOpen(false);}}/>}
+    {shareOpen&&project&&<ShareDialog projectId={project.id} revision={project.revision}
+      onClose={()=>setShareOpen(false)}/>}
     {mcpOpen&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setMcpOpen(false);}}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="MCP 连接">
         <div className="modal-header"><div><h2>连接 MCP</h2><p>让外部 AI 客户端操作当前工作空间</p></div>

@@ -12,13 +12,16 @@ import type {ScopedModraService} from './worker-commands.js';
 import {instanceCommandsSchema} from './native-instances.js';
 import {comparisonInput,validateComparison} from './version-comparison.js';
 import type {RuntimeMonitor} from './monitor.js';
+import {workContract,workVersionContract} from './work-contract.js';
+import type {ProductShareService} from './share-service.js';
 
 const jsonResult=(data:ToolValue):CallToolResult=>({
   content:[{type:'text' as const,text:JSON.stringify(data)}]
 });
 type ToolValue=unknown;
+export type ShareToolContext={product:ProductShareService;request:Request};
 
-export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor){
+export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,shareContext?:ShareToolContext){
   const server=new McpServer({name:'modra',version:'0.1.0'});
   const tool=<T extends Record<string,z.ZodTypeAny>>(name:string,description:string,inputSchema:T,handler:(args:z.infer<z.ZodObject<T>>)=>ToolValue|Promise<ToolValue>)=>{
     const shape:Record<string,z.ZodTypeAny>=inputSchema;
@@ -62,6 +65,35 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor){
   tool('project_create','创建参数化 3D 项目，初始包含一个立方体',{name:z.string().min(1).max(120).default('未命名项目')},
     ({name})=>service.create(name));
   tool('project_get','读取项目结构、参数、对象 ID 和当前版本',{projectId},({projectId})=>service.get(projectId));
+  tool('work_list','列出当前资源空间中的全部作品。作品 ID 就是项目 ID；新会话可由此重新发现作品，无需依赖之前的聊天记录',{},
+    async()=>(await service.list()).map(project=>workContract(project,service.spaceId)));
+  tool('work_get','读取作品元数据、当前版本和项目结构。workId 与项目 ID 相同，headRevision 是可直接继续的最新版本',{
+    workId:z.string().uuid().describe('作品 ID（等于项目 ID）')
+  },async({workId})=>{
+    const project=await service.get(workId);
+    const versions=await service.versions(workId);
+    const head=versions.find(item=>item.revision===project.revision);
+    return {work:workContract(project,service.spaceId),version:workVersionContract(project,head),project,versions};
+  });
+  tool('work_open','按作品 ID 和已保存版本号重新打开固定 revision 的项目快照；不会切换到其他版本，也不会修改当前项目',{
+    workId:z.string().uuid().describe('作品 ID（等于项目 ID）'),
+    revision:z.number().int().positive().describe('已保存的项目版本号')
+  },async({workId,revision})=>{
+    const head=await service.get(workId);
+    const project=await service.getVersion(workId,revision);
+    const versions=await service.versions(workId);
+    return {work:workContract(head,service.spaceId),version:workVersionContract(project,
+      versions.find(item=>item.revision===revision)),project};
+  });
+  tool('work_share_create','为固定项目 revision 创建匿名只读分享链接。快照独立于项目后续修改；明文 token 只在本次响应返回一次，不写入日志',{
+    workId:z.string().uuid().describe('作品 ID（等于项目 ID）'),
+    revision:z.number().int().positive().optional().describe('要分享的已保存版本，默认当前版本'),
+    title:z.string().trim().min(1).max(120).optional(),
+    expiresAt:z.string().max(40).nullable().optional()
+  },async({workId,revision,title,expiresAt})=>{
+    if(!shareContext)throw new Error('分享服务未配置');
+    return shareContext.product.create(service,workId,{revision,title,expiresAt},shareContext.request);
+  });
   tool('model_primary_status','查询项目当前权威模型格式与当前版本。v2 激活后，原生实例分支为唯一可写模型；旧 v1 快照保留',{
     projectId
   },({projectId})=>service.primaryStatus(projectId));
@@ -417,8 +449,8 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor){
 
 // SDK-provided Streamable HTTP transport; no custom JSON-RPC implementation.
 // Stateless requests share the durable project store, not protocol sessions.
-export async function handleMcp(service:ScopedModraService,req:Request,res:Response,monitor?:RuntimeMonitor){
-  const server=mcpServer(service,monitor);
+export async function handleMcp(service:ScopedModraService,req:Request,res:Response,monitor?:RuntimeMonitor,shareContext?:ShareToolContext){
+  const server=mcpServer(service,monitor,shareContext);
   const transport=new StreamableHTTPServerTransport({
     sessionIdGenerator:undefined,
     enableJsonResponse:true
