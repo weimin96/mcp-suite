@@ -28,7 +28,13 @@ export class WorkloadIdentities {
   }
 }
 
+// Match the token itself in a raw value, a URL or a structured setting.
+// An ordinary name sharing just a prefix is not a credential.
+const proofMaterial=/mcpwork_[a-f0-9]{32}\.\d{1,16}\.[A-Za-z0-9_-]{43}|mcpenroll_[A-Za-z0-9_-]{43}/;
+const callMaterial=new RegExp(proofMaterial.source+'|mcpcall_[A-Za-z0-9_-]{43}','g');
+export function containsCallProof(text:string){return proofMaterial.test(text);}
+
 /** Include past generations as well: logs can outlive a credential. */
 export function redactCallCredentials(text:string){
-  return text.replace(/mcpwork_[a-f0-9]{32}\.\d{1,16}\.[A-Za-z0-9_-]{43}|(?:mcpenroll_|mcpcall_)[A-Za-z0-9_-]{43}/g,'[REDACTED]');
+  return text.replace(callMaterial,'[REDACTED]');
 }

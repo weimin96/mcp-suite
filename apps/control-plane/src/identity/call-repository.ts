@@ -13,7 +13,8 @@ const grants=`FROM mcp_plugin_call_grants g
   JOIN mcp_plugins s ON s.id=g.source_id AND s.runtime_owner=g.source_owner
   JOIN mcp_plugins t ON t.id=g.target_id AND t.runtime_owner=g.target_owner`;
 const active=`g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?)
-  AND s.desired_state='enabled'
+  AND s.desired_state='enabled' AND t.desired_state='enabled'
+  AND NOT EXISTS(SELECT 1 FROM mcp_plugin_upgrades u WHERE u.plugin_id=t.id AND u.status='running')
   AND (g.source_revision IS NULL OR g.source_revision=s.runtime_revision)
   AND NOT EXISTS(SELECT 1 FROM mcp_plugin_upgrades u WHERE u.plugin_id=s.id AND u.status='running')
   AND EXISTS(SELECT 1 FROM json_each(s.manifest,'$.permissions.calls') WHERE value=g.target_id)
@@ -21,9 +22,7 @@ const active=`g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?)
   AND json_extract(t.manifest,'$.runtime.identity') IS NOT 'scoped-v2'`;
 const leasable=`${active}
   AND ((g.binding='legacy' AND g.source_revision IS NOT NULL)
-    OR (g.binding='workload' AND json_extract(s.manifest,'$.runtime.kind')='container'))
-  AND t.desired_state='enabled'
-  AND NOT EXISTS(SELECT 1 FROM mcp_plugin_upgrades u WHERE u.plugin_id=t.id AND u.status='running')`;
+    OR (g.binding='workload' AND json_extract(s.manifest,'$.runtime.kind')='container'))`;
 
 /** Transaction-scoped repository. Policy edges are immutable except for
  * revocation; credentials are always checked against the current edge. */

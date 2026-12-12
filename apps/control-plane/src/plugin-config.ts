@@ -9,7 +9,7 @@ import {
 import type {DatabaseSync} from 'node:sqlite';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
-import {redactCallCredentials,WorkloadIdentities} from './identity/workload.js';
+import {containsCallProof,redactCallCredentials,WorkloadIdentities} from './identity/workload.js';
 import {assertPluginEdit,type PluginPrecondition} from './plugin-preconditions.js';
 import {PluginRepository} from './plugins.js';
 
@@ -116,7 +116,7 @@ export class PluginConfig {
         if (!field) throw new Fault(400, '提交包含未声明的配置键');
         const previous = stored.get(key);
         if(key.startsWith('MCP_WORKLOAD_'))throw new Fault(400,'工作负载身份由平台管理');
-        if(manifest.runtime.kind==='container'&&typeof value==='string'&&/^(?:mcpenroll_|mcpwork_)/.test(value)){
+        if(manifest.runtime.kind==='container'&&typeof value==='string'&&containsCallProof(value)){
           throw new Fault(400,'请使用工作负载授权，不能用普通容器配置分发登记凭据');
         }
         if (value === null) {
