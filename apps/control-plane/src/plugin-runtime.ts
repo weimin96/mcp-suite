@@ -132,6 +132,10 @@ export class PluginRuntimeController {
     }
   }
 
+  refreshLicense(){
+    for(const {manifest,desiredState} of this.store.listPlugins())if(desiredState==='enabled')this.schedule(manifest.id,true);
+  }
+
   get managesResources(){return this.options.docker?.managesResources===true;}
 
   private needsStopCheck(record: RuntimeRecord) {
@@ -254,6 +258,32 @@ export class PluginRuntimeController {
 
   private isFresh(observed: Observation) {
     return observed.checked !== undefined && Date.now() - observed.checked <= this.pollMs * 2 + this.healthTimeoutMs;
+  }
+
+  private async monitorDocker<T>(id:string,operation:(docker:PluginDockerDriver,record:RuntimeRecord,kinds:('postgres'|'redis')[])=>Promise<T>){
+    const record=this.store.getPluginRuntime(id);
+    if(record.registration.manifest.runtime.kind!=='container'||!this.options.docker)throw new Fault(409,'该插件不由本平台管理 Docker 容器');
+    const docker=this.options.docker,daemon=await docker.daemon();
+    if(record.containerDaemon&&record.containerDaemon!==daemon)throw new Fault(503,'当前 Docker 守护进程与登记记录不一致');
+    const kinds=this.config.managed(id,daemon,false,false).map(r=>r.kind);
+    const result=await operation(docker,record,kinds);
+    if(!same(record,this.store.getPluginRuntime(id)))throw new Fault(409,'插件运行状态已变更，请刷新');
+    return result;
+  }
+  async rotateResource(id:string,kind:'postgres'|'redis'){
+    this.store.assertNoPluginUpgrade(id);
+    if(!this.managesResources)throw new Fault(409,'未启用托管资源');
+    const record=this.store.getPluginRuntime(id);
+    if(record.registration.desiredState!=='disabled'||record.containerDaemon||this.get(id).observedState!=='stopped')throw new Fault(409,'请先停用插件并确认资源停止');
+    const metrics=await this.metrics(id);
+    if(metrics.containers.some(item=>item.state==='running'))throw new Fault(409,'插件或资源仍在运行');
+    return this.config.rotateManaged(id,kind,record.owner,record.revision);
+  }
+  metrics(id:string){return this.monitorDocker(id,(docker,record,kinds)=>docker.sample(record.owner,kinds));}
+  volumeUsage(id:string){return this.monitorDocker(id,(docker,record)=>docker.volumeUsage(record.owner));}
+  async logs(id:string,tail:number){
+    const result=await this.monitorDocker(id,(docker,record)=>docker.logs(record.owner,tail));
+    return {...result,text:this.config.redactLog(id,result.text)};
   }
 
   list() {

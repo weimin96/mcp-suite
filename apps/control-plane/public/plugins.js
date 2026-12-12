@@ -161,6 +161,7 @@ export function pluginAdmin(root,text){
     const output=status();
     const config=element('section');
     const resources=element('section',{className:'plugin-resources'});
+    const monitor=element('section',{className:'plugin-monitor'});
     const links=element('div');
     const releases=element('section',{className:'plugin-releases'});
     const releaseHeading=text('h4','版本');
@@ -178,9 +179,9 @@ export function pluginAdmin(root,text){
     const definition=element('details');
     const manifest=text('pre',JSON.stringify(record.manifest,null,2));
     definition.append(text('summary','Manifest'),manifest);
-    const detail={id:record.manifest.id,heading,info,actions,output,config,resources,links,releases,releaseStatus,releaseList,releaseRefresh,packageForm,packageFile,packageStatus,packageSubmit,manifest,configRead:{},resourceRead:{},releasesRead:{},busy:false};
+    const detail={id:record.manifest.id,heading,info,actions,output,config,resources,monitor,links,releases,releaseStatus,releaseList,releaseRefresh,packageForm,packageFile,packageStatus,packageSubmit,manifest,configRead:{},resourceRead:{},releasesRead:{},busy:false};
     state.detail=detail;
-    panel.replaceChildren(heading,info,actions,output,links,config,resources,releases,definition);
+    panel.replaceChildren(heading,info,actions,output,links,config,monitor,resources,releases,definition);
     panel.hidden=false;
     renderDetails(state,detail,record);
     if(record.manifest.capabilities.includes('mcp')){
@@ -189,6 +190,7 @@ export function pluginAdmin(root,text){
     if(record.manifest.capabilities.includes('app'))renderApplication(state,detail);
     if(record.manifest.config?.length)void loadConfig(state,detail,record.manifest.config);
     void loadReleases(state,detail,record);
+    if(record.manifest.runtime.kind==='container')renderMonitor(state,detail);
     if(record.manifest.resources?.services?.length||record.manifest.resources?.storage)void loadResources(state,detail,record);
     packageForm.onsubmit=event=>{
       event.preventDefault();
@@ -327,12 +329,49 @@ export function pluginAdmin(root,text){
     finally{read.finish();}
   }
 
+  function renderMonitor(state,detail){
+    const root=detail.monitor;
+    const active=()=>current===state&&state.detail===detail;
+    const metrics=element('div'),volumes=element('div'),logs=element('pre',{className:'plugin-log-output'});
+    const metricsStatus=status(),volumesStatus=status(),logsStatus=status();
+    const kindName={application:'应用',postgres:'PostgreSQL',redis:'Redis'};
+    const sample=button('采样',()=>void run(state,sample,metricsStatus,async()=>{
+      const result=await state.request(endpoint(detail.id)+'/metrics');
+      if(!active())return;
+      metrics.replaceChildren(...result.containers.map(item=>{
+        const values=element('dl',{className:'plugin-metrics'});
+        const fields=item.state==='running'?[['CPU',item.cpu],['内存',item.memory],['内存占比',item.memoryPercent],['网络 I/O',item.network],['磁盘 I/O',item.blockIO],['进程数',item.pids]]:[['状态',item.state==='stopped'?'已停止':'未创建']];
+        for(const [label,value] of fields)values.append(text('dt',label),text('dd',value??'不可用'));
+        const section=element('div');
+        section.append(text('strong',kindName[item.kind]??item.kind),values);
+        return section;
+      }));
+      message(metricsStatus,'采样时间：'+new Date(result.sampledAt).toLocaleString());
+    }));
+    const disk=button('查看数据卷',()=>void run(state,disk,volumesStatus,async()=>{
+      const result=await state.request(endpoint(detail.id)+'/volumes');
+      if(!active())return;
+      volumes.replaceChildren(...result.volumes.map(v=>text('p',(kindName[v.kind]??v.kind)+' · '+v.name+' · '+(v.size??'容量未知'))));
+      message(volumesStatus,result.volumes.length?'采样时间：'+new Date(result.sampledAt).toLocaleString():'暂无数据卷');
+    }));
+    const readLogs=button('查看最近 100 行日志',()=>void run(state,readLogs,logsStatus,async()=>{
+      const result=await state.request(endpoint(detail.id)+'/logs?tail=100');
+      if(!active())return;
+      logs.textContent=result.text??'';
+      logs.hidden=!result.available||!result.text;
+      message(logsStatus,result.available?(result.text?'':'暂无日志'):result.reason);
+    }));
+    logs.hidden=true;
+    root.replaceChildren(text('h4','运行监控'),sample,metricsStatus,metrics,disk,volumesStatus,volumes,readLogs,logsStatus,logs);
+  }
+
   async function loadLicense(state){
     const output=state.parts.license;
     const read=latestRead(state.licenseRead,()=>current===state);
     try{
       const result=await state.request('/api/admin/plugin-license','GET',undefined,read.signal);
       if(!read.active())return;
+      state.parts['license-renew'].hidden=!result.renewable;
       const label={development:'开发模式',licensed:'已授权',invalid:'许可无效'}[result.mode]??'未知';
       output.replaceChildren(text('strong',label));
       if(result.customer)output.append(text('p','客户：'+result.customer));
@@ -379,6 +418,14 @@ export function pluginAdmin(root,text){
             });
           };
           section.append(form);
+        }else{
+          const output=status();
+          const rotate=button('轮换凭据',()=>void run(state,rotate,output,async()=>{
+            if(!confirm('确认轮换 '+kind+' 的凭据？新凭据将在下次启用时生效。'))return;
+            const result=await state.request(endpoint(detail.id)+'/resources/'+kind+'/rotate','POST');
+            if(active()&&result.applyOnNextEnable)message(output,'凭据已更新，下次启用时生效');
+          }));
+          section.append(rotate,output);
         }
         root.append(section);
       }
@@ -640,6 +687,22 @@ export function pluginAdmin(root,text){
     parts.mcp.append(copyAddress(state,'/mcp','聚合 MCP 地址'));
     parts.refresh.onclick=()=>{void refreshPlugins(state);void loadLicense(state);};
     parts['license-refresh'].onclick=()=>void loadLicense(state);
+    parts['license-renew'].onsubmit=event=>{
+      event.preventDefault();
+      const file=parts['license-file'].files[0];
+      if(!file)return;
+      void run(state,event.submitter,parts['license-status'],async()=>{
+        if(file.size>128*1024)throw Error('许可文件超过大小限制');
+        const payload=JSON.parse(await file.text());
+        if(current!==state)return;
+        await state.request('/api/admin/plugin-license','PUT',payload);
+        if(current!==state)return;
+        parts['license-file'].value='';
+        message(parts['license-status'],'许可已更新');
+        await loadLicense(state);
+        await refreshPlugins(state);
+      });
+    };
     parts['catalog-refresh'].onclick=()=>void loadCatalog(state);
     void loadCatalog(state);
     parts['signed-import'].onsubmit=event=>{

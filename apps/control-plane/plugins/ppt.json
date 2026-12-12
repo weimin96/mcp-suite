@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "id": "product.ppt",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "name": "PPT MCP",
   "capabilities": ["mcp"],
   "runtime": {
     "kind": "container",
-    "image": "mcp-suite/ppt-mcp:0.1.0",
+    "image": "mcp-suite/ppt-mcp:0.2.0",
     "port": 9120,
     "mcpPath": "/mcp",
     "healthPath": "/health"

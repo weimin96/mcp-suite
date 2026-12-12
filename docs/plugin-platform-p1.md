@@ -29,7 +29,7 @@ superuser，Redis 使用独立 ACL 账户。凭据在创建资源前加密写入
 
 也可在停用状态下预绑定管理员已分配的独立外部账户；平台不修改外部服务 ACL，
 由运维保证外部账户实际权限及数据库网络可达。外部资源密码更新保留 resourceId，
-不允许覆盖绑定为另一账户。托管资源凭据由平台管理。启停、版本切换和注销不删除
+不允许覆盖绑定为另一账户。托管资源凭据由平台管理。停用并确认资源容器停止后，可在资源管理中轮换；新凭据先加密持久化，下次启用时同步 PostgreSQL 账户或替换已停止的 Redis 容器，并验证连接成功后才开放应用服务。数据卷保留；旧凭据失效。不支持运行中无停机轮换。启停、版本切换和注销不删除
 资源卷；注销后旧账户和卷保留，重新注册生成新 owner，不自动复用旧资源。
 资源容器停用后保留，重新启用时恢复。当前不提供自动清理、跨主机资源迁移或数据库逻辑备份。停机物理备份见下文；
 不能以控制面 SQLite 快照代替业务数据备份。
@@ -62,7 +62,7 @@ superuser，Redis 使用独立 ACL 账户。凭据在创建资源前加密写入
 `scripts/plugin-license.mjs` 使用发布方的 Ed25519 私钥生成离线签名许可。
 控制面使用 `MCP_CONTROL_INSTALLATION_ID`、`MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY`、
 `MCP_CONTROL_PLUGIN_LICENSE_FILE` 或内联许可配置；首次进入许可模式后持久记录。
-授权限制在服务端启用、运行和 MCP 网关校验，许可无效不会删除数据。
+授权限制在服务端启用、运行和 MCP 网关校验，许可无效不会删除数据。后台可导入同一客户、同一安装 ID 且签发时间更新的 Ed25519 签名许可，原子写入私有数据目录的 `plugin-license.current.json`，无须重启。拒绝过期、篡改和旧签名许可；重启后优先读取已续期文件，损坏时不回退到旧引导许可。需将续期文件、许可模式标记及加密主密钥随安装数据安全备份。
 远程产品自己的直接访问入口必须同时通过其部署授权，不能把平台授权当成主机级 DRM。
 
 ```sh
@@ -114,6 +114,16 @@ node scripts/plugin-delivery.mjs verify /absolute/new-managed-bundle
 不隐式拉取。Docker Desktop host 网络因宿主与 Linux VM 的网络差异可能不支持该模式；
 Mac 开发继续使用宿主机原生控制面。最终客户 Linux 安装成功需在目标环境验收。
 
+## 运行监控与日志
+
+容器插件详情提供按需采样：应用、PostgreSQL、Redis 的 Docker CPU、内存、网络与块设备 I/O、进程数，以及按归属核验的持久卷占用。远程插件不伪造容器指标；没有运行容器时显示未创建或已停止。磁盘占用由 Docker 实际统计，不代表硬性容量配额，也不提供历史时序监控。
+
+新建和重新创建的应用容器使用 Docker local 日志驱动，单文件 1 MiB、最多 3 个文件。管理端仅授权管理员查询当前容器最近 1–200 行日志，限制返回长度并遮盖已知配置与资源凭据。旧容器采用 none 驱动时需重启以应用新策略。应用日志可能含任意业务敏感信息，脱敏不是通用数据泄漏防护；插件不得主动输出密钥。容器移除后不保留集中日志归档。
+
+## PPT MCP 产物持久化
+
+PPT MCP 0.2.0 的容器镜像声明 `/data` 持久卷，非 root 运行、只读根文件系统。产物及取件凭据哈希存入独立 SQLite 事务；替换容器后，原取件凭据继续有效直至过期。默认持久化保留 7 天，最多 1024 个产物、128 MiB 内容总量，单文件上限 256 KiB；超限明确拒绝。宿主机直接启动可通过 `PPT_MCP_ARTIFACT_DIR` 指定绝对私有目录，未配置时保留原 10 分钟内存模式。不保存明文取件凭据；业务备份可覆盖该数据卷。旧内存产物不会自动迁移。
+
 ## 验证入口
 
 ```sh
@@ -128,9 +138,11 @@ npm run smoke:ppt
 node scripts/smoke-plugin-delivery.mjs
 MCP_SMOKE_SIGNED_UPGRADE=1 node scripts/smoke-plugin-container.mjs
 node scripts/smoke-plugin-managed-delivery.mjs
+node scripts/smoke-plugin-admin.mjs
+PPT_SMOKE_IMAGE=mcp-suite/ppt-mcp:0.2.0 node scripts/smoke-plugin-ppt-storage.mjs
 ```
 
 Docker smoke 使用唯一 fixture owner 和 Compose 项目，清理其专属资源。PPT MCP
-当前提供文本/列表、比例和主题，产物内存缓存 10 分钟、单文件不超过 256 KiB。
-不支持复杂模板编辑或长期产物存储。验收结果应区分 XML 文件有效性、真实 MCP 调用、
+当前提供文本/列表、比例和主题，单文件不超过 256 KiB，容器采用上述限额持久化。
+不支持复杂模板编辑。验收结果应区分 XML 文件有效性、真实 MCP 调用、
 容器启动、浏览器交互以及实际客户机部署。

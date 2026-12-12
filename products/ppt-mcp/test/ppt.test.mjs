@@ -108,3 +108,37 @@ test('runtime refuses to start without a configured Bearer token', async () => {
     await assert.rejects(startPptServer({ host: '127.0.0.1', port: 0, token }), /MCP_UPSTREAM_TOKEN/)
   }
 })
+
+test('persistent artifact database survives server restart and expires without retaining plaintext keys', async t => {
+  const {mkdtemp,rm,readFile}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const dir=await mkdtemp(join(tmpdir(),'ppt-persistent-'))
+  const token='persistent-test-token'
+  let runtime
+  t.after(async()=>{await runtime?.close();await rm(dir,{recursive:true,force:true})})
+  const create=async()=>{
+    const client=new Client({name:'ppt-persistent-fixture',version:'1.0.0'})
+    try{
+      await client.connect(new StreamableHTTPClientTransport(new URL(runtime.origin+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}),{versionNegotiation:{mode:'legacy'}})
+      return (await client.callTool({name:'create_presentation',arguments:outline})).structuredContent
+    }finally{await client.close()}
+  }
+  runtime=await startPptServer({host:'127.0.0.1',port:0,token,artifactDirectory:dir})
+  const artifact=await create()
+  const download=async(key,auth=token)=>fetch(runtime.origin+artifact.downloadPath,{headers:{Authorization:'Bearer '+auth,'x-ppt-artifact-key':key}})
+  const before=Buffer.from(await (await download(artifact.artifactKey)).arrayBuffer())
+  verifyPresentation(before)
+  await runtime.close();runtime=undefined
+  assert.equal((await readFile(join(dir,'artifacts.sqlite'))).includes(Buffer.from(artifact.artifactKey)),false)
+  runtime=await startPptServer({host:'127.0.0.1',port:0,token,artifactDirectory:dir})
+  assert.equal((await download('A'.repeat(43))).status,404)
+  assert.equal((await download(artifact.artifactKey,'wrong-token')).status,401)
+  const response=await download(artifact.artifactKey)
+  assert.equal(response.status,200)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),before)
+  await runtime.close();runtime=undefined
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(artifact.expiresAt)+1})
+  const expired=new ArtifactStore(dir)
+  try{assert.equal(expired.get(artifact.artifactId,artifact.artifactKey),undefined)}finally{expired.close()}
+})

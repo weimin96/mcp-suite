@@ -47,7 +47,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   app.use('/api/control/v1',(req,_res,next)=>req.get('origin')?next(new Fault(403,'仅支持服务端调用')):next());
   app.get('/api/admin/products',(_req,res)=>res.json({products:adapters.products}));
   mountCatalogs(app,store,adapters);
-  if(license)mountPluginLicense(app,license);
+  if(license)mountPluginLicense(app,license,()=>controller.refreshLicense());
   mountPlugins(app,store,controller,license);
   mountPluginResources(app,store,controller);
   mountPluginReleases(app,store,controller);

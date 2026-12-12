@@ -22,9 +22,9 @@ export const runDocker: DockerCommand = (args, input, timeout = 5000) => new Pro
   const argv = input === undefined ? args : ['-c', 'exec docker "$@" < <(/bin/cat)', 'docker', ...args];
   const child = execFile(command, argv, {
     timeout, killSignal: 'SIGKILL', maxBuffer: 128 * 1024, env: {PATH: process.env.PATH},
-  }, (error, stdout) => {
+  }, (error, stdout, stderr) => {
     if (error) reject(new Error('Docker CLI 调用失败'));
-    else resolve(stdout.trim());
+    else resolve((args[args.indexOf('--host')+2]==='logs'?stdout+'\n'+stderr:stdout).trim());
   });
   child.stdin?.on('error', () => {
     // Child exit is reported by execFile. A failed input write must never start the container.
@@ -107,6 +107,59 @@ export class PluginDockerDriver {
     return {revision: Number(revision), running: running === 'true', hostPort};
   }
 
+  private async ownedContainer(owner:string,kind:'application'|'postgres'|'redis'){
+    if(!/^[a-f0-9]{32}$/.test(owner))throw new Fault(503,'插件实例归属无效');
+    const label=kind==='application'?OWNER:'io.mcp-suite.resource.owner';
+    const id=kind==='application'?await this.locate(owner):await this.command('无法读取资源容器',['container','ls','--all','--quiet','--no-trunc','--filter','label='+label+'='+owner,'--filter','label=io.mcp-suite.resource.kind='+kind]);
+    if(!id)return undefined;
+    if(!containerId.test(id))throw new Fault(503,'容器身份不唯一');
+    const proof=await this.command('无法核对监控目标',['container','inspect','--format','{{index .Config.Labels "'+label+'"}} {{.State.Running}} {{.HostConfig.LogConfig.Type}}'+(kind==='application'?'':' {{index .Config.Labels "io.mcp-suite.resource.kind"}}'),id]);
+    const [actual,running,logDriver,resourceKind]=proof.split(' ');
+    if(actual!==owner||!['true','false'].includes(running)||kind!=='application'&&resourceKind!==kind)throw new Fault(503,'监控目标归属校验失败');
+    return {id,running:running==='true',logDriver};
+  }
+
+  async sample(owner:string,kinds:('postgres'|'redis')[]){
+    const items=await Promise.all((['application',...kinds] as const).map(async kind=>{
+      const container=await this.ownedContainer(owner,kind);
+      if(!container)return {kind,state:'absent' as const};
+      if(!container.running)return {kind,state:'stopped' as const};
+      const raw=await this.command('无法采集容器运行指标',['stats','--no-stream','--format','{{json .}}',container.id],undefined,8000);
+      const value=JSON.parse(raw) as Record<string,unknown>;
+      const field=(key:string)=>typeof value[key]==='string'?value[key]:null;
+      return {kind,state:'running' as const,cpu:field('CPUPerc'),memory:field('MemUsage'),memoryPercent:field('MemPerc'),network:field('NetIO'),blockIO:field('BlockIO'),pids:field('PIDs')};
+    }));
+    return {sampledAt:new Date().toISOString(),containers:items};
+  }
+
+  async logs(owner:string,tail:number){
+    const target=await this.ownedContainer(owner,'application');
+    if(!target)return {available:false,reason:'插件容器不存在',text:''};
+    if(target.logDriver!=='local'&&target.logDriver!=='json-file')return {available:false,reason:'当前容器未启用受限日志；重启以应用新策略',text:''};
+    const text=await this.command('日志读取失败或超过输出限制',['logs','--timestamps','--tail',String(tail),target.id],undefined,8000);
+    return {available:true,text:text.slice(-64*1024)};
+  }
+
+  async volumeUsage(owner:string){
+    if(!/^[a-f0-9]{32}$/.test(owner))throw new Fault(503,'插件实例归属无效');
+    const list=await Promise.all([OWNER,'io.mcp-suite.resource.owner'].map(async label=>{
+      const names=(await this.command('无法读取插件数据卷',['volume','ls','--quiet','--filter','label='+label+'='+owner])).split(/\r?\n/).filter(Boolean);
+      return Promise.all(names.map(async name=>{
+        const proof=await this.command('无法核对数据卷归属',['volume','inspect','--format','{{index .Labels "'+label+'"}}',name]);
+        if(proof!==owner)throw new Fault(503,'数据卷归属校验失败');
+        return {name,kind:label===OWNER?'application':name.endsWith('-postgres-data')?'postgres':name.endsWith('-redis-data')?'redis':'unknown'};
+      }));
+    }));
+    const volumes=list.flat();
+    if(!volumes.length)return {sampledAt:new Date().toISOString(),volumes:[]};
+    // Docker's daemon-wide disk accounting is queried only on explicit request.
+    // Return only owner-verified names, never other tenants' paths or labels.
+    const raw=await this.command('无法采集数据卷容量',['system','df','--verbose','--format','{{json .Volumes}}'],undefined,15000);
+    const sizes=new Map<string,string>();
+    for(const item of JSON.parse(raw)??[])if(typeof item.Name==='string'&&typeof item.Size==='string')sizes.set(item.Name,item.Size);
+    return {sampledAt:new Date().toISOString(),volumes:volumes.map(({name,kind})=>({name,kind,size:sizes.get(name)??null}))};
+  }
+
   async stop(owner: string, assertCurrent: () => void) {
     const id = await this.locate(owner);
     if (!id) return;
@@ -184,7 +237,7 @@ export class PluginDockerDriver {
         'container','create','--name','mcp-plugin-'+owner,'--label',OWNER+'='+owner,'--label',REVISION+'='+revision,
         '--publish','127.0.0.1::'+port+'/tcp','--network',network,'--restart','no','--pull','never',
         '--cap-drop','ALL','--security-opt','no-new-privileges=true','--read-only','--no-healthcheck',
-        '--log-driver','none','--pids-limit','256',
+        '--log-driver','local','--log-opt','max-size=1m','--log-opt','max-file=3','--pids-limit','256',
       ];
       if (resources?.cpuMillis) args.push('--cpus', String(resources.cpuMillis / 1000));
       if (resources?.memoryMiB) args.push('--memory', resources.memoryMiB + 'm');

@@ -37,3 +37,9 @@
 .plugin-resource-row{border-bottom:1px solid #e1e5e9;padding:.65rem 0;overflow-wrap:anywhere}
 .plugin-resource-row code{display:block;font-size:.8rem}
 .plugin-resource-row label{display:block}
+
+.plugin-monitor{margin:.75rem 0;padding:.65rem 0;border-top:1px solid #d9dfe4;overflow-wrap:anywhere}
+.plugin-metrics{display:grid;grid-template-columns:minmax(70px,1fr) minmax(100px,2fr);gap:.3rem .65rem;margin:.5rem 0}
+.plugin-metrics dd{margin:0;font-variant-numeric:tabular-nums}
+.plugin-log-output{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.8rem}
+.plugin-monitor button{margin-top:.35rem}

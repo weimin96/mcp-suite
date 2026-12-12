@@ -16,6 +16,7 @@ const canonical=v=>Array.isArray(v)?'['+v.map(canonical).join(',')+']':v&&typeof
 const dir=await mkdtemp(join(tmpdir(),'mcp-suite-container-'));
 const path=join(dir,'control.sqlite');
 const token=randomBytes(32).toString('base64url');
+const logSecret=randomBytes(32).toString('hex');
 const pluginId='fixture.container';
 const managed=process.env.MCP_SMOKE_MANAGED_RESOURCES==='1';
 const docker=(args,opts={})=>execFileSync('docker',args,{encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe'],...opts}).trim();
@@ -56,6 +57,7 @@ async function checkResources(){
   await new Promise((resolve,reject)=>{const socket=connect({host:url.hostname,port:Number(url.port)});socket.setTimeout(1500);socket.once('connect',()=>{socket.destroy();resolve()});socket.once('error',reject);socket.once('timeout',()=>{socket.destroy();reject(Error('resource timeout'))})});
  }
 }
+console.log('fixture startup proof');console.error('fixture stderr proof '+process.env.LOG_PROOF_TOKEN);
 const f='/data/counter';const count=Number(existsSync(f)?readFileSync(f,'utf8'):0)+1;writeFileSync(f,String(count));
 const server=createServer(async(req,res)=>{
  if(req.url==='/health'){if(process.env.FIXTURE_VERSION==='bad'){res.writeHead(503);res.end('unhealthy');return;}try{await checkResources();res.end('ok')}catch{res.writeHead(503);res.end('resource unavailable')}return;}
@@ -68,7 +70,7 @@ const server=createServer(async(req,res)=>{
 }).listen(8080,'0.0.0.0');
 process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>process.exit(0));});`);
  docker(['build','--pull=false','-t',image,dir]);
- const baseManifest={schemaVersion:1,id:pluginId,name:'Docker fixture',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image,port:8080,healthPath:'/health'},...(managed?{resources:{services:['postgres','redis']}}:{})};
+ const baseManifest={schemaVersion:1,id:pluginId,name:'Docker fixture',version:'1.0.0',capabilities:['mcp'],config:[{key:'LOG_PROOF_TOKEN',type:'secret',required:true}],runtime:{kind:'container',image,port:8080,healthPath:'/health'},...(managed?{resources:{services:['postgres','redis']}}:{})};
  const packages=[];
  if(signed){
   await mkdir(join(dir,'package'));
@@ -84,13 +86,39 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   }
  }
  let log='';
- control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,...(signed?{MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
+ control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...(signed?{MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
  control.stdout.on('data',b=>log+=b);control.stderr.on('data',b=>log+=b);
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(log);if(m){origin=m[1];break;}if(control.exitCode!==null)break;await sleep(100);}
  assert.ok(origin,log);
  if(signed){for(const pkg of packages)await admin('plugin-packages','POST',{package:pkg},201);}else await admin('plugins','POST',baseManifest,201);
  const db=new DatabaseSync(path,{readOnly:true});try{owner=db.prepare('SELECT runtime_owner FROM mcp_plugins WHERE id=?').get(pluginId).runtime_owner;}finally{db.close();}
+ await admin('plugins/'+pluginId+'/config','PUT',{values:{LOG_PROOF_TOKEN:logSecret}});
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');console.log('PASS initial Docker plugin ready');
+ const metrics=await admin('plugins/'+pluginId+'/metrics');
+ assert.equal(metrics.containers.length,managed?3:1);
+ for(const item of metrics.containers){assert.equal(item.state,'running');assert.match(item.cpu,/^\d+(?:\.\d+)?%$/);assert.match(item.memory,/\//);}
+ const usage=await admin('plugins/'+pluginId+'/volumes');assert.equal(usage.volumes.length,managed?3:1);
+ assert.ok(usage.volumes.every(item=>item.name.includes(owner)&&typeof item.size==='string'));
+ const logs=await admin('plugins/'+pluginId+'/logs?tail=100');
+ assert.equal(logs.available,true);assert.match(logs.text,/fixture startup proof/);assert.match(logs.text,/fixture stderr proof \[REDACTED\]/);assert.ok(!logs.text.includes(logSecret));
+ await admin('plugins/'+pluginId+'/logs?tail=999','GET',undefined,400);
+ assert.equal((await request('/api/admin/plugins/'+pluginId+'/metrics','GET',undefined,'wrong')).status,401);
+ console.log('PASS actual CPU/memory metrics, owner-scoped disk usage, bounded redacted stdout/stderr and admin authorization');
+ const resourceCredentials=()=>{
+  const entries=JSON.parse(docker(['inspect','--format','{{json .Config.Env}}','mcp-plugin-'+owner]));
+  const read=(name)=>new URL(entries.find(value=>value.startsWith(name+'=')).slice(name.length+1)).password;
+  return {postgres:read('MCP_RESOURCE_POSTGRES_URL'),redis:read('MCP_RESOURCE_REDIS_URL')};
+ };
+ const pg=(pass,sql)=>docker(['exec','-i','mcp-resource-'+owner+'-postgres','sh','-c','IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -X -h "$(hostname)" -U plugin -d plugin -v ON_ERROR_STOP=1 -At'],{input:pass+'\n'+sql+'\n',stdio:['pipe','pipe','pipe']});
+ const redis=(pass,...args)=>docker(['exec','-i','mcp-resource-'+owner+'-redis','sh','-c','IFS= read -r REDISCLI_AUTH; export REDISCLI_AUTH; exec redis-cli --user plugin "$@"','redis',...args],{input:pass+'\n',stdio:['pipe','pipe','pipe']});
+ let previousCredentials;
+ if(managed){
+  previousCredentials=resourceCredentials();
+  assert.match(pg(previousCredentials.postgres,"CREATE TABLE rotation_probe(value text); INSERT INTO rotation_probe VALUES ('retained');"),/INSERT 0 1/);
+  assert.equal(redis(previousCredentials.redis,'SET','rotation_probe','retained'),'OK');
+  await admin('plugins/'+pluginId+'/resources/postgres/rotate','POST',undefined,409);
+ }
+
  const {key}=await admin('plugin-keys','POST',{name:'fixture',grants:[pluginId]},201);
  async function count(){
   const endpoint='/mcp/'+pluginId;
@@ -121,6 +149,21 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   assert.equal(resources.filter(row=>row.mode==='managed').length,2);
   for(const kind of ['postgres','redis'])assert.equal(docker(['inspect','--format','{{.State.Running}}','mcp-resource-'+owner+'-'+kind]),'false');
   console.log('PASS automatic resource provisioning, plugin network connectivity and coordinated stop');
+  for(const kind of ['postgres','redis']){
+   const result=await admin('plugins/'+pluginId+'/resources/'+kind+'/rotate','POST');
+   assert.equal(result.applyOnNextEnable,true);assert.ok(!Object.hasOwn(result,'password'));
+   await wait('stopped');
+  }
+  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');
+  const next=resourceCredentials();
+  assert.notEqual(next.postgres,previousCredentials.postgres);assert.notEqual(next.redis,previousCredentials.redis);
+  assert.throws(()=>pg(previousCredentials.postgres,'SELECT 1;'));
+  assert.match(redis(previousCredentials.redis,'GET','rotation_probe'),/NOAUTH|WRONGPASS/);
+  assert.equal(pg(next.postgres,'SELECT value FROM rotation_probe;'),'retained');
+  assert.equal(redis(next.redis,'GET','rotation_probe'),'retained');
+  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');
+  console.log('PASS managed PostgreSQL and Redis credential rotation, old credentials denied and data retained');
+
  }
  console.log('PASS real Docker create/health/MCP/restart/stop and persistent volume');
 }finally{

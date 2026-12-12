@@ -7,7 +7,7 @@ async function main() {
   if (!/^\d{1,5}$/.test(configuredPort) || port > 65535) {
     throw new Error('PPT_MCP_PORT must be an integer from 0 to 65535')
   }
-  const runtime = await startPptServer({ host, port, token: process.env.MCP_UPSTREAM_TOKEN ?? '' })
+  const runtime = await startPptServer({ host, port, token: process.env.MCP_UPSTREAM_TOKEN ?? '', artifactDirectory: process.env.PPT_MCP_ARTIFACT_DIR ?? process.env.MCP_RESOURCE_DATA_DIR })
   console.log(`[ppt-mcp] Runtime listening at ${runtime.origin}`)
 
   const stop = () => {

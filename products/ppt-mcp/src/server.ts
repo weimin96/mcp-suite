@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { ArtifactStore, artifactIdPattern, artifactKeyPattern } from './artifacts.js'
 import { presentationSchema } from './presentation-schema.js'
 
-const identity = { name: 'ppt-mcp', version: '0.1.0' }
+const identity = { name: 'ppt-mcp', version: '0.2.0' }
 const maxRequestBodySize = 256 * 1024
 const bearerToken = /^[!-~]{1,4096}$/
 
@@ -15,7 +15,7 @@ function createPresentationServer(artifacts: ArtifactStore) {
   const server = new McpServer(identity)
   server.registerTool('create_presentation', {
     title: 'Create a PowerPoint presentation',
-    description: 'Create an editable PPTX with one slide per item (up to 24). Keep the returned artifact ID and key to retrieve the file within 10 minutes.',
+    description: 'Create an editable PPTX with one slide per item (up to 24). Keep the returned artifact ID and key to retrieve the file within ' + artifacts.retentionDescription + '.',
     inputSchema: presentationSchema,
     annotations: { destructiveHint: false, openWorldHint: false },
   }, presentation => {
@@ -74,10 +74,10 @@ function authorized(request: IncomingMessage, tokenHash: Buffer): boolean {
   return token !== undefined && validToken(token) && timingSafeEqual(tokenHash, createHash('sha256').update(token).digest())
 }
 
-export async function startPptServer({ host, port, token }: { host: string; port: number; token: string }) {
+export async function startPptServer({ host, port, token, artifactDirectory }: { host: string; port: number; token: string; artifactDirectory?: string }) {
   if (!validToken(token)) throw new Error('MCP_UPSTREAM_TOKEN must contain a valid Bearer token')
   const tokenHash = createHash('sha256').update(token).digest()
-  const artifacts = new ArtifactStore()
+  const artifacts = new ArtifactStore(artifactDirectory)
   const mcp = createPptMcpHandler(artifacts)
   const handleMcp = toNodeHandler(mcp, { maxRequestBodySize })
 
@@ -122,7 +122,7 @@ export async function startPptServer({ host, port, token }: { host: string; port
     })
   })
   server.listen(port, host)
-  await once(server, 'listening')
+  try { await once(server, 'listening') } catch (error) { artifacts.close(); await mcp.close(); throw error }
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('Could not determine PPT MCP listen address')
   const hostname = address.family === 'IPv6' ? `[${address.address}]` : address.address

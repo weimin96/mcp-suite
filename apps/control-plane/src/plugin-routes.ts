@@ -37,6 +37,13 @@ export function mountPlugins(app: Express, store: Store, controller: PluginRunti
     res.json(controller.setDesiredState(idOf(req), state));
   });
   app.post(base + '/:pluginId/restart', async (req, res) => {license?.assertCanEnable(idOf(req));res.json(await controller.restart(idOf(req)));});
+  app.get(base+'/:pluginId/metrics',async(req,res)=>res.json(await controller.metrics(idOf(req))));
+  app.get(base+'/:pluginId/volumes',async(req,res)=>res.json(await controller.volumeUsage(idOf(req))));
+  app.get(base+'/:pluginId/logs',async(req,res)=>{
+    const tail=req.query.tail??'100';
+    if(typeof tail!=='string'||!/^\d{1,3}$/.test(tail)||Number(tail)<1||Number(tail)>200)throw new Fault(400,'日志行数须为 1–200');
+    res.json(await controller.logs(idOf(req),Number(tail)));
+  });
   app.get(base + '/:pluginId/config', (req, res) => res.json(controller.config.get(idOf(req))));
   app.put(base + '/:pluginId/config', express.json({limit: '512kb', strict: true}), (req, res) => {
     res.json(controller.updateConfig(idOf(req), req.body));

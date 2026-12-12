@@ -127,6 +127,36 @@ export class PluginConfig {
     });
   }
 
+  redactLog(id:string,text:string){
+    const secrets=this.store.pluginAccessRead(db=>{
+      const {owner}=new PluginRepository(db).runtime(id);
+      const values:string[]=[];
+      for(const [key,row] of rows(db,id))if(row.secret)values.push(this.open(owner,key,row.value));
+      for(const row of db.prepare('SELECT kind,secret FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner))values.push(this.openResource(owner,String(row.kind),String(row.secret)));
+      return values;
+    });
+    // Redact exact known secrets and URL-encoded forms. Arbitrary application
+    // logs can still contain business-sensitive material, so access is admin-only.
+    for(const value of secrets.sort((a,b)=>b.length-a.length)){
+      if(value)for(const variant of new Set([value,encodeURIComponent(value)]))text=text.split(variant).join('[REDACTED]');
+    }
+    return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'');
+  }
+
+  rotateManaged(id:string,kind:ResourceKind,owner:string,revision:number){
+    return this.store.pluginAccessWrite(db=>{
+      const record=new PluginRepository(db).runtime(id);
+      if(record.owner!==owner||record.revision!==revision||record.registration.desiredState!=='disabled'||record.containerDaemon)throw new Fault(409,'插件运行状态已变更');
+      if(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id))throw new Fault(409,'插件正在升级');
+      const row=db.prepare("SELECT resource_id FROM mcp_plugin_resources WHERE runtime_owner=? AND kind=? AND mode='managed'").get(owner,kind);
+      if(!row)throw new Fault(404,'托管资源不存在');
+      const secret=this.sealResource(owner,kind,randomBytes(32).toString('hex'));
+      db.prepare("UPDATE mcp_plugin_resources SET secret=? WHERE runtime_owner=? AND kind=?").run(secret,owner,kind);
+      db.prepare('UPDATE mcp_plugins SET runtime_revision=runtime_revision+1,updated_at=? WHERE id=?').run(nextPluginUpdate(record.registration.updatedAt),id);
+      return {kind,resourceId:row.resource_id,applyOnNextEnable:true};
+    });
+  }
+
   hasManaged(owner:string){
     return this.store.pluginAccessRead(db=>Boolean(db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed' LIMIT 1").get(owner)));
   }

@@ -20,6 +20,11 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
       return [...rows,...(manifest.resources?.storage?[{kind:'storage',mountPath:manifest.resources.storage.mountPath,managed:true}]:[])];
     }));
   });
+  app.post(base+'/:kind/rotate',async(req,res)=>{
+    const kind=req.params.kind;
+    if(kind!=='postgres'&&kind!=='redis')throw new Fault(400,'无效的资源类型');
+    res.json(await controller.rotateResource(String(req.params.pluginId),kind));
+  });
   app.put(base+'/:kind',express.json({limit:'8kb',strict:true}),(req,res)=>{
     const kind=String(req.params.kind) as ResourceKind;
     if(kind!=='postgres'&&kind!=='redis')throw new Fault(400,'无效的资源类型');
