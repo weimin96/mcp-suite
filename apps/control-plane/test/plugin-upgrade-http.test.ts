@@ -101,8 +101,9 @@ test('signed releases: HTTP health never substitutes for MCP; real gateway serve
   const base='plugins/'+id+'/releases/';
   const currentTag=async()=>pluginManagementTag(await (await request('plugins/'+id)).json());
   const upgrade=async(version:string,tag?:string)=>request(base+'upgrade',{version,confirmBackwardCompatible:true},tag??await currentTag());
-  for(const [i,endpoint] of ['/v1','/v2','/bad','/permissions','/breaking','/cycle'].entries()){
-    const upload=await request('plugin-packages',{package:signed('1.'+i+'.0',endpoint)});
+  const packages=['/v1','/v2','/bad','/permissions','/breaking','/cycle'].map((endpoint,i)=>signed('1.'+i+'.0',endpoint));
+  for(const pkg of packages){
+    const upload=await request('plugin-packages',{package:pkg});
     assert.equal(upload.status,201,await upload.text());
   }
   controller.start();controller.setDesiredState(id,'enabled');await controller.waitForState(id,'ready',5000);
@@ -112,6 +113,14 @@ test('signed releases: HTTP health never substitutes for MCP; real gateway serve
     body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'proof',version:'1'}}})});
   const firstTag=await currentTag(),initial=store.getPluginRuntime(id);
   assert.equal((await (await initialize()).json()).result.serverInfo.version,'/v1');
+  // Pre-v13 imports may have a trusted key fingerprint but no actual proof.
+  // A signed upgrade cannot treat that fingerprint as a verified package.
+  store.pluginAccessWrite(db=>db.prepare('UPDATE mcp_plugin_releases SET signature=NULL, public_key=NULL WHERE plugin_id=? AND version=?').run(id,'1.1.0'));
+  assert.equal((await request(base+'1.1.0/upgrade-plan')).status,403);
+  assert.equal((await upgrade('1.1.0')).status,403);
+  assert.equal((await request(base+'1.1.0/shadow',{},firstTag)).status,403);
+  assert.equal(store.pluginUpgrade(id),null);
+  assert.equal((await request('plugin-packages',{package:packages[1]})).status,200);
   const denied=await (await request(base+'1.3.0/upgrade-plan')).json();
   assert.deepEqual(denied,await (await request(base+'1.3.0/data-plan')).json());
   assert.equal(denied.status,'compatible');assert.equal(denied.automaticAllowed,false);assert.equal(denied.requiresReauthorization,true);

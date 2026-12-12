@@ -136,11 +136,13 @@ test('upgrade plan compares reversible config, capability, permission and data c
   const target:PluginManifest={...base,version:'2.0.0',config:[{key:'NEW',type:'secret'}],permissions:{calls:['two','one']},
     configMigration:{fromVersion:'1.0.0',rename:{OLD:'NEW'}},dataSchema:{writeVersion:2,readVersions:[2,1]}};
   const context={registration:{manifest:base,owner:'0'.repeat(32),configRevision:1,desiredState:'enabled' as const,observedState:'ready' as const,createdAt:'',updatedAt:''},
-    target,busy:false,stopped:false,checkpointConfigured:true,externalResources:false};
+    target,busy:false,stopped:false,verified:true,checkpointConfigured:true,externalResources:false};
   const decision=buildUpgradePlan(context);
   assert.equal(decision.plan.allowed,true);assert.equal(decision.plan.requiresCheckpoint,true);
   assert.deepEqual(decision.plan.configChanges,[{kind:'renamed',key:'OLD',to:'NEW'}]);
   assert.equal(decision.plan.manualAllowed,false);
+  const unverified=buildUpgradePlan({...context,verified:false}).plan;
+  assert.equal(unverified.automaticAllowed,false);assert.equal(unverified.blockers[0].code,'proof_required');
   assert.equal(buildUpgradePlan({...context,externalResources:true}).plan.allowed,false);
   assert.equal(buildUpgradePlan({...context,target:{...target,capabilities:['mcp']}}).plan.allowed,false);
   assert.equal(buildUpgradePlan({...context,target:{...target,permissions:{}}}).plan.requiresReauthorization,true);

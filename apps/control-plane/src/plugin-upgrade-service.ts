@@ -50,7 +50,7 @@ export class UpgradeService {
     if(![...keys].some(k=>digest(Buffer.from(k,'base64'))===item.signer))throw new Fault(403,'插件签名者不再受信任');
     if(typeof item.signature==='string'&&typeof item.publicKey==='string')
       verifyReleaseProof({manifest,digest:String(item.digest),signer:String(item.signer),signature:item.signature,publicKey:item.publicKey},keys);
-    else if(this.controller.requiresSigned)throw new Fault(403,'版本缺少签名证明，请重新导入签名包');
+    else throw new Fault(403,'版本缺少签名证明，请重新导入签名包');
     return manifest;
   }
 
@@ -72,7 +72,7 @@ export class UpgradeService {
     const target=this.release(db,id,version);
     const externalResources=Boolean(db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='external' LIMIT 1").get(record.owner));
     const decision=buildUpgradePlan({
-      registration:{...record.registration,observedState:observed.observedState},target,busy,
+      registration:{...record.registration,observedState:observed.observedState},target,busy,verified:this.controller.hasReadiness(record),
       stopped:record.registration.desiredState==='disabled'&&!record.containerDaemon&&['stopped','not_managed'].includes(observed.observedState),
       checkpointConfigured:this.controller.upgradeCheckpointConfigured,externalResources,checkpoint:Boolean(operation?.checkpoint),
     });

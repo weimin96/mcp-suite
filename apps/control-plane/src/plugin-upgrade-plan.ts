@@ -13,6 +13,7 @@ export type PlanContext = {
   externalResources:boolean;
   busy:boolean;
   stopped:boolean;
+  verified:boolean;
   checkpoint?:boolean;
 };
 
@@ -92,6 +93,7 @@ export function buildUpgradePlan(ctx:PlanContext){
   if(current.version===target.version)blockers.push({code:'already_active',message:'目标版本已启用'});
   if(registration.desiredState!=='enabled'||registration.observedState!=='ready')
     blockers.push({code:'not_ready',message:'自动升级要求当前插件正在健康运行'});
+  else if(!ctx.verified)blockers.push({code:'proof_required',message:'插件缺少当前运行代际的就绪验证'});
   if(capabilityChanges.some(change=>change.kind==='removed'&&change.key!=='readiness'))
     blockers.push({code:'removed_capability',message:'移除已声明能力需要停用后手动切换'});
   if(!ctx.stopped)manualBlockers.push({code:'not_stopped',message:'请先停用插件并等待停止后再切换版本'});

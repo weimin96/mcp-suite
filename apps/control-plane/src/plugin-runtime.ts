@@ -146,7 +146,6 @@ export class PluginRuntimeController {
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000, 10_000];
   }
 
-  get requiresSigned(){return this.options.trustPolicy?.requireSigned===true;}
   bindApplicationOrigin(resolve:(id:string)=>string){this.applicationOrigin=resolve;}
   assertManualRegistration(manifest:PluginManifest){this.options.trustPolicy?.assertManualRegistration(manifest);}
   private assertRunnable(id:string,manifest?:PluginManifest){
@@ -392,11 +391,15 @@ export class PluginRuntimeController {
 
   /** Live, generation-bound protocol evidence. A stored status, completed
    * operation or old health check never authorizes a candidate or rollback. */
+  hasReadiness(record:RuntimeRecord){
+    const observed=this.observations.get(record.registration.manifest.id);
+    return Boolean(this.shutdown&&!this.shutdown.signal.aborted&&observed?.proof&&same(observed,record)&&
+      record.registration.desiredState==='enabled'&&observed.state==='ready'&&this.isFresh(observed));
+  }
+
   readiness(id:string){
     const record=this.store.getPluginRuntime(id),observed=this.observations.get(id);
-    if(!this.shutdown||this.shutdown.signal.aborted||!observed?.proof||!same(observed,record)||
-      record.registration.desiredState!=='enabled'||observed.state!=='ready'||!this.isFresh(observed))
-      throw new Fault(503,'插件缺少当前运行代际的就绪验证');
+    if(!observed?.proof||!this.hasReadiness(record))throw new Fault(503,'插件缺少当前运行代际的就绪验证');
     this.assertRunnable(id,record.registration.manifest);
     return observed.proof;
   }
