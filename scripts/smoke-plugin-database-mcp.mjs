@@ -11,7 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {adminClient, registerPlugin, setPluginState, waitForPlugin} from './plugin-admin-client.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const plugin = 'external.dbhub';
+const plugin = 'external.database-mcp';
 const pluginPath = `/api/admin/plugins/${plugin}`;
 const upstreamTokenKey = 'MCP_UPSTREAM_TOKEN';
 const sql = 'SELECT name, stock FROM plugin_fixture ORDER BY name';
@@ -61,7 +61,7 @@ async function health(origin, path, signal) {
 }
 
 async function queryFixture(sdk, url, token, signal) {
-  const client = new sdk.Client({name: 'plugin-dbhub-smoke', version: '1.0.0'}, {
+  const client = new sdk.Client({name: 'plugin-database-mcp-smoke', version: '1.0.0'}, {
     versionNegotiation: {mode: 'legacy'},
   });
   const transport = new sdk.StreamableHTTPClientTransport(new URL(url), {
@@ -82,7 +82,7 @@ async function queryFixture(sdk, url, token, signal) {
     rpcMethod = 'tools/call';
     const result = await client.callTool({name: tool.name, arguments: {sql}});
     const payload = result.content?.find(item => item.type === 'text');
-    if (result.isError) throw new Error(payload?.text ?? 'DBHub 工具返回错误');
+    if (result.isError) throw new Error(payload?.text ?? 'Database MCP 工具返回错误');
     assert.ok(payload?.text, 'SQLite 结果缺少 JSON 文本');
     const reply = JSON.parse(payload.text);
     assert.equal(reply.success, true);
@@ -113,23 +113,23 @@ async function expectDenied(url, token, statuses, label, protocolVersion, signal
 
 async function run() {
   const args = process.argv.slice(2);
-  const direct = args.length === 1 && args[0] === '--dbhub-only';
-  if (args.length && !direct) throw new Error('用法 DBHUB_REPO=<目录> node scripts/smoke-plugin-dbhub.mjs [--dbhub-only]');
-  if (!process.env.DBHUB_REPO) throw new Error('请设置 DBHUB_REPO，指向含 dist 和 node_modules 的本地 DBHub 仓库');
-  const source = resolve(process.env.DBHUB_REPO);
+  const direct = args.length === 1 && args[0] === '--database-mcp-only';
+  if (args.length && !direct) throw new Error('用法 DATABASE_MCP_REPO=<目录> node scripts/smoke-plugin-databaseMcp.mjs [--database-mcp-only]');
+  if (!process.env.DATABASE_MCP_REPO) throw new Error('请设置 DATABASE_MCP_REPO，指向含 dist 和 node_modules 的本地 Database MCP 仓库');
+  const source = resolve(process.env.DATABASE_MCP_REPO);
   const controlEntry = join(root, 'apps/control-plane/dist/main.js');
   await access(join(source, 'dist/index.js')).catch(() => {
-    throw new Error('缺少 DBHub dist/index.js，请提供已有产物或在独立副本中构建 DBHub');
+    throw new Error('缺少 Database MCP dist/index.js，请提供已有产物或在独立副本中构建 Database MCP');
   });
   if (!direct) await access(controlEntry).catch(() => {
     throw new Error('缺少控制面 dist/main.js，请先运行 npm run build:control-plane');
   });
   const {version} = createRequire(import.meta.url)(join(source, 'package.json'));
-  const scratch = await mkdtemp(join(tmpdir(), 'mcp-plugin-dbhub-'));
+  const scratch = await mkdtemp(join(tmpdir(), 'mcp-plugin-database-mcp-'));
   const controlToken = secret();
   const upstreamToken = secret();
   let issuedKey;
-  let dbhub, control;
+  let databaseMcp, control;
   const abort = new AbortController();
   const interrupt = () => abort.abort(new Error('验收已中断'));
   process.once('SIGINT', interrupt);
@@ -137,7 +137,7 @@ async function run() {
   try {
     await cp(join(source, 'dist'), join(scratch, 'dist'), {recursive: true});
     await symlink(join(source, 'node_modules'), join(scratch, 'node_modules'), 'junction');
-    // A local .env takes precedence over DBHub's package-root search.
+    // A local .env takes precedence over Database MCP's package-root search.
     await writeFile(join(scratch, '.env'), '', {mode: 0o600});
     await writeFile(join(scratch, 'package.json'), JSON.stringify({type: 'module', version}));
     const sqlitePath = join(scratch, 'fixture.sqlite');
@@ -148,7 +148,7 @@ async function run() {
     } finally {
       db.close();
     }
-    const configPath = join(scratch, 'dbhub.toml');
+    const configPath = join(scratch, 'databaseMcp.toml');
     await writeFile(configPath, `[[sources]]
 id = "fixture"
 dsn = ${JSON.stringify('sqlite://' + sqlitePath)}
@@ -159,16 +159,16 @@ source = "fixture"
 readonly = true
 `, {mode: 0o600});
     const sdk = createRequire(join(scratch, 'package.json'))('@modelcontextprotocol/client');
-    dbhub = launch('DBHub', join(scratch, 'dist/index.js'), [
+    databaseMcp = launch('Database MCP', join(scratch, 'dist/index.js'), [
       '--transport=http', '--host=127.0.0.1', '--port=0', '--config=' + configPath,
-    ], scratch, {PATH: process.env.PATH, NODE_ENV: 'production', DBHUB_AUTH_TOKEN: upstreamToken},
+    ], scratch, {PATH: process.env.PATH, NODE_ENV: 'production', DATABASE_MCP_AUTH_TOKEN: upstreamToken},
     /HTTP server listening on 127\.0\.0\.1:(\d+)/);
-    const upstream = await dbhub.origin(abort.signal);
+    const upstream = await databaseMcp.origin(abort.signal);
     await health(upstream, '/readyz', abort.signal);
     const protocol = sdk.DEFAULT_NEGOTIATED_PROTOCOL_VERSION;
-    await expectDenied(upstream + '/mcp', secret(), [401, 403], 'DBHub 上游拒绝错误凭据', protocol, abort.signal);
+    await expectDenied(upstream + '/mcp', secret(), [401, 403], 'Database MCP 上游拒绝错误凭据', protocol, abort.signal);
     await queryFixture(sdk, upstream + '/mcp', upstreamToken, abort.signal);
-    console.log('PASS DBHub HTTP initialize、tools/list、tools/call，SQLite 两行与 fixture 一致');
+    console.log('PASS Database MCP HTTP initialize、tools/list、tools/call，SQLite 两行与 fixture 一致');
     if (direct) return;
 
     control = launch('Control Plane', controlEntry, [], scratch, {
@@ -180,9 +180,9 @@ readonly = true
     await health(origin, '/readyz', abort.signal);
     const admin = adminClient(origin, controlToken);
     const manifest = {
-      schemaVersion: 1, id: plugin, version, name: 'DBHub', capabilities: ['mcp'],
+      schemaVersion: 1, id: plugin, version, name: 'Database MCP', capabilities: ['mcp'],
       runtime: {kind: 'remote', url: upstream + '/mcp', healthUrl: upstream + '/readyz'},
-      config: [{key: upstreamTokenKey, type: 'secret', label: 'DBHub HTTP bearer token', required: true}],
+      config: [{key: upstreamTokenKey, type: 'secret', label: 'Database MCP HTTP bearer token', required: true}],
     };
     const registration = await registerPlugin(admin, manifest);
     assert.equal(registration.desiredState, 'disabled');
@@ -194,7 +194,7 @@ readonly = true
     await setPluginState(admin, plugin, 'enabled');
     const {observedState} = await waitForPlugin(admin, plugin);
     console.log(`PASS 插件注册、配置、启用和 observedState=${observedState}`);
-    const {json: issued} = await admin('/api/admin/plugin-keys', 'POST', {name: 'DBHub SQLite smoke', grants: [plugin]});
+    const {json: issued} = await admin('/api/admin/plugin-keys', 'POST', {name: 'Database MCP SQLite smoke', grants: [plugin]});
     issuedKey = issued?.key;
     assert.ok(typeof issuedKey === 'string' && issued.record?.id, '插件 Key 创建响应缺少 key 或 record.id');
     assert.deepEqual(issued.record.grants, [plugin]);
@@ -218,7 +218,7 @@ readonly = true
     throw new Error(message);
   } finally {
     try {
-      await Promise.all([control?.stop(), dbhub?.stop()]);
+      await Promise.all([control?.stop(), databaseMcp?.stop()]);
       await rm(scratch, {recursive: true, force: true});
     } finally {
       process.removeListener('SIGINT', interrupt);
