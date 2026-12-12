@@ -6,6 +6,7 @@ import type {
   PluginDesiredState, PluginManifest, PluginObservedState, PluginRegistration,
 } from '@mcp-suite/control-contracts/plugin-manifest';
 import type {Store} from './db.js';
+import type {PluginPrecondition} from './plugin-preconditions.js';
 import {Fault} from './model.js';
 import {PluginConfig,pluginMasterKey} from './plugin-config.js';
 import type {PluginTrustPolicy} from './plugin-trust.js';
@@ -57,7 +58,7 @@ export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptio
   };
 }
 
-type RuntimeRecord = ReturnType<Store['getPluginRuntime']>;
+type RuntimeRecord = ReturnType<Store['getPluginRuntime']> & {hasManaged?:boolean};
 type Observation = {
   owner: string;
   revision: number;
@@ -130,10 +131,10 @@ export class PluginRuntimeController {
 
   get requiresSigned(){return this.options.trustPolicy?.requireSigned===true;}
   assertManualRegistration(manifest:PluginManifest){this.options.trustPolicy?.assertManualRegistration(manifest);}
-  private assertRunnable(id:string){
+  private assertRunnable(id:string,manifest?:PluginManifest){
     this.options.assertCanRun?.(id);
-    this.options.trustPolicy?.assertRunnable(id);
-    if(this.options.egressPolicy?.has(id)&&this.store.getPlugin(id).manifest.permissions?.network!=='private')throw new Fault(403,'出口白名单要求插件使用 private 网络模式');
+    this.options.trustPolicy?.assertRunnable(id,manifest);
+    if(this.options.egressPolicy?.has(id)&&(manifest??this.store.getPlugin(id).manifest).permissions?.network!=='private')throw new Fault(403,'出口白名单要求插件使用 private 网络模式');
   }
 
   start() {
@@ -182,7 +183,7 @@ export class PluginRuntimeController {
 
   private needsStopCheck(record: RuntimeRecord) {
     return record.registration.manifest.runtime.kind === 'container' &&
-      (Boolean(record.containerDaemon) || Boolean(this.options.docker)||this.config.hasManaged(record.owner));
+      (Boolean(record.containerDaemon) || Boolean(this.options.docker)||(record.hasManaged??this.config.hasManaged(record.owner)));
   }
 
   private schedule(id: string, force = false) {
@@ -311,14 +312,14 @@ export class PluginRuntimeController {
     if(!same(record,this.store.getPluginRuntime(id)))throw new Fault(409,'插件运行状态已变更，请刷新');
     return result;
   }
-  async rotateResource(id:string,kind:'postgres'|'redis'){
+  async rotateResource(id:string,kind:'postgres'|'redis',expected?:PluginPrecondition){
     this.store.assertNoPluginUpgrade(id);
     if(!this.managesResources)throw new Fault(409,'未启用托管资源');
     const record=this.store.getPluginRuntime(id);
     if(record.registration.desiredState!=='disabled'||record.containerDaemon||this.get(id).observedState!=='stopped')throw new Fault(409,'请先停用插件并确认资源停止');
     const metrics=await this.metrics(id);
     if(metrics.containers.some(item=>item.state==='running'))throw new Fault(409,'插件或资源仍在运行');
-    return this.config.rotateManaged(id,kind,record.owner,record.revision);
+    return this.config.rotateManaged(id,kind,record.owner,record.revision,expected);
   }
   metrics(id:string){return this.monitorDocker(id,(docker,record,kinds)=>docker.sample(record.owner,kinds));}
   volumeUsage(id:string){return this.monitorDocker(id,(docker,record)=>docker.volumeUsage(record.owner));}
@@ -327,8 +328,8 @@ export class PluginRuntimeController {
     return {...result,text:this.config.redactLog(id,result.text)};
   }
 
-  list() {
-    return this.store.listPlugins().map(({manifest}) => this.get(manifest.id));
+  list(window?:{limit:number;offset:number}) {
+    return this.store.listPluginRuntimes(window).map(record => this.view(record));
   }
 
   get(id: string) {
@@ -336,9 +337,14 @@ export class PluginRuntimeController {
   }
 
   async resolve(id: string): Promise<PluginTarget> {
+    return this.resolveCurrent(id);
+  }
+
+  resolveCurrent(id:string,expected?:{owner:string;revision:number}):PluginTarget {
     if(this.store.pluginUpgrade(id)?.status==='running')throw new Fault(503,'插件正在升级');
-    this.assertRunnable(id);
     const record = this.store.getPluginRuntime(id);
+    if(expected&&!same(expected,record))throw new Fault(503,'插件运行状态已变更');
+    this.assertRunnable(id,record.registration.manifest);
     const observed = this.observations.get(id);
     if (!this.shutdown || this.shutdown.signal.aborted || record.registration.desiredState !== 'enabled' ||
         !observed || !same(observed, record) || observed.state !== 'ready' || !this.isFresh(observed) || !observed.target) {
@@ -347,18 +353,18 @@ export class PluginRuntimeController {
     return {...observed.target};
   }
 
-  setDesiredState(id: string, state: PluginDesiredState,operationId?:string) {
+  setDesiredState(id: string, state: PluginDesiredState,operationId?:string,expected?:PluginPrecondition) {
     if(operationId===undefined)this.store.assertNoPluginUpgrade(id);
     else if(this.store.pluginUpgrade(id)?.operationId!==operationId||this.store.pluginUpgrade(id)?.status!=='running')throw new Fault(409,'升级操作已变更');
     if(state==='enabled')this.assertRunnable(id);
-    this.store.setPluginDesiredState(id, state);
+    this.store.setPluginDesiredState(id, state,expected);
     this.schedule(id, true);
     return this.get(id);
   }
 
-  updateConfig(id: string, body: unknown) {
+  updateConfig(id: string, body: unknown,expected?:PluginPrecondition) {
     this.store.assertNoPluginUpgrade(id);
-    const result = this.config.update(id, body);
+    const result = this.config.update(id, body,expected);
     this.schedule(id);
     return result;
   }
@@ -414,23 +420,23 @@ export class PluginRuntimeController {
     finally{this.checkpoints.delete(task);}
   }
 
-  async restart(id: string) {
+  async restart(id: string,expected?:PluginPrecondition) {
     this.store.assertNoPluginUpgrade(id);
     this.assertRunnable(id);
     if (!this.shutdown || this.shutdown.signal.aborted) throw new Fault(503, '插件运行控制器未启动');
-    this.store.restartPlugin(id);
+    this.store.restartPlugin(id,expected);
     this.schedule(id,true);
     return this.waitForState(id,'ready',45_000);
   }
 
-  unregister(id: string) {
+  unregister(id: string,expected?:PluginPrecondition) {
     this.store.assertNoPluginUpgrade(id);
     const record = this.store.getPluginRuntime(id);
     if (record.registration.desiredState === 'disabled' &&
         this.needsStopCheck(record) && this.view(record).observedState !== 'stopped') {
       throw new Fault(409, '请等待插件容器确认停止');
     }
-    this.store.unregisterPlugin(id, record.owner, record.revision);
+    this.store.unregisterPlugin(id, record.owner, record.revision,expected);
     this.observations.delete(id);
   }
 }
