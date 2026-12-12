@@ -8,6 +8,7 @@ import {Fault} from './model.js';
 import {pluginManagementTag,pluginPrecondition,type PluginPrecondition} from './plugin-preconditions.js';
 import type {Response} from 'express';
 import type {PluginRuntimeController} from './plugin-runtime.js';
+import {listWindow} from './list-window.js';
 
 function parse<T>(run: () => T): T {
   try {
@@ -30,7 +31,7 @@ export function mountPlugins(app: Express, store: Store, controller: PluginRunti
     if (!isPluginId(id)) throw new Fault(400, '无效的插件 ID');
     return id;
   };
-  app.get(base, (_req, res) => res.json(controller.list()));
+  app.get(base, (req, res) => res.json(controller.list(listWindow(req.query))));
   app.post(base, express.json({limit: MAX_PLUGIN_MANIFEST_BYTES, strict: true}), (req, res) => {
     const manifest = parse(() => validatePluginManifest(req.body));
     controller.assertManualRegistration(manifest);

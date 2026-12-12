@@ -12,6 +12,7 @@ import {RuntimeObservationRepository} from './runtime-observations.js';
 import {ShareRepository} from './shares.js';
 import {CONTROL_APPLICATION_ID as APP_ID,migrateControlSchema,supportedControlSchema} from './control-schema.js';
 import type {PluginPrecondition} from './plugin-preconditions.js';
+import type {ListWindow} from './list-window.js';
 
 export function sqlitePath(env:NodeJS.ProcessEnv):string {
   if(env.MCP_CONTROL_DATABASE_URL)
@@ -86,8 +87,8 @@ export class Store {
   saveCatalog(product:MapProduct,expected:number,tree:DefaultLayerTree){return this.write(()=>this.catalogs.save(product,expected,tree));}
   publishCatalog(product:MapProduct,expected:number,restore?:number){return this.write(()=>this.catalogs.publish(product,expected,restore));}
   private get registry(){return new RegistryRepository(this.db);}
-  async list(){return this.registry.list();}
-  async listSpaces(){return this.registry.listSpaces();}
+  async list(page?:ListWindow){return this.registry.list(page);}
+  async listSpaces(page?:ListWindow){return this.registry.listSpaces(page);}
   async createSpace(name:string){return this.write(()=>this.registry.createSpace(name));}
   async create(name:string,grants:ControlProduct[],spaceId?:string){return this.write(()=>this.registry.create(name,grants,spaceId));}
   async rotate(id:string){return this.write(()=>this.registry.rotate(id));}
@@ -170,7 +171,7 @@ export class Store {
   async monitor(configured:ReadonlySet<ControlProduct>){return this.observations.read(configured);}
 
   private get shares(){return new ShareRepository(this.db);}
-  async listShares(){return this.tx(()=>this.shares.list(),true);}
+  async listShares(page?:ListWindow){return this.tx(()=>this.shares.list(page),true);}
   async getShare(id:string){return this.tx(()=>this.shares.get(id),true);}
   async createShare(input:ShareCreateRequest,publicBase:string){return this.write(()=>this.shares.create(input,publicBase));}
   async updateShare(id:string,patch:ShareUpdateRequest){return this.write(()=>this.shares.update(id,patch));}

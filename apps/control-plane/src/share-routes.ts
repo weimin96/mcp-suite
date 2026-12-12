@@ -6,6 +6,7 @@ import {
 import {Fault} from './model.js';
 import type {adapterAccess} from './adapter-access.js';
 import type {Store} from './db.js';
+import {listWindow} from './list-window.js';
 
 const messages:Record<string,string>={
   product:'无效的产品',spaceId:'无效的 Space ID',workId:'无效的作品 ID',title:'标题长度须为 1–120',
@@ -49,7 +50,7 @@ export function mountShares(app:Express,store:Store,adapters:ReturnType<typeof a
     if(typeof id!=='string')throw new Fault(400,'无效的分享 ID');
     return id;
   };
-  app.get(base,async(_req,res)=>res.json(await store.listShares()));
+  app.get(base,async(req,res)=>res.json(await store.listShares(listWindow(req.query))));
   app.get(base+'/:shareId',async(req,res)=>{
     const share=await store.getShare(idOf(req));
     if(!share)throw new Fault(404,'分享链接不存在');
