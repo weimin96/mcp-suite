@@ -203,7 +203,7 @@ export function pluginAdmin(root,text){
     if(record.manifest.capabilities.includes('mcp')){
       links.append(copyAddress(state,'/mcp/'+encodeURIComponent(detail.id),'插件 MCP 地址'));
     }
-    if(record.manifest.capabilities.includes('app')&&record.manifest.runtime.identity!=='scoped-v1')renderApplication(state,detail);
+    if(record.manifest.capabilities.includes('app')&&record.manifest.runtime.identity!=='scoped-v2')renderApplication(state,detail);
     if(record.manifest.capabilities.includes('mcp')){
       detail.disposePreview=mountAppPreview(links,{active:()=>current===state&&state.detail===detail,request:payload=>state.request(endpoint(detail.id)+'/mcp-preview','POST',payload)});
     }
@@ -752,13 +752,18 @@ export function pluginAdmin(root,text){
     const read=latestRead(state.keyRead,()=>current===state);
     message(output,'正在加载密钥…');
     try{
-      const records=listOf(await state.request(keyPath,'GET',undefined,read.signal));
+      const [records,spaces]=await Promise.all([state.request(keyPath,'GET',undefined,read.signal).then(listOf),state.request('/api/admin/spaces','GET',undefined,read.signal).then(listOf)]);
       if(!read.active())return;
+      const selector=state.parts['key-space'],selected=selector.value;
+      selector.replaceChildren(element('option',{value:'',textContent:'创建新空间'}),...spaces.map(space=>element('option',{value:space.id,textContent:space.name+' · '+space.id.slice(0,8)})));
+      if(spaces.some(space=>space.id===selected))selector.value=selected;
+      const spaceNames=new Map(spaces.map(space=>[space.id,space.name]));
       keys.replaceChildren(...records.map(record=>{
         const row=element('article');
         const revoked=record.enabled===false||record.revokedAt;
         row.append(text('h3',record.name));
         if(record.keyHint||revoked)row.append(text('p',[record.keyHint,revoked?'已撤销':''].filter(Boolean).join(' · ')));
+        row.append(text('p','空间：'+(spaceNames.get(record.spaceId)??record.spaceId)));
         row.append(text('p','授权：'+(record.grants.join('、')||'无')));
         if(!revoked){
           const error=status();
@@ -943,9 +948,10 @@ export function pluginAdmin(root,text){
         const keyName=parts['key-name'];
         const grantFields=parts.grants.closest('fieldset');
         state.creatingKey=true;
-        keyName.disabled=grantFields.disabled=true;
+        const spaceField=parts['key-space'];
+        keyName.disabled=grantFields.disabled=spaceField.disabled=true;
         try{
-          const {key}=await state.request(keyPath,'POST',{name:keyName.value,grants});
+          const {key}=await state.request(keyPath,'POST',{name:keyName.value,grants,...(spaceField.value?{spaceId:spaceField.value}:{})});
           if(current!==state)return;
           if(typeof key!=='string'||!key)throw new Error('接口未返回密钥明文');
           revealKey(state,key);
@@ -954,7 +960,7 @@ export function pluginAdmin(root,text){
           await refreshKeys(state);
         }finally{
           state.creatingKey=false;
-          keyName.disabled=grantFields.disabled=false;
+          keyName.disabled=grantFields.disabled=spaceField.disabled=false;
         }
       }).finally(()=>{if(current===state)renderGrants(state);});
     };

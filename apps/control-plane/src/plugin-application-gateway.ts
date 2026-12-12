@@ -12,7 +12,7 @@ import {Fault,digest} from './model.js';
 
 const TICKET_TTL=60_000,SESSION_TTL=30*60_000,MAX_ENTRIES=512,MAX_REQUEST=32*1024*1024,MAX_RESPONSE=128*1024*1024;
 const EXCHANGE='/__suite__/exchange/',NATIVE_EXCHANGE='/__suite__/native/';
-type Binding={id:string;host:string;identity:string;expires:number;keyId?:string;sessionId?:string};
+type Binding={id:string;host:string;identity:string;expires:number;keyId?:string;spaceId?:string;sessionId?:string};
 type Resolved={url:URL;identity:string;instance:string;upstreamToken?:string};
 const token=()=>randomBytes(32).toString('base64url');
 const tokenPattern=/^[A-Za-z0-9_-]{43}$/;
@@ -94,14 +94,14 @@ export class PluginApplicationGateway {
     const matches=(req.headers.cookie??'').split(';').map(v=>v.trim()).filter(v=>v.startsWith(this.cookieName+'='));
     return matches.length===1?matches[0]!.slice(this.cookieName.length+1):undefined;
   }
-  private activeKey(id:string,keyId:string){
-    return this.store.pluginAccessRead(db=>Boolean(db.prepare('SELECT 1 FROM mcp_plugin_keys k JOIN mcp_plugin_key_grants g ON g.key_id=k.id WHERE k.id=? AND k.revoked_at IS NULL AND g.plugin_id=?').get(keyId,id)));
+  private activeKey(id:string,keyId:string,spaceId?:string){
+    return this.store.pluginAccessRead(db=>Boolean(db.prepare('SELECT 1 FROM mcp_plugin_keys k JOIN mcp_plugin_key_grants g ON g.key_id=k.id WHERE k.id=? AND k.revoked_at IS NULL AND k.space_id=? AND g.plugin_id=?').get(keyId,spaceId??'',id)));
   }
   private async admit(req:IncomingMessage){
     this.prune();
     const raw=this.cookie(req),entry=raw&&tokenPattern.test(raw)?this.sessions.get(digest(raw)):undefined;
     if(!entry||!this.expectedHost(req.headers.host,entry.id)||entry.expires<=Date.now())throw new Fault(401,'应用访问会话无效或已过期');
-    if(entry.keyId&&!this.activeKey(entry.id,entry.keyId))throw new Fault(401,'插件授权已撤销');
+    if(entry.keyId&&!this.activeKey(entry.id,entry.keyId,entry.spaceId))throw new Fault(401,'插件授权已撤销');
     const target=await this.resolve(entry.id);
     if(target.identity!==entry.identity)throw new Fault(401,'插件运行状态已变更，请重新打开应用');
     return {entry,target,publicOrigin:this.origin(entry.id)};
@@ -125,8 +125,8 @@ export class PluginApplicationGateway {
     if(cookies.length)headers.cookie=cookies.join('; ');
     if(req.headers.origin!==undefined)headers.origin=url.origin;
     if(entry?.keyId){
-      if(!entry.sessionId||!target||!isScopedPluginSecret(target.upstreamToken))throw new Fault(401,'插件应用身份不可用');
-      headers['x-mcp-suite-viewer-scope']=signScopedPluginIdentity(target.upstreamToken,{kind:'viewer-request',pluginId:entry.id,keyId:entry.keyId,instance:target.instance,sessionId:entry.sessionId,appOrigin:this.publicOrigin(entry.id)});
+      if(!entry.sessionId||!entry.spaceId||!target||!isScopedPluginSecret(target.upstreamToken))throw new Fault(401,'插件应用身份不可用');
+      headers['x-mcp-suite-viewer-scope']=signScopedPluginIdentity(target.upstreamToken,{kind:'viewer-request',pluginId:entry.id,keyId:entry.keyId,spaceId:entry.spaceId,instance:target.instance,sessionId:entry.sessionId,appOrigin:this.publicOrigin(entry.id)});
     }
     if(upgrade){headers.connection='Upgrade';headers.upgrade='websocket';}
     return headers;
@@ -160,18 +160,18 @@ export class PluginApplicationGateway {
       const raw=req.path.slice(NATIVE_EXCHANGE.length);
       if(req.method!=='GET'||req.originalUrl!==req.path||raw.length>2048)throw new Fault(401,'应用访问票据无效');
       const registration=this.store.listPlugins().find(p=>this.expectedHost(req.headers.host,p.manifest.id));
-      if(!registration||registration.manifest.runtime.kind!=='container'||registration.manifest.runtime.identity!=='scoped-v1')throw new Fault(401,'应用访问票据无效');
+      if(!registration||registration.manifest.runtime.kind!=='container'||registration.manifest.runtime.identity!=='scoped-v2')throw new Fault(401,'应用访问票据无效');
       const id=registration.manifest.id,state=this.store.getPluginRuntime(id);
       const runtime=await this.controller.resolve(id);
       const proof=isScopedPluginSecret(runtime.upstreamToken)?verifyScopedPluginIdentity(runtime.upstreamToken,raw,'viewer'):undefined;
-      if(!proof||proof.pluginId!==id||proof.appOrigin!==this.publicOrigin(id)||proof.instance!==digest(JSON.stringify([state.owner,state.revision]))||!this.activeKey(id,proof.keyId))throw new Fault(401,'应用访问票据无效或授权已撤销');
+      if(!proof||proof.pluginId!==id||proof.appOrigin!==this.publicOrigin(id)||proof.instance!==digest(JSON.stringify([state.owner,state.revision]))||!this.activeKey(id,proof.keyId,proof.spaceId))throw new Fault(401,'应用访问票据无效或授权已撤销');
       const hash=digest(raw);
       if(this.nativeUsed.has(hash)||this.nativeUsed.size>=MAX_ENTRIES||this.sessions.size>=MAX_ENTRIES)throw new Fault(401,'应用访问票据已使用或容量不足');
       this.nativeUsed.set(hash,proof.expiresAt);
       const target=await this.resolve(id),fresh=this.store.getPluginRuntime(id);
-      if(fresh.owner!==state.owner||fresh.revision!==state.revision||!this.activeKey(id,proof.keyId))throw new Fault(401,'插件运行状态已变更');
+      if(fresh.owner!==state.owner||fresh.revision!==state.revision||!this.activeKey(id,proof.keyId,proof.spaceId))throw new Fault(401,'插件运行状态已变更');
       const session=token();
-      this.sessions.set(digest(session),{id,keyId:proof.keyId,sessionId:proof.sessionId,host:this.origin(id).host,identity:target.identity,expires:Date.now()+SESSION_TTL});
+      this.sessions.set(digest(session),{id,keyId:proof.keyId,spaceId:proof.spaceId,sessionId:proof.sessionId,host:this.origin(id).host,identity:target.identity,expires:Date.now()+SESSION_TTL});
       res.set('Set-Cookie',this.cookieName+'='+session+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+SESSION_TTL/1000+(this.domain.protocol==='https:'?'; Secure':''));
       return res.redirect(303,target.url.pathname+'?'+new URLSearchParams({sessionId:proof.sessionId}));
     }
@@ -216,12 +216,12 @@ export class PluginApplicationGateway {
               res.set('Content-Security-Policy',[...(Array.isArray(csp)?csp:typeof csp==='string'?[csp]:[]),"frame-ancestors 'none'"]);
               const cookies=this.responseCookies(response.headers['set-cookie']);if(cookies.length)res.set('Set-Cookie',cookies);
               if(Number(response.headers['content-length']??0)>MAX_RESPONSE)throw new Fault(413,'应用响应超过大小限制');
-              const fresh=await this.resolve(entry.id);if(fresh.identity!==entry.identity||entry.keyId&&!this.activeKey(entry.id,entry.keyId))throw new Fault(401,'插件运行状态已变更');
+              const fresh=await this.resolve(entry.id);if(fresh.identity!==entry.identity||entry.keyId&&!this.activeKey(entry.id,entry.keyId,entry.spaceId))throw new Fault(401,'插件运行状态已变更');
               if(entry.keyId&&String(response.headers['content-type']??'').startsWith('text/event-stream')){
                 const keyId=entry.keyId;
                 const check=async()=>{
                   try{
-                    if(entry.expires<=Date.now()||!this.activeKey(entry.id,keyId)||(await this.resolve(entry.id)).identity!==entry.identity)throw new Fault(401,'应用授权已失效');
+                    if(entry.expires<=Date.now()||!this.activeKey(entry.id,keyId,entry.spaceId)||(await this.resolve(entry.id)).identity!==entry.identity)throw new Fault(401,'应用授权已失效');
                     if(!finished)watch=setTimeout(()=>void check(),5000).unref();
                   }catch{response.destroy();upstream.destroy();res.destroy();done();}
                 };
@@ -264,7 +264,7 @@ export class PluginApplicationGateway {
       const handshake=setTimeout(()=>end(new Fault(504,'应用 WebSocket 握手超时')),10_000);
       const watchdog=setInterval(()=>{
         if(checking)return;checking=true;
-        void this.resolve(entry.id).then(fresh=>{if(fresh.identity!==entry.identity||entry.expires<=Date.now()||entry.keyId&&!this.activeKey(entry.id,entry.keyId))end();},()=>end()).finally(()=>{checking=false;});
+        void this.resolve(entry.id).then(fresh=>{if(fresh.identity!==entry.identity||entry.expires<=Date.now()||entry.keyId&&!this.activeKey(entry.id,entry.keyId,entry.spaceId))end();},()=>end()).finally(()=>{checking=false;});
       },5000);
       const upstream=(url.protocol==='https:'?httpsRequest:httpRequest)(url,{headers,method:'GET'});
       socket.once('close',()=>end());socket.once('end',()=>end());socket.once('error',()=>end());

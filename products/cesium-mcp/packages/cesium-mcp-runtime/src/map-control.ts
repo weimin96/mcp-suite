@@ -24,12 +24,12 @@ export async function bindControlRequest(req: IncomingMessage, policy: NetworkPo
 export function bindNativeRequest(req:IncomingMessage,policy:NetworkPolicy,access?:ManagedViewerAccess):ManagedRequestContext{
   const proof=policy.nativeSecret&&verifyPluginScope(policy.nativeSecret,requestCredential(req),'request','cesium.mcp')
   if(!proof||!access||req.headers['x-cesium-session-id']!==undefined||new URL(req.url??'/','http://localhost').search||/^ctl-[a-f0-9]{40}$/.test(proof.sessionId))throw new ControlError(401,'Native plugin identity required')
-  const sessionId=scopedSessionId('cesium',proof.keyId,proof.sessionId)
-  return {grant:{spaceId:proof.keyId},access,identity:proof,sessionId,threadId:sessionId,bound:true,source:'header'}
+  const sessionId=scopedSessionId('cesium',proof.spaceId,proof.sessionId)
+  return {grant:{spaceId:proof.spaceId},access,identity:proof,sessionId,threadId:sessionId,bound:true,source:'header'}
 }
 export function nativeViewerGrant(req:IncomingMessage,policy:NetworkPolicy,access:ManagedViewerAccess|undefined,sessionId:string,websocket=false){
   const proof=policy.nativeSecret&&verifyPluginScope(policy.nativeSecret,req.headers['x-mcp-suite-viewer-scope'],'viewer-request','cesium.mcp')
   if(!proof||proof.sessionId!==sessionId)return
   const grant=access?.grant(sessionId,requestCredential(req,websocket))
-  if(grant?.spaceId===proof.keyId)return grant
+  if(grant?.spaceId===proof.spaceId)return grant
 }

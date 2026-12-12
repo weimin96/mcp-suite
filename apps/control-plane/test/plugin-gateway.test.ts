@@ -54,6 +54,34 @@ test('SQLite authorization is transactional, frozen and tied to the registration
   }
 });
 
+test('plugin keys share a stable space without sharing credential authority',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'plugin-space-'));
+ const store=new Store(join(dir,'registry.sqlite'));
+ await store.init();t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
+ const id='fixture.space';
+ store.registerPlugin(validatePluginManifest({schemaVersion:1,id,version:'1.0.0',capabilities:['app'],runtime:{kind:'remote',url:'https://test.invalid/',appUrl:'https://test.invalid/app'}}));
+ const a=issuePluginKey(store,'first',[id]);
+ const b=issuePluginKey(store,'replacement',[id],a.record.spaceId);
+ const c=issuePluginKey(store,'other',[id]);
+ assert.notEqual(a.record.id,b.record.id);
+ assert.equal(a.record.spaceId,b.record.spaceId);
+ assert.notEqual(c.record.spaceId,a.record.spaceId);
+ assert.notEqual(a.record.spaceId,a.record.id);
+ const credential=gatewayCredential(store,'Bearer '+b.key);
+ assert.equal(credential.kind,'plugin');
+ if(credential.kind!=='plugin')throw Error('unexpected credential');
+ assert.equal(credential.spaceId,a.record.spaceId);
+ assert.equal(hasPluginGrant(store,credential,id),true);
+ assert.equal(hasPluginGrant(store,{...credential,spaceId:c.record.spaceId},id),false);
+ assert.throws(()=>issuePluginKey(store,'missing space',[id],randomUUID()),/Space 不存在/);
+ assert.throws(()=>store.pluginAccessWrite(db=>db.prepare('UPDATE mcp_plugin_keys SET space_id=? WHERE id=?').run(c.record.spaceId,b.record.id)),/immutable/);
+ revokePluginKey(store,a.record.id);
+ assert.throws(()=>gatewayCredential(store,'Bearer '+a.key),/无效/);
+ assert.equal(hasPluginGrant(store,credential,id),true);
+ assert.equal(pluginKeys(store).find(k=>k.id===b.record.id)?.spaceId,a.record.spaceId);
+ assert.equal((await store.listSpaces()).length,2);
+});
+
 test('per-plugin upstream budget and half-open discovery circuit are bounded',()=>{
  const budget=new UpstreamBudget();
  const releases=Array.from({length:16},()=>budget.acquire('plugin-a'));

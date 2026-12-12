@@ -33,7 +33,7 @@ export function installNativeRuntime(app:express.Express,secret:string){
       /\/share\/?$/.test(req.path)&&req.method!=='GET')){
       res.status(404).json({error:'原生插件不提供此入口'});return;
     }
-    res.locals.modraSpaceId=proof.keyId;
+    res.locals.modraSpaceId=proof.spaceId;
     res.locals.modraNativeIdentity=proof;
     next();
   });

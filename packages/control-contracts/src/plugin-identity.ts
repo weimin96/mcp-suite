@@ -4,6 +4,7 @@ export type ScopedPluginIdentity={
   kind:'request'|'viewer'|'viewer-request';
   pluginId:string;
   keyId:string;
+  spaceId:string;
   instance:string;
   sessionId:string;
   appOrigin:string;
@@ -15,15 +16,15 @@ export const isScopedPluginSecret=(v:unknown):v is string=>typeof v==='string'&&
 function valid(value:unknown,now:number):value is ScopedPluginIdentity{
   if(!value||typeof value!=='object'||Array.isArray(value))return false;
   const p=value as ScopedPluginIdentity;
-  if(Object.keys(p).sort().join(',')!=='appOrigin,expiresAt,instance,keyId,kind,nonce,pluginId,sessionId')return false;
+  if(Object.keys(p).sort().join(',')!=='appOrigin,expiresAt,instance,keyId,kind,nonce,pluginId,sessionId,spaceId')return false;
   if(!['request','viewer','viewer-request'].includes(p.kind)||typeof p.pluginId!=='string'||! /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(p.pluginId)||p.pluginId.length>96||
-    typeof p.keyId!=='string'||!uuid.test(p.keyId)||typeof p.instance!=='string'||! /^[a-f0-9]{64}$/.test(p.instance)||
+    typeof p.keyId!=='string'||!uuid.test(p.keyId)||typeof p.spaceId!=='string'||!uuid.test(p.spaceId)||typeof p.instance!=='string'||! /^[a-f0-9]{64}$/.test(p.instance)||
     typeof p.sessionId!=='string'||! /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(p.sessionId)||
     typeof p.nonce!=='string'||! /^[a-f0-9]{32}$/.test(p.nonce)||!Number.isSafeInteger(p.expiresAt)||p.expiresAt<=now||p.expiresAt>now+120000||
     typeof p.appOrigin!=='string'||p.appOrigin.length>256)return false;
   try{const u=new URL(p.appOrigin);return ['http:','https:'].includes(u.protocol)&&u.origin===p.appOrigin&&!u.username&&!u.password;}catch{return false;}
 }
-const mac=(secret:string,body:string)=>createHmac('sha256',Buffer.from(secret,'hex')).update('mcp-suite/scoped-v1\0'+body).digest();
+const mac=(secret:string,body:string)=>createHmac('sha256',Buffer.from(secret,'hex')).update('mcp-suite/scoped-v2\0'+body).digest();
 export function signScopedPluginIdentity(secret:string,input:Omit<ScopedPluginIdentity,'expiresAt'|'nonce'>,now=Date.now()){
   const value={...input,expiresAt:now+60000,nonce:randomBytes(16).toString('hex')};
   if(!isScopedPluginSecret(secret)||!valid(value,now))throw Error('Invalid scoped plugin identity');
@@ -50,7 +51,7 @@ export function verifyPluginScope(secret:string,token:unknown,kind:ScopedPluginI
  * Product-specific Viewer tickets belong in the URL fragment, not its query. */
 export function createScopedViewerEntry(secret:string,identity:ScopedPluginIdentity,sessionId=identity.sessionId,fragment?:Record<string,string>,now=Date.now()){
   if(identity.kind!=='request'||!valid(identity,now))throw Error('Invalid or expired request identity');
-  const proof=signScopedPluginIdentity(secret,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,instance:identity.instance,sessionId,appOrigin:identity.appOrigin},now);
+  const proof=signScopedPluginIdentity(secret,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,spaceId:identity.spaceId,instance:identity.instance,sessionId,appOrigin:identity.appOrigin},now);
   const url=new URL('/__suite__/native/'+proof,identity.appOrigin);
   if(fragment)url.hash=new URLSearchParams(fragment).toString();
   return url;

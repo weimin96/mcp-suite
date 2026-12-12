@@ -2,9 +2,9 @@
   "schemaVersion":1,
   "id":"modra.mcp",
   "name":"Modra",
-  "version":"0.2.0",
+  "version":"0.3.0",
   "capabilities":["mcp","app"],
-  "runtime":{"kind":"container","image":"mcp-suite/modra:0.2.0","identity":"scoped-v1","port":3211,"mcpPath":"/mcp","appPath":"/","healthPath":"/api/health"},
+  "runtime":{"kind":"container","image":"mcp-suite/modra:0.3.0","identity":"scoped-v2","port":3211,"mcpPath":"/mcp","appPath":"/","healthPath":"/api/health"},
   "config":[
     {"key":"MCP_UPSTREAM_TOKEN","type":"secret","required":true,"label":"实例密钥（64 位十六进制）"},
     {"key":"MODRA_WORKERS","type":"number","default":2,"min":1,"max":16,"label":"建模工作线程"}

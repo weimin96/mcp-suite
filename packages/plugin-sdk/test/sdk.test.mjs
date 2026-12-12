@@ -65,7 +65,7 @@ test('SDK standalone deterministic signed release includes only a manifest and r
 test('scoped plugin identity separates request and viewer proofs, rejects tampering and expires',async()=>{
  const {signScopedPluginIdentity,verifyScopedPluginIdentity}=await import('../dist/plugin-identity.js');
  const secret='ab'.repeat(32),now=1700000000000;
- const scope={kind:'request',pluginId:'fixture.scope',keyId:'11111111-1111-4111-8111-111111111111',instance:'a'.repeat(64),sessionId:'test-map',appOrigin:'https://fixture.apps.example.test'};
+ const scope={kind:'request',pluginId:'fixture.scope',keyId:'11111111-1111-4111-8111-111111111111',spaceId:'22222222-2222-4222-8222-222222222222',instance:'a'.repeat(64),sessionId:'test-map',appOrigin:'https://fixture.apps.example.test'};
  const token=signScopedPluginIdentity(secret,scope,now);
  assert.equal(verifyScopedPluginIdentity(secret,token,'request',now).keyId,scope.keyId);
  assert.equal(verifyScopedPluginIdentity(secret,token,'viewer',now),undefined);
@@ -79,7 +79,7 @@ test('scoped plugin identity separates request and viewer proofs, rejects tamper
 test('common scoped Viewer entry binds audience, purpose, session and expiry',async()=>{
  const {signScopedPluginIdentity,verifyPluginScope,createScopedViewerEntry}=await import('../dist/plugin-identity.js');
  const secret='ab'.repeat(32),now=1700000000000;
- const scope={kind:'request',pluginId:'fixture.scope',keyId:'11111111-1111-4111-8111-111111111111',instance:'a'.repeat(64),sessionId:'external-map',appOrigin:'https://fixture.apps.example.test'};
+ const scope={kind:'request',pluginId:'fixture.scope',keyId:'11111111-1111-4111-8111-111111111111',spaceId:'22222222-2222-4222-8222-222222222222',instance:'a'.repeat(64),sessionId:'external-map',appOrigin:'https://fixture.apps.example.test'};
  const token=signScopedPluginIdentity(secret,scope,now);
  const identity=verifyPluginScope(secret,token,'request','fixture.scope',now);
  assert.ok(identity);
@@ -91,6 +91,7 @@ test('common scoped Viewer entry binds audience, purpose, session and expiry',as
  const viewer=verifyPluginScope(secret,url.pathname.split('/').at(-1),'viewer','fixture.scope',now+1);
  assert.equal(viewer.sessionId,'internal-map');
  assert.equal(viewer.keyId,scope.keyId);
+ assert.equal(viewer.spaceId,scope.spaceId);
  assert.equal(viewer.instance,scope.instance);
  assert.throws(()=>createScopedViewerEntry(secret,identity,undefined,undefined,now+60001));
  assert.throws(()=>createScopedViewerEntry(secret,viewer,undefined,undefined,now+2));

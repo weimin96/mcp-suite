@@ -136,7 +136,7 @@ pruning unused local images.
 
 ### Scoped application identity (0.4.0)
 
-Container manifests may opt into `runtime.identity: "scoped-v1"` with MCP
+Container manifests may opt into `runtime.identity: "scoped-v2"` with MCP
 and app capabilities and a required secret `MCP_UPSTREAM_TOKEN` (64 lowercase
 hexadecimal characters, unique per registration). The application gateway
 must be configured with an independent application domain. The plugin must
@@ -144,10 +144,10 @@ not accept the shared secret itself as a user credential.
 
 Import `verifyScopedPluginIdentity` and `signScopedPluginIdentity` from
 `@mcp-suite/plugin-sdk/identity`. Verify the incoming Bearer proof with kind
-`request` and the expected plugin ID; use the keyId as the isolation principal
+`request` and the expected plugin ID; use the spaceId as the storage isolation principal and keyId for authorization
 and the sessionId as the external session selector. Never use the unsigned
 selector or the originating platform API key as a storage identity. For an
-application link sign a separate `viewer` proof preserving pluginId, keyId,
+application link sign a separate `viewer` proof preserving pluginId, keyId, spaceId,
 instance and appOrigin, with the internal sessionId. Return the application
 origin's /__suite__/native/<proof> URL; a product-owned Viewer ticket can be
 provided in its fragment. The exchange is one-use and generation-bound.
@@ -155,12 +155,12 @@ On protected application HTTP/WS requests verify the gateway-generated
 x-mcp-suite-viewer-scope proof (kind viewer-request) as well as any
 product-owned Viewer ticket, and match the principal to the requested session.
 The platform revalidates grants, including active WebSocket connections.
-Cross-plugin service grants are not supported by scoped-v1 in this version.
+Cross-plugin service grants are not supported by scoped-v2 in this version.
 
-In SDK 0.4.1, prefer the common `verifyPluginScope(secret, token, kind, pluginId)`
+In SDK 0.5.0, prefer the common `verifyPluginScope(secret, token, kind, pluginId)`
 and `createScopedViewerEntry(secret, requestIdentity, internalSessionId, fragment)`
 helpers from `@mcp-suite/plugin-sdk/identity`. The verifier also checks the
 destination plugin ID. The entry helper only accepts a live request identity,
-preserves its instance and Key ID, signs the Viewer proof, and encodes optional
+preserves its instance, Space ID and Key ID, signs the Viewer proof, and encodes optional
 product tickets in the fragment. Products remain responsible for the
 authorization of the selected internal session and its data.

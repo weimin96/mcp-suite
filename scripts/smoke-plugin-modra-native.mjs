@@ -78,6 +78,10 @@ try{
  await admin('plugins/'+id+'/desired-state','PUT',{desiredState:'enabled'});
  await wait('native runtime ready',async()=>{const r=await admin('plugins/'+id);if(r.observedState==='error')throw Error(JSON.stringify(r));return r.observedState==='ready';});
  const grantA=await admin('plugin-keys','POST',{name:'native A',grants:[id]},201),grantB=await admin('plugin-keys','POST',{name:'native B',grants:[id]},201);
+ const replacement=await admin('plugin-keys','POST',{name:'same space replacement',grants:[id],spaceId:grantA.record.spaceId},201);
+ assert.notEqual(grantA.record.id,grantA.record.spaceId);
+ assert.equal(replacement.record.spaceId,grantA.record.spaceId);
+ assert.notEqual(grantB.record.spaceId,grantA.record.spaceId);
  let a=await connect(grantA.key),b=await connect(grantB.key);
  const project=await tool(a,'project_create',{name:'原生建模验收'});
  assert.ok(project.id);assert.equal(project.objects.length,1);
@@ -99,7 +103,7 @@ try{
  const glb=browser(session,app.origin,'eval',`fetch(${JSON.stringify(exportInfo.downloadPath)}).then(async r=>({status:r.status,type:r.headers.get('content-type'),magic:new TextDecoder().decode((await r.arrayBuffer()).slice(0,4))}))`);
  const artifact=JSON.parse(glb);assert.deepEqual(artifact,{status:200,type:'model/gltf-binary',magic:'glTF'});
  assert.equal(browser(session,app.origin,'eval',`![...document.querySelectorAll('[aria-label]')].some(e=>e.getAttribute('aria-label')==='分享当前版本')`),'true');
- console.log('PASS Modra native signed installation, Chromium workbench, Rust GLB export, distinct Key scopes');
+ console.log('PASS Modra native signed installation, Chromium workbench, Rust GLB export, distinct Space scopes');
  await closeClients();
  await admin('plugins/'+id+'/desired-state','PUT',{desiredState:'disabled'});
  await wait('stopped',async()=> (await admin('plugins/'+id)).observedState==='stopped');
@@ -129,6 +133,8 @@ try{
   await wait('revoked SSE stream closed',stream.ended,12000);
   assert.equal((await wire(new URL('/api/projects',app).href,cookie)).status,401);
   await assert.rejects(connect(grantA.key));
+  const replacementClient=await connect(replacement.key);
+  assert.deepEqual(await tool(replacementClient,'project_get',{projectId:project.id}),project);
   assert.equal((await tool(b,'project_list')).length,0);
  }finally{stream.close();}
  console.log('PASS Modra persisted project after restart, revoked browser access and active SSE closed, other Key unaffected');

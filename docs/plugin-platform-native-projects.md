@@ -171,14 +171,14 @@ registration and image load. The unit test additionally covers signed
 tagged/mismatched blobs and malformed headers. This is a generic native
 plugin proof, not an OpenLayers/Cesium/Modra native migration acceptance.
 
-## OpenLayers native plugin (0.2.0)
+## OpenLayers native plugin (0.3.0)
 
 The original product.openlayers remote registration remains unchanged.
-The independent native registration uses openlayers.mcp and a scoped-v1
+The independent native registration uses openlayers.mcp and a scoped-v2
 container manifest. Build from the suite or exported product checkout:
 
 ```sh
-docker build --target native -f products/openlayers-mcp/Dockerfile -t mcp-suite/openlayers:0.2.0 .
+docker build --target native -f products/openlayers-mcp/Dockerfile -t mcp-suite/openlayers:0.3.0 .
 mcp-plugin pack-offline products/openlayers-mcp/plugin/plugin-manifest.json /secure/signing-key.pem openlayers.mcpoffline
 ```
 
@@ -194,7 +194,7 @@ Configure the platform's independent application domain and wildcard DNS /
 reverse proxy with WebSocket support. Issue a platform plugin Key with
 openlayers.mcp grant. Connect to /mcp/openlayers.mcp?sessionId=<external-id>.
 The gateway forwards only short-lived HMAC proofs, not the original API Key.
-Key IDs isolate Spaces, and hashed internal session IDs isolate map state.
+Stable Space IDs isolate data, and hashed internal session IDs isolate map state.
 Call show_map to obtain a one-time application entry and product Viewer
 ticket; MCP Apps exposes an external link (not an iframe). The application
 gateway consumes the entry, establishes a host-only session cookie and
@@ -206,10 +206,10 @@ plugin origin. Use distinct browser profiles for different keys.
 The native store is fresh, not an in-place migration of historical Space data.
 Existing legacy sharing, external Control adapters and legacy API Key mappings
 remain available in the old deployment; native anonymous public work sharing,
-legacy key/Space migration and shared Viewer SDK extraction require follow-up.
+historical data conversion is intentionally excluded; shared Viewer SDK extraction remains a follow-up.
 The native work dialog omits share creation while sharing is unavailable.
-A revoked native Key's persisted data remains owned by that Key; there is
-not yet a native Space transfer/rotation interface. Scoped-v1 uses a shared
+A revoked native Key does not own persisted data. Issue another Key in the
+same Space to access that Space's saved works. Scoped-v1 uses a shared
 instance secret rather than workload attestation. Cross-plugin service grants
 are deliberately unsupported for this identity mode.
 
@@ -220,7 +220,7 @@ Chromium, map mutation, two keys, wrong-scope Viewer admission, persisted
 work/revisions across stop/start, and revoked-key disconnect. It does not
 modify the previous product service or migrate production data.
 
-## Cesium native plugin (1.145.3)
+## Cesium native plugin (1.145.4)
 
 The new registration is `cesium.mcp`; the existing `product.cesium`
 remote registration and default Docker target remain untouched. The
@@ -229,7 +229,7 @@ for both MCP and WebSocket, on port 9100. It does not create the separate
 9200 listener, relay to another process, or fall back to another port.
 
 ```sh
-docker build --target native -f products/cesium-mcp/Dockerfile -t mcp-suite/cesium:1.145.3 .
+docker build --target native -f products/cesium-mcp/Dockerfile -t mcp-suite/cesium:1.145.4 .
 mcp-plugin pack-offline products/cesium-mcp/plugin/plugin-manifest.json /secure/signing-key.pem cesium.mcpoffline
 ```
 
@@ -238,7 +238,7 @@ MCP_UPSTREAM_TOKEN and optional default-layer JSON, then enable. Configure
 the application's independent wildcard domain as for OpenLayers. A
 platform plugin Key with cesium.mcp grant can use
 `/mcp/cesium.mcp?sessionId=<external-id>`. The Runtime verifies the
-same scoped-v1 identity, scopes session IDs to Key IDs and verifies both
+same scoped-v2 identity, scopes session IDs to Space IDs and verifies both
 the Viewer gateway proof and the product ticket on scoped HTTP and
 WebSocket operations. Native application links are provided by showMap
 and its MCP Apps resource. Open the returned external link before
@@ -261,7 +261,7 @@ requests. The optional default-layer config currently has the existing
 
 Acceptance:
 ```sh
-MCP_SMOKE_CESIUM_IMAGE=mcp-suite/cesium:1.145.3 node scripts/smoke-plugin-cesium-native.mjs
+MCP_SMOKE_CESIUM_IMAGE=mcp-suite/cesium:1.145.4 node scripts/smoke-plugin-cesium-native.mjs
 ```
 
 Uses a disposable signed release and control DB, an independent Runner,
@@ -269,22 +269,22 @@ a real Chromium Viewer, scoped MCP map mutation, wrong-Key rejection,
 work restore, restart and Key revocation. Does not migrate existing
 production data or validate customer DNS/reverse-proxy configuration.
 
-## Modra native plugin (0.2.0)
+## Modra native plugin (0.3.0)
 
 Build the native target and pack the complete image:
 
 ```sh
-docker build --target native -f products/modra/Dockerfile -t mcp-suite/modra:0.2.0 .
+docker build --target native -f products/modra/Dockerfile -t mcp-suite/modra:0.3.0 .
 mcp-plugin pack-offline products/modra/plugin/plugin-manifest.json /secure/signing-key.pem modra.mcpoffline
 ```
 
 Upload, configure a unique 32-byte hex MCP_UPSTREAM_TOKEN and optionally
 MODRA_WORKERS, then enable. Native mode uses platform /data/projects and
-/data/spaces/<Key ID>/projects; the default standalone image still uses
+/data/spaces/<Space ID>/projects; the default standalone image still uses
 /app/data. A Key granted modra.mcp can use /mcp/modra.mcp and invoke
 open_workbench to obtain the one-use application URL. The gateway signs
 MCP and Viewer requests separately, and the runtime assigns storage
-ownership only from the verified Key ID. The Viewer uses the gateway
+ownership only from the verified Space ID. The Viewer uses the gateway
 session, not a second login or raw API key. Native application SSE
 subscriptions are rechecked for revocation and instance changes.
 
@@ -297,7 +297,7 @@ legacy production data.
 
 Acceptance:
 ```sh
-MCP_SMOKE_MODRA_IMAGE=mcp-suite/modra:0.2.0 node scripts/smoke-plugin-modra-native.mjs
+MCP_SMOKE_MODRA_IMAGE=mcp-suite/modra:0.3.0 node scripts/smoke-plugin-modra-native.mjs
 ```
 
 The fixture verifies actual signed offline upload, independent Runner,
@@ -307,7 +307,7 @@ application SSE stream without revoking another Key.
 
 ## Shared native Viewer identity contract
 
-SDK 0.4.1 exports the same audience-aware verification and Viewer entry
+SDK 0.5.0 exports the same audience-aware verification and Viewer entry
 helpers used by the three native products. They no longer construct
 application exchange URLs or duplicate the plugin audience check locally.
 A Viewer URL can be issued only from an unexpired request identity; product
@@ -315,103 +315,17 @@ tickets use URL fragments, and the product still owns data and session
 authorization. This is shared identity plumbing, not a merged map/model
 Viewer or a replacement for product-specific authorization.
 
-## Offline saved-work migration
 
-The native Runtime currently identifies a Space using the platform Key ID.
-A legacy Space can have multiple enabled/disabled Keys; reusing legacy
-credential hashes or silently merging Spaces would change authorization.
-Migration therefore requires an explicit **one-to-one** mapping per product
-from an authorized legacy Space UUID to a newly issued, active native plugin
-Key UUID. No raw keys, hashes, control credentials or public share tokens
-are exported. Multiple old Keys for one Space are reported, not automatically
-reissued. The operator must confirm that the new Key is assigned to the
-intended owner. Native shared-Space/multi-Key rotation is a separate contract.
+## Native Space identity
 
-The script stages selected saved data into a **new private directory**, not
-a live data volume. Use independently verified, stopped product file
-snapshots; for SQLite, create a standalone private snapshot with the existing
-control-plane snapshot command and `scripts/openlayers-snapshot.mjs`.
-Legacy and target registry snapshots may be the same file if both
-registrations are present. The target native plugin must be registered
-and have desired state disabled. The operator must separately verify the
-actual container is stopped and the destination volume is fresh; the SQLite
-desired state is not proof of either fact.
-
-Example configuration (replace all illustrative paths and UUIDs):
-
-```json
-{
-  "product": "modra",
-  "sourceControl": "/backup/legacy-control.sqlite",
-  "targetControl": "/backup/target-control.sqlite",
-  "sourceData": "/backup/modra-data",
-  "mappings": [
-    {
-      "sourceSpaceId": "11111111-1111-4111-8111-111111111111",
-      "targetKeyId": "22222222-2222-4222-8222-222222222222"
-    }
-  ]
-}
-```
-
-Use one configuration per product. For Modra, sourceData is the backed-up
-data root containing spaces/<legacy UUID>/projects. For Cesium, it is the
-file-based state root containing works/spaces/<legacy UUID>. For OpenLayers,
-it is the standalone session SQLite snapshot file. The control source
-requires a supported registry version 5–17; the target requires the native
-plugin tables (8–17). Do not point at live SQLite files or Redis.
-
-From the source checkout with dependencies installed:
-
-```sh
-npm run build:share-contracts
-npm run build:control-client
-npm run build:map-connection
-node --import tsx scripts/native-plugin-migration.mts plan /backup/migration.json
-node --import tsx scripts/native-plugin-migration.mts stage /backup/migration.json /backup/new-native-stage
-node --import tsx scripts/native-plugin-migration.mts verify /backup/new-native-stage /backup/latest-migration.json
-node --import tsx --test scripts/native-plugin-migration.test.mts
-```
-
-Plan reads registry metadata, checks product grants and lists omitted authorized
-Spaces, selected work counts, legacy Key counts and active share-record counts
-without printing secrets. The stage is the content-integrity gate:
-
-- Modra: copy selected project directories, check the real repository's
-  immutable v1 history, v2 branch and authority pointer, and referenced IFC
-  source digests. The data tree is keyed by the destination Key UUID.
-- OpenLayers: create the current product SQLite schema, insert selected
-  immutable work/version records only, verify every snapshot digest and
-  version lineage, and read using the destination Space. Live sessions,
-  analysis workflows and review ledgers are not copied.
-- Cesium: copy selected saved work versions and their embedded assets,
-  change the metadata's Space and version reference, verify all snapshot
-  and asset digests using the real WorkStore. Historical snapshot bytes
-  remain identical. A new live session is created when the work is opened.
-
-The limit is 200,000 staged files, 100 GiB file data and 100,000 versions;
-individual JSON metadata is limited to 64 MiB. The script rejects symbolic
-and hard links, unexpected business files, malformed histories, inconsistent
-digests, source changes observed during copying, nonmatching/revoked
-grants, duplicate mappings and existing output directories. An
-INCOMPLETE marker makes any failed stage unusable; do not resume or overwrite
-it. Each successful stage has a data/ tree and private migration-report.json
-containing exact file SHA-256 and registration metadata. Verification checks
-the file manifest against the data; the manifest is a local integrity
-receipt, not a signature or proof against a malicious operator. Keep it
-in a trusted private directory. When supplied a fresh configuration
-(with fresh registry snapshots), verify also rechecks the mapping,
-current authorization and the target registration owner/version/revision.
-
-Only after a successful verify and a separately authorized cutover should
-an operator import the staged data into a fresh stopped native volume
-with correct ownership. Start the new plugin and verify the selected
-works using each intended Key. Retain the original backups and old service;
-if validation fails, stop the native service and keep using the unchanged
-legacy service. This script performs no volume import, live cutover, Key
-issuance/revocation, automatic rollback or production writes. Unsaved map
-sessions, default/local-only Space data, Redis, default-layer catalogs,
-anonymous shares, historical Key credentials and grants, and customer
-permission changes remain outside this migration. Old hashed map session
-IDs cannot be inverted to recover original external selectors; save
-required scenes as named works before migration.
+The canonical Space is independent of credential lifetime. Issuing a plugin
+Key with no spaceId creates a new Space in the existing control-plane
+Space table; specifying an existing spaceId grants a new credential for
+that Space. Each credential still has an independent per-plugin grant
+list and can be revoked independently. Native scoped-v2 proofs carry
+both keyId (authorization) and spaceId (storage). There is no old identity
+fallback, automatic ownership inference, historical data conversion, or
+in-place upgrade from scoped-v1. Provision fresh native registrations
+and data directories for this contract. Existing independent legacy
+deployments are not changed by this development work. The obsolete saved
+work conversion utility has been removed from the source tree.

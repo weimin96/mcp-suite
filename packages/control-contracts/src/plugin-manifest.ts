@@ -8,7 +8,7 @@ export function isLocalPluginImage(image:string){return /^sha256:[a-f0-9]{64}$/.
 export function isImmutablePluginImage(image:string){return isLocalPluginImage(image)||/@sha256:[a-f0-9]{64}$/.test(image);}
 export type PluginRuntime =
   | {kind: 'remote'; url: string; appUrl?: string; healthUrl?: string}
-  | {kind: 'container'; image: string; identity?:'scoped-v1'; offlineImage?:OfflineImage; engine?: 'binary' | 'wasm'; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
+  | {kind: 'container'; image: string; identity?:'scoped-v2'; offlineImage?:OfflineImage; engine?: 'binary' | 'wasm'; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
 export type PluginConfigValue = string | number | boolean;
 export const PLUGIN_UPSTREAM_TOKEN_KEY = 'MCP_UPSTREAM_TOKEN';
 export type PluginConfigField = {
@@ -116,7 +116,7 @@ function readRuntime(value: unknown): PluginRuntime {
       invalid('runtime.port', '须为 1–65535 的整数');
     }
     if(engine!==undefined&&engine!=='binary'&&engine!=='wasm')invalid('runtime.engine','须为 binary 或 wasm');
-    if(identity!==undefined&&identity!=='scoped-v1')invalid('runtime.identity','不支持的实例身份协议');
+    if(identity!==undefined&&identity!=='scoped-v2')invalid('runtime.identity','不支持的实例身份协议');
     let offline:OfflineImage|undefined;
     if(offlineImage!==undefined){
       const {sha256,bytes,platform,configId}=object(offlineImage,'runtime.offlineImage',['sha256','bytes','platform','configId']);
@@ -264,7 +264,7 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     parsedArtifacts={path:prefix,...(keyHeader!==undefined&&{keyHeader})};
   }
   const parsedConfig=config===undefined?undefined:readConfig(config);
-  if(parsedRuntime.kind==='container'&&parsedRuntime.identity==='scoped-v1'&&(!capabilities.includes('mcp')||!capabilities.includes('app')||!parsedConfig?.some(f=>f.key===PLUGIN_UPSTREAM_TOKEN_KEY&&f.type==='secret'&&f.required)))invalid('runtime.identity','scoped-v1 需要 MCP、应用及必填上游密钥');
+  if(parsedRuntime.kind==='container'&&parsedRuntime.identity==='scoped-v2'&&(!capabilities.includes('mcp')||!capabilities.includes('app')||!parsedConfig?.some(f=>f.key===PLUGIN_UPSTREAM_TOKEN_KEY&&f.type==='secret'&&f.required)))invalid('runtime.identity','scoped-v2 需要 MCP、应用及必填上游密钥');
   let parsedMigration:PluginManifest['configMigration'];
   if(configMigration!==undefined){
     const {fromVersion,rename}=object(configMigration,'configMigration',['fromVersion','rename']);

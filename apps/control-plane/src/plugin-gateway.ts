@@ -102,7 +102,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
   });
   app.post(keyPath, express.json({limit: '6kb', strict: true}), (req, res) => {
     admin(req);
-    res.set('Cache-Control', 'no-store').status(201).json(issuePluginKey(store, req.body?.name, req.body?.grants));
+    res.set('Cache-Control', 'no-store').status(201).json(issuePluginKey(store, req.body?.name, req.body?.grants,req.body?.spaceId));
   });
   app.delete(keyPath + '/:keyId', (req, res) => {
     admin(req);
@@ -148,7 +148,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     admin(req);
     const id = pluginId(req);
     const {version,registration} = available(id, 'app');
-    if(registration.manifest.runtime.kind==='container'&&registration.manifest.runtime.identity==='scoped-v1')throw new Fault(409,'请使用插件访问密钥调用地图或应用工具获取会话应用入口');
+    if(registration.manifest.runtime.kind==='container'&&registration.manifest.runtime.identity==='scoped-v2')throw new Fault(409,'请使用插件访问密钥调用地图或应用工具获取会话应用入口');
     const runtime = await controller.resolve(id);
     if (available(id, 'app').version !== version || !runtime?.appUrl) {
       throw new Fault(503, '插件应用未就绪');
@@ -200,11 +200,11 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     if (product ? endpoint.href !== legacy.get(product)?.href : protectedOrigins.has(runtimeOrigin(endpoint))) {
       throw new Fault(403, '插件 Runtime 身份未通过验证');
     }
-    const scoped=fresh.registration.manifest.runtime.kind==='container'&&fresh.registration.manifest.runtime.identity==='scoped-v1';
+    const scoped=fresh.registration.manifest.runtime.kind==='container'&&fresh.registration.manifest.runtime.identity==='scoped-v2';
     if(scoped){
-      if(credential.kind!=='plugin'||credential.sourceId||!appGateway||!isScopedPluginSecret(runtime?.upstreamToken))throw new Fault(403,'插件身份或应用网关未配置');
-      const token=signScopedPluginIdentity(runtime.upstreamToken,{kind:'request',pluginId:id,keyId:credential.id,instance:digest(version),sessionId:selector??'gateway-'+gatewayId,appOrigin:appGateway.publicOrigin(id)});
-      return {url:endpoint.href,token,identity:targetIdentity(version,endpoint.href,runtime.upstreamToken+':'+credential.id+':'+(selector??gatewayId))};
+      if(credential.kind!=='plugin'||credential.sourceId||!credential.spaceId||!appGateway||!isScopedPluginSecret(runtime?.upstreamToken))throw new Fault(403,'插件身份或应用网关未配置');
+      const token=signScopedPluginIdentity(runtime.upstreamToken,{kind:'request',pluginId:id,keyId:credential.id,spaceId:credential.spaceId,instance:digest(version),sessionId:selector??'gateway-'+gatewayId,appOrigin:appGateway.publicOrigin(id)});
+      return {url:endpoint.href,token,identity:targetIdentity(version,endpoint.href,runtime.upstreamToken+':'+credential.id+':'+credential.spaceId+':'+(selector??gatewayId))};
     }
     if (selector !== undefined && product !== 'openlayers') throw new Fault(400, '插件不接受 sessionId 参数');
     if (product === 'openlayers') endpoint.searchParams.set('sessionId', selector ?? 'gateway-' + gatewayId);

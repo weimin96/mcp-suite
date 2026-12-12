@@ -237,7 +237,7 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   const viewerPort = viewerUrl.port || (viewerUrl.protocol === 'https:' ? '443' : '80')
   function gatewayScope(request:IncomingMessage,sessionId:string):boolean{
     const proof=verifyPluginScope(nativeSecret!,request.headers['x-mcp-suite-viewer-scope'],'viewer-request','openlayers.mcp')
-    return Boolean(proof&&isControlSessionId(sessionId)&&broker.spaceOfSession(sessionId)===proof.keyId)
+    return Boolean(proof&&isControlSessionId(sessionId)&&broker.spaceOfSession(sessionId)===proof.spaceId)
   }
   const broker = new MapCommandBroker({
     defaultLayers,
@@ -296,8 +296,8 @@ export async function startRuntime(options: { port?: number; statePath?: string;
     let internal = external
     let grant: ViewerGrant | undefined
     if(identity){
-      grant={spaceId:identity.keyId};
-      internal=scopedSessionId('openlayers',identity.keyId,identity.sessionId);
+      grant={spaceId:identity.spaceId};
+      internal=scopedSessionId('openlayers',identity.spaceId,identity.sessionId);
     }else if (managed && control) {
       grant = await authorizeControlKey(control, 'openlayers', credential)
       internal = scopedSessionId('openlayers', grant.spaceId, external)

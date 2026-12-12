@@ -22,7 +22,7 @@ export interface PluginAccessStore {
 }
 
 const prefix = 'mcpplug_';
-const keyColumns = 'id,name,key_hint,created_at,revoked_at';
+const keyColumns = 'id,name,key_hint,created_at,revoked_at,space_id';
 export const MAX_PLUGIN_GRANTS = 32;
 
 function grantsFor(db: DatabaseSync, id: string) {
@@ -31,10 +31,11 @@ function grantsFor(db: DatabaseSync, id: string) {
 }
 
 export function pluginKeys(store: PluginAccessStore) {
-  return store.pluginAccessRead(db => db.prepare('SELECT ' + keyColumns + ' FROM mcp_plugin_keys ORDER BY created_at,id')
+  return store.pluginAccessRead(db => db.prepare('SELECT ' + keyColumns + ' FROM mcp_plugin_keys WHERE space_id IS NOT NULL ORDER BY created_at,id')
     .all().map(row => ({
       id: String(row.id),
       name: String(row.name),
+      spaceId: String(row.space_id),
       keyHint: String(row.key_hint),
       createdAt: String(row.created_at),
       enabled: row.revoked_at === null,
@@ -43,12 +44,13 @@ export function pluginKeys(store: PluginAccessStore) {
     })));
 }
 
-export function issuePluginKey(store: PluginAccessStore, name: unknown, grants: unknown) {
+export function issuePluginKey(store: PluginAccessStore, name: unknown, grants: unknown, requestedSpace?:unknown) {
   const label = nameOf(name);
   if (!Array.isArray(grants) || grants.length < 1 || grants.length > MAX_PLUGIN_GRANTS ||
       !grants.every(isPluginId) || new Set(grants).size !== grants.length) {
     throw new Fault(400, '无效的插件授权');
   }
+  if(requestedSpace!==undefined&&!isControlUuid(requestedSpace))throw new Fault(400,'无效的 Space ID');
   return store.pluginAccessWrite(db => {
     // Use the registration and grant tables in the same write transaction.
     const capability = db.prepare(`
@@ -58,18 +60,23 @@ export function issuePluginKey(store: PluginAccessStore, name: unknown, grants: 
     for (const id of grants) {
       if (!capability.get(id)) throw new Fault(400, '授权包含未登记或未声明能力的插件');
     }
+    const createdAt=new Date().toISOString();
+    const spaceId=typeof requestedSpace==='string'?requestedSpace.toLowerCase():randomUUID();
+    if(requestedSpace===undefined)db.prepare('INSERT INTO mcp_control_spaces(id,name,created_at) VALUES (?,?,?)').run(spaceId,label,createdAt);
+    else if(!db.prepare('SELECT 1 FROM mcp_control_spaces WHERE id=?').get(spaceId))throw new Fault(404,'Space 不存在');
     const key = prefix + randomBytes(32).toString('base64url');
     const record = {
       id: randomUUID(),
       name: label,
       keyHint: prefix + '••••' + key.slice(-4),
-      createdAt: new Date().toISOString(),
+      createdAt,
+      spaceId,
       enabled: true,
       revokedAt: null,
       grants: [...grants].sort(),
     };
-    db.prepare('INSERT INTO mcp_plugin_keys(id,name,key_hash,key_hint,created_at) VALUES (?,?,?,?,?)')
-      .run(record.id, record.name, digest(key), record.keyHint, record.createdAt);
+    db.prepare('INSERT INTO mcp_plugin_keys(id,name,key_hash,key_hint,created_at,space_id) VALUES (?,?,?,?,?,?)')
+      .run(record.id, record.name, digest(key), record.keyHint, record.createdAt,record.spaceId);
     const insert = db.prepare('INSERT INTO mcp_plugin_key_grants(key_id,plugin_id) VALUES (?,?)');
     for (const id of record.grants) insert.run(record.id, id);
     return {key, record};
@@ -88,7 +95,7 @@ export function revokePluginKey(store: PluginAccessStore, id: unknown) {
 }
 
 export type GatewayCredential =
-  | {kind: 'plugin'; id: string; hash: string; grants: ReadonlySet<string>; sourceId?:string;tools?:ReadonlySet<string>}
+  | {kind: 'plugin'; id: string; hash: string; grants: ReadonlySet<string>; spaceId?:string; sourceId?:string;tools?:ReadonlySet<string>}
   | {kind: 'legacy'; id: string; raw: string};
 
 export function gatewayCredential(store: PluginAccessStore, header: string | undefined): GatewayCredential {
@@ -97,10 +104,10 @@ export function gatewayCredential(store: PluginAccessStore, header: string | und
   if (raw?.startsWith(prefix)) {
     const hash = digest(raw);
     const access = store.pluginAccessRead(db => {
-      const row = db.prepare('SELECT id FROM mcp_plugin_keys WHERE key_hash=? AND revoked_at IS NULL').get(hash);
+      const row = db.prepare('SELECT id,space_id FROM mcp_plugin_keys WHERE key_hash=? AND revoked_at IS NULL AND space_id IS NOT NULL').get(hash);
       if (!row) return null;
       const id = String(row.id);
-      return {kind: 'plugin' as const, id, hash, grants: new Set(grantsFor(db, id))};
+      return {kind: 'plugin' as const, id, hash, spaceId:String(row.space_id), grants: new Set(grantsFor(db, id))};
     });
     if (access) return access;
   }
@@ -112,6 +119,6 @@ export function hasPluginGrant(store: PluginAccessStore, credential: Extract<Gat
   if(credential.sourceId)return checkCallGrant(store,{...credential,sourceId:credential.sourceId},id);
   return store.pluginAccessRead(db => Boolean(db.prepare(`
     SELECT 1 FROM mcp_plugin_keys AS k JOIN mcp_plugin_key_grants AS g ON g.key_id=k.id
-    WHERE k.id=? AND k.key_hash=? AND k.revoked_at IS NULL AND g.plugin_id=?
-  `).get(credential.id, credential.hash, id)));
+    WHERE k.id=? AND k.key_hash=? AND k.revoked_at IS NULL AND k.space_id=? AND g.plugin_id=?
+  `).get(credential.id, credential.hash, credential.spaceId??'',id)));
 }

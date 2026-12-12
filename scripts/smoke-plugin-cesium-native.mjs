@@ -78,6 +78,10 @@ try{
  await admin('plugins/'+id+'/desired-state','PUT',{desiredState:'enabled'});
  await wait('native runtime ready',async()=>{const r=await admin('plugins/'+id);if(r.observedState==='error')throw Error(JSON.stringify(r));return r.observedState==='ready';});
  const grantA=await admin('plugin-keys','POST',{name:'native A',grants:[id]},201),grantB=await admin('plugin-keys','POST',{name:'native B',grants:[id]},201);
+ const replacement=await admin('plugin-keys','POST',{name:'same space replacement',grants:[id],spaceId:grantA.record.spaceId},201);
+ assert.notEqual(grantA.record.id,grantA.record.spaceId);
+ assert.equal(replacement.record.spaceId,grantA.record.spaceId);
+ assert.notEqual(grantB.record.spaceId,grantA.record.spaceId);
  let a=await connect(grantA.key),b=await connect(grantB.key);
  const mapA=await tool(a,'showMap'),mapB=await tool(b,'showMap');
  assert.notEqual(mapA.sessionId,mapB.sessionId);assert.match(mapA.viewerUrl,/\/__suite__\/native\/mcpscope_/);
@@ -107,7 +111,7 @@ try{
  const restored=await connect(grantA.key,opened.sessionId);
  assert.ok((await tool(restored,'getMapContext')).entities.length>0);
  assert.ok((await tool(a,'work_list')).works.some(w=>w.workId===work.work.workId));
- console.log('PASS Cesium native signed installation, real browser, MCP mutation, distinct key scopes and persisted work');
+ console.log('PASS Cesium native signed installation, real browser, MCP mutation, distinct Space scopes and persisted work');
  await closeClients();
  await admin('plugins/'+id+'/desired-state','PUT',{desiredState:'disabled'});
  await wait('stopped',async()=> (await admin('plugins/'+id)).observedState==='stopped');
@@ -130,6 +134,9 @@ try{
  await wait('revoked Viewer admission',async()=>{const result=browser(session,app.origin,'eval',"fetch('/api/works?session='+new URLSearchParams(location.search).get('sessionId')).then(r=>r.status)");return result==='401';});
  await wait('revocation closes actual Viewer connection',()=>disconnectCount()>beforeDisconnect);
  await assert.rejects(connect(grantA.key));
+ const replacementClient=await connect(replacement.key);
+ assert.equal((await tool(replacementClient,'getMapContext')).revision,state.revision);
+ assert.ok((await tool(replacementClient,'work_list')).works.some(w=>w.workId===work.work.workId));
  const volumes=docker(['volume','ls','-q','--filter','label=io.mcp-suite.runtime.owner='+owner]);
  assert.ok(volumes);
  console.log('PASS revoked Key rejects Viewer HTTP and disconnects Chromium; restart keeps isolated named volume');
