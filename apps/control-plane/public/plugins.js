@@ -203,7 +203,7 @@ export function pluginAdmin(root,text){
     if(record.manifest.capabilities.includes('mcp')){
       links.append(copyAddress(state,'/mcp/'+encodeURIComponent(detail.id),'插件 MCP 地址'));
     }
-    if(record.manifest.capabilities.includes('app'))renderApplication(state,detail);
+    if(record.manifest.capabilities.includes('app')&&record.manifest.runtime.identity!=='scoped-v1')renderApplication(state,detail);
     if(record.manifest.capabilities.includes('mcp')){
       detail.disposePreview=mountAppPreview(links,{active:()=>current===state&&state.detail===detail,request:payload=>state.request(endpoint(detail.id)+'/mcp-preview','POST',payload)});
     }

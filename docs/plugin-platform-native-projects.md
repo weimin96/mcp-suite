@@ -170,3 +170,52 @@ upgrades and rolls back. It rejects an unauthorized/tampered bundle before
 registration and image load. The unit test additionally covers signed
 tagged/mismatched blobs and malformed headers. This is a generic native
 plugin proof, not an OpenLayers/Cesium/Modra native migration acceptance.
+
+## OpenLayers native plugin (0.2.0)
+
+The original product.openlayers remote registration remains unchanged.
+The independent native registration uses openlayers.mcp and a scoped-v1
+container manifest. Build from the suite or exported product checkout:
+
+```sh
+docker build --target native -f products/openlayers-mcp/Dockerfile -t mcp-suite/openlayers:0.2.0 .
+mcp-plugin pack-offline products/openlayers-mcp/plugin/plugin-manifest.json /secure/signing-key.pem openlayers.mcpoffline
+```
+
+Upload the bundle, configure a unique random 32-byte hex MCP_UPSTREAM_TOKEN,
+optional compact default-layer JSON (the existing config string limit is
+4096 characters), and enable the plugin. The Runner attaches /data and the
+runtime uses /data/openlayers.sqlite. OPENLAYERS_NATIVE_PLUGIN is set by the
+native image, not a user-switchable configuration. The default Docker target
+retains legacy standalone deployment. Native mode rejects legacy control
+credentials and state-path overrides.
+
+Configure the platform's independent application domain and wildcard DNS /
+reverse proxy with WebSocket support. Issue a platform plugin Key with
+openlayers.mcp grant. Connect to /mcp/openlayers.mcp?sessionId=<external-id>.
+The gateway forwards only short-lived HMAC proofs, not the original API Key.
+Key IDs isolate Spaces, and hashed internal session IDs isolate map state.
+Call show_map to obtain a one-time application entry and product Viewer
+ticket; MCP Apps exposes an external link (not an iframe). The application
+gateway consumes the entry, establishes a host-only session cookie and
+signs protected upstream HTTP and WebSocket requests. The runtime verifies
+the proof, ticket and Space association; revocation closes live sockets
+through the gateway watchdog. A browser profile uses one active key per
+plugin origin. Use distinct browser profiles for different keys.
+
+The native store is fresh, not an in-place migration of historical Space data.
+Existing legacy sharing, external Control adapters and legacy API Key mappings
+remain available in the old deployment; native anonymous public work sharing,
+legacy key/Space migration and shared Viewer SDK extraction require follow-up.
+The native work dialog omits share creation while sharing is unavailable.
+A revoked native Key's persisted data remains owned by that Key; there is
+not yet a native Space transfer/rotation interface. Scoped-v1 uses a shared
+instance secret rather than workload attestation. Cross-plugin service grants
+are deliberately unsupported for this identity mode.
+
+Acceptance: build the native image and run
+`MCP_SMOKE_OPENLAYERS_IMAGE=<local-native-image> node scripts/smoke-plugin-openlayers-native.mjs`.
+The fixture uses actual signed offline installation, independent Runner,
+Chromium, map mutation, two keys, wrong-scope Viewer admission, persisted
+work/revisions across stop/start, and revoked-key disconnect. It does not
+modify the previous product service or migrate production data.

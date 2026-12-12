@@ -1,3 +1,4 @@
+import {isScopedPluginSecret,verifyScopedPluginIdentity,signScopedPluginIdentity,type ScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
@@ -5,7 +6,7 @@ import { once } from 'node:events'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
-import { extname, resolve, sep } from 'node:path'
+import { extname, resolve, sep, isAbsolute, join } from 'node:path'
 import { config as loadDotEnv } from 'dotenv'
 import { fileURLToPath } from 'node:url'
 import { toNodeHandler } from '@modelcontextprotocol/node'
@@ -170,6 +171,10 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   const host = env.OPENLAYERS_HOST?.trim() || '127.0.0.1'
   const listenPort = options.port ?? Number(env.OPENLAYERS_RUNTIME_PORT ?? 9110)
   const defaultSessionId = env.OPENLAYERS_DEFAULT_SESSION?.trim() || 'default'
+  const native=env.OPENLAYERS_NATIVE_PLUGIN==='1'
+  const nativeSecret=env.MCP_UPSTREAM_TOKEN
+  if(native&&(!isScopedPluginSecret(nativeSecret)||!env.MCP_RESOURCE_DATA_DIR||!isAbsolute(env.MCP_RESOURCE_DATA_DIR)))throw new Error('Native plugin requires a scoped identity secret and platform storage')
+  if(native&&(env.OPENLAYERS_AUTH_TOKEN||env.OPENLAYERS_STATE_PATH||env.MCP_CONTROL_URL||env.MCP_CONTROL_ADAPTER_TOKEN))throw new Error('Native and legacy identity/storage settings cannot be combined')
   const authToken = env.OPENLAYERS_AUTH_TOKEN?.trim() || undefined
   const control = readControlConfig(env)
   const commandTimeoutMs = Number(env.OPENLAYERS_COMMAND_TIMEOUT_MS ?? 10_000)
@@ -200,15 +205,15 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   if (!Number.isInteger(commandTimeoutMs) || commandTimeoutMs < 100 || commandTimeoutMs > 120_000) {
     throw new RangeError('OPENLAYERS_COMMAND_TIMEOUT_MS must be between 100 and 120000')
   }
-  if (!isLoopbackHost(host) && !authToken) {
+  if (!isLoopbackHost(host) && !authToken && !native) {
     throw new Error('OPENLAYERS_AUTH_TOKEN is required when OPENLAYERS_HOST is not loopback')
   }
   if (serveViewer && !existsSync(resolve(viewerDist, 'index.html'))) {
     throw new Error(`Viewer build not found at ${viewerDist}; run npm run build first`)
   }
 
-  const statePath = options.statePath ?? env.OPENLAYERS_STATE_PATH
-  const defaultLayers = createDefaultLayerProvider(control, env.OPENLAYERS_DEFAULT_LAYERS_PATH)
+  const statePath = native?join(env.MCP_RESOURCE_DATA_DIR!,'openlayers.sqlite'):options.statePath ?? env.OPENLAYERS_STATE_PATH
+  const defaultLayers = createDefaultLayerProvider(control, env.OPENLAYERS_DEFAULT_LAYERS_PATH, native?env.OPENLAYERS_DEFAULT_LAYERS_JSON:undefined)
   const defaultLayersPath = env.OPENLAYERS_DEFAULT_LAYERS_PATH && resolve(env.OPENLAYERS_DEFAULT_LAYERS_PATH)
   if (statePath !== undefined && !statePath.trim()) throw new Error('OPENLAYERS_STATE_PATH must be a non-empty SQLite file path')
   // No fallback if a configured database cannot open; ephemeral sessions
@@ -230,27 +235,38 @@ export async function startRuntime(options: { port?: number; statePath?: string;
     ? `http://127.0.0.1:${address.port}` : 'http://127.0.0.1:5180')
   const sharePublicBase = configuredShareBase ?? viewerUrl.origin
   const viewerPort = viewerUrl.port || (viewerUrl.protocol === 'https:' ? '443' : '80')
+  function gatewayScope(request:IncomingMessage,sessionId:string):boolean{
+    const proof=verifyScopedPluginIdentity(nativeSecret!,request.headers['x-mcp-suite-viewer-scope'],'viewer-request')
+    return Boolean(proof&&proof.pluginId==='openlayers.mcp'&&isControlSessionId(sessionId)&&broker.spaceOfSession(sessionId)===proof.keyId)
+  }
   const broker = new MapCommandBroker({
     defaultLayers,
     store,
     defaultSpaceId: workspaceSpaceId,
-    managedAccess: control ? new ManagedViewerAccess((keyId,spaceId) =>
+    managedAccess: native?new ManagedViewerAccess(async()=>false,{ticketTtlMs:30*60_000}):control ? new ManagedViewerAccess((keyId,spaceId) =>
       introspectControlKey(control, 'openlayers', keyId, spaceId)) : undefined,
     timeoutMs: commandTimeoutMs,
-    requireViewerTicket: Boolean(authToken),
+    requireViewerTicket: Boolean(authToken)||native,
+    ...(native&&{gatewayScope}),
     allowedOrigins: allowedOrigins ?? [viewerUrl.origin,
       new URL(`${viewerUrl.protocol}//localhost:${viewerPort}`).origin,
       new URL(`${viewerUrl.protocol}//127.0.0.1:${viewerPort}`).origin],
   })
-  const createMcpServer = (sessionId = defaultSessionId, grant?: ViewerGrant) =>
-    createMapMcpServer(broker, sessionId, viewerUrl.origin, grant)
+  const createMcpServer = (sessionId = defaultSessionId, grant?: ViewerGrant, identity?:ScopedPluginIdentity) =>
+    createMapMcpServer(broker, sessionId, identity?.appOrigin??viewerUrl.origin, grant, identity?()=>{
+      const ticket=broker.issueViewerTicket(sessionId,undefined,grant);
+      const proof=signScopedPluginIdentity(nativeSecret!,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,instance:identity.instance,sessionId,appOrigin:identity.appOrigin});
+      const url=new URL('/__suite__/native/'+proof,identity.appOrigin);
+      url.hash=new URLSearchParams({ticket}).toString();
+      return url;
+    }:undefined)
   // SDK factories run asynchronously for both protocol versions. Never trust a
   // client header (or fall back to a default) for this verified routing value.
-  const requestSession = new AsyncLocalStorage<{sessionId:string; grant:ViewerGrant | undefined}>()
+  const requestSession = new AsyncLocalStorage<{sessionId:string; grant:ViewerGrant | undefined;identity?:ScopedPluginIdentity}>()
   const mcpHandler = createMcpHandler(() => {
     const scope = requestSession.getStore()
     if (!scope) throw new Error('No authenticated request scope')
-    return createMcpServer(scope.sessionId, scope.grant)
+    return createMcpServer(scope.sessionId, scope.grant, scope.identity)
   }, {
     legacy: 'stateless',
     onerror: error => console.error(`[openlayers-mcp] MCP HTTP error: ${error.message}`),
@@ -262,11 +278,15 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   async function serveMcp(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
     const authorization = request.headers.authorization
     const credential = /^Bearer ([^\s,]+)$/i.exec(authorization ?? '')?.[1]
+    const identity=native?verifyScopedPluginIdentity(nativeSecret!,credential,'request'):undefined
+    if(native&&(!identity||identity.pluginId!=='openlayers.mcp'||isControlSessionId(identity.sessionId)||url.search)){
+      sendJson(response,401,{error:'Native plugin identity required'});return
+    }
     const managed = credential !== undefined && isControlKey(credential)
     const legacyAllowed = authToken
       ? authorization === `Bearer ${authToken}`
       : authorization === undefined
-    if (managed ? !control : !legacyAllowed) {
+    if (!native&&(managed ? !control : !legacyAllowed)) {
       sendJson(response, 401, { error: 'Unauthorized' })
       return
     }
@@ -278,7 +298,10 @@ export async function startRuntime(options: { port?: number; statePath?: string;
     }
     let internal = external
     let grant: ViewerGrant | undefined
-    if (managed && control) {
+    if(identity){
+      grant={spaceId:identity.keyId};
+      internal=scopedSessionId('openlayers',identity.keyId,identity.sessionId);
+    }else if (managed && control) {
       grant = await authorizeControlKey(control, 'openlayers', credential)
       internal = scopedSessionId('openlayers', grant.spaceId, external)
     }
@@ -289,7 +312,7 @@ export async function startRuntime(options: { port?: number; statePath?: string;
       headers, method: request.method ?? 'GET', url: request.url ?? '/mcp',
       [Symbol.asyncIterator]: () => request[Symbol.asyncIterator](),
     }
-    await requestSession.run({sessionId:internal,grant}, () => nodeMcpHandler(sdkRequest, response))
+    await requestSession.run({sessionId:internal,grant,...(identity&&{identity})}, () => nodeMcpHandler(sdkRequest, response))
   }
 
   function workStore(): SessionStore {
@@ -300,7 +323,7 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   async function requireViewerHttp(request: IncomingMessage, sessionId: unknown): Promise<string> {
     if (typeof sessionId !== 'string' || !isValidSessionId(sessionId))
       throw new HttpRequestError(400, 'Invalid or missing sessionId')
-    if (!await broker.authorizeViewerHttp(sessionId, requestCredential(request)))
+    if (native&&!gatewayScope(request,sessionId)||!await broker.authorizeViewerHttp(sessionId, requestCredential(request)))
       throw new HttpRequestError(401, 'Viewer authorization required')
     return sessionId
   }
@@ -499,6 +522,7 @@ export async function startRuntime(options: { port?: number; statePath?: string;
         engine: 'openlayers',
         protocolVersion: 1,
         defaultSessionId,
+        sharingEnabled: Boolean(control&&store),
         viewers: broker.getViewerStatuses().filter(viewer => !isControlSessionId(viewer.sessionId)),
       })
       return

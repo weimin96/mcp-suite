@@ -1,3 +1,5 @@
+import {signScopedPluginIdentity,isScopedPluginSecret} from '@mcp-suite/control-contracts/plugin-identity';
+import {digest} from './model.js';
 import type {PluginApplicationGateway} from './plugin-application-gateway.js';
 import {downloadArtifact} from './plugin-artifact-gateway.js';
 import {previewInput,previewMcp} from './plugin-app-preview.js';
@@ -145,7 +147,8 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
   app.get('/api/admin/plugins/:pluginId/application', async (req, res) => {
     admin(req);
     const id = pluginId(req);
-    const {version} = available(id, 'app');
+    const {version,registration} = available(id, 'app');
+    if(registration.manifest.runtime.kind==='container'&&registration.manifest.runtime.identity==='scoped-v1')throw new Fault(409,'请使用插件访问密钥调用 show_map 获取会话应用入口');
     const runtime = await controller.resolve(id);
     if (available(id, 'app').version !== version || !runtime?.appUrl) {
       throw new Fault(503, '插件应用未就绪');
@@ -196,6 +199,12 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     if (!endpoint) throw new Fault(503, '插件 MCP 地址无效');
     if (product ? endpoint.href !== legacy.get(product)?.href : protectedOrigins.has(runtimeOrigin(endpoint))) {
       throw new Fault(403, '插件 Runtime 身份未通过验证');
+    }
+    const scoped=fresh.registration.manifest.runtime.kind==='container'&&fresh.registration.manifest.runtime.identity==='scoped-v1';
+    if(scoped){
+      if(credential.kind!=='plugin'||credential.sourceId||!appGateway||!isScopedPluginSecret(runtime?.upstreamToken))throw new Fault(403,'插件身份或应用网关未配置');
+      const token=signScopedPluginIdentity(runtime.upstreamToken,{kind:'request',pluginId:id,keyId:credential.id,instance:digest(version),sessionId:selector??'gateway-'+gatewayId,appOrigin:appGateway.publicOrigin(id)});
+      return {url:endpoint.href,token,identity:targetIdentity(version,endpoint.href,runtime.upstreamToken+':'+credential.id+':'+(selector??gatewayId))};
     }
     if (selector !== undefined && product !== 'openlayers') throw new Fault(400, '插件不接受 sessionId 参数');
     if (product === 'openlayers') endpoint.searchParams.set('sessionId', selector ?? 'gateway-' + gatewayId);

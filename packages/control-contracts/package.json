@@ -11,6 +11,10 @@
     "./plugin-manifest": {
       "types": "./src/plugin-manifest.ts",
       "import": "./src/plugin-manifest.ts"
+    },
+    "./plugin-identity": {
+      "types": "./src/plugin-identity.ts",
+      "import": "./src/plugin-identity.ts"
     }
   }
 }

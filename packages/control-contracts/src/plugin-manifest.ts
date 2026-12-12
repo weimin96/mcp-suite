@@ -8,7 +8,7 @@ export function isLocalPluginImage(image:string){return /^sha256:[a-f0-9]{64}$/.
 export function isImmutablePluginImage(image:string){return isLocalPluginImage(image)||/@sha256:[a-f0-9]{64}$/.test(image);}
 export type PluginRuntime =
   | {kind: 'remote'; url: string; appUrl?: string; healthUrl?: string}
-  | {kind: 'container'; image: string; offlineImage?:OfflineImage; engine?: 'binary' | 'wasm'; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
+  | {kind: 'container'; image: string; identity?:'scoped-v1'; offlineImage?:OfflineImage; engine?: 'binary' | 'wasm'; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
 export type PluginConfigValue = string | number | boolean;
 export const PLUGIN_UPSTREAM_TOKEN_KEY = 'MCP_UPSTREAM_TOKEN';
 export type PluginConfigField = {
@@ -98,7 +98,7 @@ const imageReference = new RegExp(
 );
 
 function readRuntime(value: unknown): PluginRuntime {
-  const runtime = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine', 'offlineImage']);
+  const runtime = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine', 'offlineImage', 'identity']);
   if (runtime.kind === 'remote') {
     const {url, appUrl, healthUrl} = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl']);
     return {
@@ -108,7 +108,7 @@ function readRuntime(value: unknown): PluginRuntime {
     };
   }
   if (runtime.kind === 'container') {
-    const {image, port, mcpPath, appPath, healthPath, engine, offlineImage} = object(value, 'runtime', ['kind', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine', 'offlineImage']);
+    const {image, port, mcpPath, appPath, healthPath, engine, offlineImage, identity} = object(value, 'runtime', ['kind', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine', 'offlineImage', 'identity']);
     if (typeof image !== 'string' || image.length > 512 || !imageReference.test(image)) {
       invalid('runtime.image', '须为带标签或 SHA-256 摘要的镜像引用');
     }
@@ -116,6 +116,7 @@ function readRuntime(value: unknown): PluginRuntime {
       invalid('runtime.port', '须为 1–65535 的整数');
     }
     if(engine!==undefined&&engine!=='binary'&&engine!=='wasm')invalid('runtime.engine','须为 binary 或 wasm');
+    if(identity!==undefined&&identity!=='scoped-v1')invalid('runtime.identity','不支持的实例身份协议');
     let offline:OfflineImage|undefined;
     if(offlineImage!==undefined){
       const {sha256,bytes,platform,configId}=object(offlineImage,'runtime.offlineImage',['sha256','bytes','platform','configId']);
@@ -123,7 +124,7 @@ function readRuntime(value: unknown): PluginRuntime {
       offline={sha256,bytes,platform,configId};
     }else if(isLocalPluginImage(image))invalid('runtime.image','本地镜像 ID 需要签名离线归档合同');
     return {
-      kind: 'container', image,...(offline&&{offlineImage:offline}), ...(engine!==undefined&&{engine}), ...(port !== undefined && {port}),
+      kind: 'container', image,...(identity!==undefined&&{identity}),...(offline&&{offlineImage:offline}), ...(engine!==undefined&&{engine}), ...(port !== undefined && {port}),
       ...(mcpPath !== undefined && {mcpPath: runtimePath(mcpPath, 'runtime.mcpPath')}),
       ...(appPath !== undefined && {appPath: runtimePath(appPath, 'runtime.appPath')}),
       ...(healthPath !== undefined && {healthPath: runtimePath(healthPath, 'runtime.healthPath')}),
@@ -263,6 +264,7 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     parsedArtifacts={path:prefix,...(keyHeader!==undefined&&{keyHeader})};
   }
   const parsedConfig=config===undefined?undefined:readConfig(config);
+  if(parsedRuntime.kind==='container'&&parsedRuntime.identity==='scoped-v1'&&(!capabilities.includes('mcp')||!capabilities.includes('app')||!parsedConfig?.some(f=>f.key===PLUGIN_UPSTREAM_TOKEN_KEY&&f.type==='secret'&&f.required)))invalid('runtime.identity','scoped-v1 需要 MCP、应用及必填上游密钥');
   let parsedMigration:PluginManifest['configMigration'];
   if(configMigration!==undefined){
     const {fromVersion,rename}=object(configMigration,'configMigration',['fromVersion','rename']);

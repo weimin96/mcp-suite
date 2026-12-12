@@ -11,7 +11,13 @@ const none: DefaultLayerManifest = { mode:'none', revision:null, tree:null }
 // The source is fixed when the Runtime starts. A failed control request must
 // never switch the viewer to a local file, nor disclose a product-wide tree
 // to a legacy, unscoped session on a managed Runtime.
-export function createDefaultLayerProvider(control: ControlConfig | null, file: string | undefined): DefaultLayerProvider {
+export function createDefaultLayerProvider(control: ControlConfig | null, file: string | undefined,inline?:string): DefaultLayerProvider {
+  if(inline!==undefined){
+    if(control||file)throw new Error('Inline default layers cannot be combined with legacy configuration')
+    const tree=validateDefaultLayerTree(JSON.parse(inline),'openlayers')
+    const revision=createHash('sha256').update(JSON.stringify(tree)).digest('hex')
+    return {async read(){return {mode:'standalone',revision,tree}}}
+  }
   if (control) {
     const read = createDefaultLayerReader(control, 'openlayers')
     return { async read(id) {

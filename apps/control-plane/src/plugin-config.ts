@@ -249,7 +249,9 @@ export class PluginConfig {
         if(kind==='redis'&&typeof resource.namespace==='string')env.MCP_RESOURCE_REDIS_PREFIX=resource.namespace;
       }
       if (declared?.storage) env.MCP_RESOURCE_DATA_DIR = declared.storage.mountPath;
-      return {env, upstreamToken: tokenField && env[tokenField.key]};
+      const upstreamToken=tokenField&&env[tokenField.key];
+      if(manifest.runtime.kind==='container'&&manifest.runtime.identity==='scoped-v1'&&!/^[a-f0-9]{64}$/.test(upstreamToken??''))throw new Fault(503,'scoped-v1 需要 32 字节十六进制实例密钥');
+      return {env,upstreamToken};
     });
   }
 }

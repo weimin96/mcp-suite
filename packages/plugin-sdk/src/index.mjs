@@ -56,7 +56,7 @@ export async function callPlugin({gateway,pluginId,token,tool,arguments:args={},
   if(!['http:','https:'].includes(origin.protocol)||origin.username||origin.password||origin.pathname!=='/'||origin.search||origin.hash)throw Error('Invalid gateway origin');
   if(!Number.isInteger(timeoutMs)||timeoutMs<100||timeoutMs>60000)throw Error('Invalid timeout');
   const signal=AbortSignal.timeout(timeoutMs);
-  const client=new Client({name:'mcp-suite-plugin-sdk',version:'0.3.0'},{versionNegotiation:{mode:'legacy'}});
+  const client=new Client({name:'mcp-suite-plugin-sdk',version:'0.4.0'},{versionNegotiation:{mode:'legacy'}});
   const transport=new StreamableHTTPClientTransport(new URL('/mcp/'+encodeURIComponent(pluginId),origin),{
     requestInit:{headers:{Authorization:'Bearer '+token}},
     fetch:(input,init)=>fetch(input,{...init,redirect:'error',signal:init?.method==='DELETE'?AbortSignal.timeout(2000):init?.signal?AbortSignal.any([signal,init.signal]):signal})

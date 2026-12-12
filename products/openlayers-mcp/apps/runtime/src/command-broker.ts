@@ -149,6 +149,7 @@ export class MapCommandBroker {
   private readonly managedAccess: ManagedViewerAccess | undefined
   private readonly timeoutMs: number
   private readonly requireViewerTicket: boolean
+  private readonly gatewayScope: ((request:IncomingMessage,sessionId:string)=>boolean)|undefined
   private readonly allowedOrigins: Set<string> | undefined
   private readonly tickets = new Map<string, { sessionId: string; expiresAt: number }>()
   private readonly workspaceSpaceId: string
@@ -163,6 +164,7 @@ export class MapCommandBroker {
     timeoutMs?: number
     requireViewerTicket?: boolean
     allowedOrigins?: string[]
+    gatewayScope?: (request:IncomingMessage,sessionId:string)=>boolean
     defaultSpaceId?: string
   } = {}) {
     this.sessions = new SessionApplication(options.store, (sessionId, via) => {
@@ -176,6 +178,7 @@ export class MapCommandBroker {
     this.managedAccess = options.managedAccess
     this.timeoutMs = options.timeoutMs ?? 10_000
     this.requireViewerTicket = options.requireViewerTicket ?? false
+    this.gatewayScope=options.gatewayScope
     this.allowedOrigins = options.allowedOrigins ? new Set(options.allowedOrigins) : undefined
     this.workspaceSpaceId = options.defaultSpaceId ?? '00000000-0000-4000-8000-000000000000'
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(this.workspaceSpaceId))
@@ -443,7 +446,7 @@ export class MapCommandBroker {
 
   private async isAuthorizedUpgrade(request: IncomingMessage, sessionId: string): Promise<boolean> {
     const origin = request.headers.origin
-    if (this.allowedOrigins && (!origin || !this.allowedOrigins.has(origin))) return false
+    if (this.gatewayScope ? !this.gatewayScope(request,sessionId)||origin!=='http://'+request.headers.host : this.allowedOrigins && (!origin || !this.allowedOrigins.has(origin))) return false
     const ticket = this.viewerTicket(request)
     if (isControlSessionId(sessionId)) return await this.managedAccess?.allows(sessionId, ticket) ?? false
     if (!ticket) return !this.requireViewerTicket

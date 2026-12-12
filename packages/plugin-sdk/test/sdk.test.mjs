@@ -61,3 +61,17 @@ test('SDK standalone deterministic signed release includes only a manifest and r
  assert.throws(()=>createReleasePackage({...manifest,runtime:{...manifest.runtime,image:'example/plugin:latest'}},key),/immutable/);
  assert.throws(()=>createReleasePackage({...manifest,unknownField:true},key));
 });
+
+test('scoped plugin identity separates request and viewer proofs, rejects tampering and expires',async()=>{
+ const {signScopedPluginIdentity,verifyScopedPluginIdentity}=await import('../dist/plugin-identity.js');
+ const secret='ab'.repeat(32),now=1700000000000;
+ const scope={kind:'request',pluginId:'fixture.scope',keyId:'11111111-1111-4111-8111-111111111111',instance:'a'.repeat(64),sessionId:'test-map',appOrigin:'https://fixture.apps.example.test'};
+ const token=signScopedPluginIdentity(secret,scope,now);
+ assert.equal(verifyScopedPluginIdentity(secret,token,'request',now).keyId,scope.keyId);
+ assert.equal(verifyScopedPluginIdentity(secret,token,'viewer',now),undefined);
+ assert.equal(verifyScopedPluginIdentity('cd'.repeat(32),token,'request',now),undefined);
+ assert.equal(verifyScopedPluginIdentity(secret,token,'request',now+60001),undefined);
+ const changed=token.replace(/\.[A-Za-z0-9_-]/,m=>m==='.A'?'.B':'.A');
+ assert.equal(verifyScopedPluginIdentity(secret,changed,'request',now),undefined);
+ assert.throws(()=>signScopedPluginIdentity(secret,{...scope,appOrigin:'https://fixture.example/path'},now));
+});

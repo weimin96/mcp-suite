@@ -11,5 +11,5 @@ export default defineConfig({
   sourcemap: true,
   clean: true,
   dts: false,
-  noExternal: [/^@openlayers-mcp\//],
+  noExternal: [/^@openlayers-mcp\//,'@mcp-suite/control-contracts'],
 })

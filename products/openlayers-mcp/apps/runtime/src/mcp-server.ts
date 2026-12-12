@@ -47,6 +47,7 @@ export function createMapMcpServer(
   sessionId: string,
   viewerOrigin: string,
   grant?: ViewerGrant,
+  nativeViewerUrl?:()=>URL,
 ): McpServer {
   if (!isValidSessionId(sessionId)) throw new TypeError('Invalid map session ID')
   const viewerUrl = new URL('/', viewerOrigin)
@@ -81,8 +82,8 @@ export function createMapMcpServer(
     },
   }, async () => ({
     contents: (() => {
-      const appViewerUrl = new URL(viewerUrl)
-      if (broker.requiresTicket(sessionId)) {
+      const appViewerUrl = nativeViewerUrl?.()??new URL(viewerUrl)
+      if (!nativeViewerUrl&&broker.requiresTicket(sessionId)) {
         appViewerUrl.hash = new URLSearchParams({ ticket: broker.issueViewerTicket(sessionId, undefined, grant) }).toString()
       }
       return [{
@@ -92,7 +93,7 @@ export function createMapMcpServer(
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenLayers Map</title>
 <style>html,body,iframe{width:100%;height:100%;margin:0;border:0;overflow:hidden;background:#f7f8fa}iframe{display:block}</style></head>
-<body><iframe title="OpenLayers GIS Map" referrerpolicy="no-referrer" src="${appViewerUrl.toString()}"></iframe></body>
+<body>${nativeViewerUrl?'<a target="_blank" rel="noopener noreferrer" href="'+appViewerUrl.toString()+'">打开地图</a>':'<iframe title="OpenLayers GIS Map" referrerpolicy="no-referrer" src="'+appViewerUrl.toString()+'"></iframe>'}</body>
 </html>`,
         _meta: {
           ui: {
@@ -116,7 +117,7 @@ export function createMapMcpServer(
     },
   }, async () => ({
     content: [{ type: 'text', text: `OpenLayers map is ready for session "${sessionId}".` }],
-    structuredContent: { sessionId, viewerUrl: viewerUrl.toString() },
+    structuredContent: { sessionId, viewerUrl: (nativeViewerUrl?.()??viewerUrl).toString() },
   }))
 
   for (const name of Object.keys(mapToolSchemas) as MapToolName[]) {

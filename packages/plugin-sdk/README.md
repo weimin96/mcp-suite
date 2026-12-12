@@ -133,3 +133,26 @@ daemon platform before loading the image. No registry pull or installer script
 is used. Successful import registers the release; configuration and enable
 remain explicit. Keep the signed package for backup/reimport, especially before
 pruning unused local images.
+
+### Scoped application identity (0.4.0)
+
+Container manifests may opt into `runtime.identity: "scoped-v1"` with MCP
+and app capabilities and a required secret `MCP_UPSTREAM_TOKEN` (64 lowercase
+hexadecimal characters, unique per registration). The application gateway
+must be configured with an independent application domain. The plugin must
+not accept the shared secret itself as a user credential.
+
+Import `verifyScopedPluginIdentity` and `signScopedPluginIdentity` from
+`@mcp-suite/plugin-sdk/identity`. Verify the incoming Bearer proof with kind
+`request` and the expected plugin ID; use the keyId as the isolation principal
+and the sessionId as the external session selector. Never use the unsigned
+selector or the originating platform API key as a storage identity. For an
+application link sign a separate `viewer` proof preserving pluginId, keyId,
+instance and appOrigin, with the internal sessionId. Return the application
+origin's /__suite__/native/<proof> URL; a product-owned Viewer ticket can be
+provided in its fragment. The exchange is one-use and generation-bound.
+On protected application HTTP/WS requests verify the gateway-generated
+x-mcp-suite-viewer-scope proof (kind viewer-request) as well as any
+product-owned Viewer ticket, and match the principal to the requested session.
+The platform revalidates grants, including active WebSocket connections.
+Cross-plugin service grants are not supported by scoped-v1 in this version.

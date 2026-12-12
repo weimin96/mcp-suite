@@ -30,3 +30,13 @@ RUN npm ci --omit=dev -w @openlayers-mcp/runtime --include-workspace-root=false 
 USER node
 EXPOSE 9110
 CMD ["node","products/openlayers-mcp/apps/runtime/dist/cli.js"]
+
+# Native platform runtime: same business code, isolated identity and data volume.
+FROM runtime AS native
+USER root
+RUN install -d -o node -g node -m 0700 /data
+ENV OPENLAYERS_NATIVE_PLUGIN=1
+USER node
+
+# Default build remains compatible with existing independently deployed products.
+FROM runtime AS standard

@@ -63,7 +63,9 @@ export function mountWorkShare(options: WorkShareOptions) {
   }
 
   async function loadWorks(): Promise<void> {
-    const body = await request(`/api/work/list?sessionId=${encodeURIComponent(options.sessionId)}`)
+    const [body,status] = await Promise.all([request(`/api/work/list?sessionId=${encodeURIComponent(options.sessionId)}`),request('/api/status')])
+    const sharingEnabled=status.sharingEnabled===true
+    $('work-share-heading').textContent=sharingEnabled?'作品与分享':'作品'
     const works = Array.isArray(body.works) ? body.works as WorkDetail[] : []
     if (works.length === 0) {
       list.innerHTML = '<div class="empty-state">暂无作品</div>'
@@ -110,7 +112,8 @@ export function mountWorkShare(options: WorkShareOptions) {
         }).catch(reason => showError(reason instanceof Error ? reason.message : '分享创建失败'))
           .finally(() => { share.disabled = false })
       })
-      controls.append(select, share)
+      controls.append(select)
+      if(sharingEnabled)controls.append(share)
       row.append(heading, controls)
       return row
     }))
