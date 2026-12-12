@@ -72,6 +72,11 @@ export function verifyPackedSDK(out,entries){
     const probe=JSON.parse(run(['test',project]));
     assert.ok(probe.tools.some(t=>t.name==='echo'&&t.inputSchema?.properties?.text?.type==='string'));
     assert.ok(probe.resources.some(r=>r.uri==='ui://example/echo.html'));
+    assert.equal(probe.uiResources.length,1);
+    assert.equal(probe.uiResources[0].uri,'ui://example/echo.html');
+    assert.ok(probe.uiResources[0].bytes>0);
+    assert.match(probe.uiResources[0].sha256,/^[a-f0-9]{64}$/);
+    assert.ok(!JSON.stringify(probe).includes('<script>'));
 
     const pair=generateKeyPairSync('ed25519'),signing=join(temp,'private.pem'),signed=join(temp,'release.mcpplug');
     writeFileSync(signing,pair.privateKey.export({format:'pem',type:'pkcs8'}),{mode:0o600});

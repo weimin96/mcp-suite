@@ -64,15 +64,15 @@ export function renderMonitor(state,detail){
 }
 
 const stages={identity:'身份验证',authorization:'权限检查',discovery:'工具发现',routing:'路由',upstream:'插件响应',artifact:'成果处理',response:'返回结果'};
-const outcomes={ok:'成功',rejected:'已拒绝',upstream_error:'上游失败',tool_error:'工具执行失败',partial:'部分完成',cancelled:'已取消',failed:'失败'};
-const routes={aggregate:'聚合',direct:'直连',artifact:'成果',preview:'预览'};
+const outcomes={ok:'成功',rejected:'已拒绝',upstream_error:'上游失败',tool_error:'工具执行失败',partial:'部分完成',unverified:'结果未判定',cancelled:'已取消',failed:'失败'};
+const routes={aggregate:'聚合',direct:'直连',artifact:'成果',preview:'预览',workspace:'项目协作'};
 const elapsed=value=>Number.isFinite(value)?Number(value.toFixed(2))+' ms':'未记录';
 
 function traceView(trace){
   const row=element('details',{className:'plugin-trace'});
   const title=element('summary');
   const status=text('strong',outcomes[trace.status]??trace.status);
-  if(trace.status!=='ok')status.className='plugin-error';
+  if(trace.status!=='ok'&&trace.status!=='unverified')status.className='plugin-error';
   title.append(status,text('span',trace.method),text('span',elapsed(trace.durationMs)),text('time',new Date(trace.startedAt).toLocaleString()));
   row.append(title,text('p',(routes[trace.route]??trace.route)+' · HTTP '+trace.httpStatus),text('code',trace.traceId));
   const timing=element('dl',{className:'trace-timing'});

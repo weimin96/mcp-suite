@@ -105,8 +105,9 @@ npx --no-install mcp-plugin dev ../demo
   names/types, image pinning) without configuration values. It never launches code.
 - `test` runs a **trusted local JS project** on a temporary loopback port, verifies
   HTTP health and a real authenticated MCP handshake, and reads paginated tools
-  and resource contracts, including MCP App links. It does not call tools or
-  replay inputs. Its JSON output is a contract snapshot, not approval to upgrade.
+  and resource contracts. It checks required tool names and reads declared MCP
+  App resources, reporting only URI, byte count and SHA-256 for the UI payload.
+  It never evaluates App scripts, calls tools or replays inputs. Its JSON output is a contract snapshot, not approval to upgrade.
   Use `dev` for interactive development. Native/WASI/scoped plugins instead use
   isolated containers and the native acceptance fixture below.
 - The scaffold accepts `js`, `binary` and `wasm` as an optional last argument.

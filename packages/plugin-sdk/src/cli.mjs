@@ -44,10 +44,10 @@ async function main([command,path,...args]){
   switch(command){
     case 'validate':return manifest;
     case 'inspect': {
-      const {id,name,version,capabilities,runtime,permissions,resources,dataSchema}=manifest;
+      const {id,name,version,capabilities,runtime,permissions,resources,dataSchema,readiness}=manifest;
       return {id,name,version,capabilities,engine:runtime.engine??runtime.kind,
         immutableImage:runtime.kind==='container'?isImmutablePluginImage(runtime.image):undefined,
-        network:permissions?.network,targets:permissions?.calls??[],resources,dataSchema,
+        network:permissions?.network,targets:permissions?.calls??[],resources,dataSchema,readiness,
         config:(manifest.config??[]).map(({key,type,required})=>({key,type,required:!!required}))};
     }
     case 'test':

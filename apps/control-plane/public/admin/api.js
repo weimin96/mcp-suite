@@ -32,8 +32,11 @@ function listOf(data){
 }
 
 export function pluginClient(send,session){
-  const request=(path,method='GET',body,signal,headers)=>
-    send(path,method,body,signal?AbortSignal.any([session,signal]):session,headers);
+  const request=async(path,method='GET',body,signal,headers)=>{
+    session.throwIfAborted();
+    signal?.throwIfAborted();
+    return send(path,method,body,signal?AbortSignal.any([session,signal]):session,headers);
+  };
   const get=(url,signal)=>request(url,'GET',undefined,signal);
   return {
     async list(signal){
@@ -69,10 +72,11 @@ export function pluginClient(send,session){
     archive:(id,body)=>request(resources+'/'+encode(id)+'/archive-receipt','POST',body),
     plugin(record,signal){
       const id=record.manifest.id,base=registry+'/'+encode(id);
-      const tag=managementTag(record);
+      const snapshot={owner:record.owner,configRevision:record.configRevision};
+      const tag=managementTag(snapshot);
       const read=(uri,cancel)=>get(uri,cancel?AbortSignal.any([signal,cancel]):signal);
       const detail=(suffix,cancel)=>read(base+suffix,cancel);
-      const checked=(suffix,cancel)=>detail(suffix,cancel).then(data=>checkSnapshot(record,data));
+      const checked=(suffix,cancel)=>detail(suffix,cancel).then(data=>checkSnapshot(snapshot,data));
       const mutate=(url,method,body,target)=>{
         signal.throwIfAborted();
         const headers={'If-Match':tag};
@@ -91,7 +95,7 @@ export function pluginClient(send,session){
         overview:cancel=>checked('/releases/overview',cancel),
         operation:cancel=>detail('/releases/upgrade',cancel),
         plan:(version,cancel)=>checked('/releases/'+encode(version)+'/upgrade-plan',cancel),
-        shadow:version=>write('/releases/'+encode(version)+'/shadow','POST').then(data=>checkSnapshot(record,data)),
+        shadow:version=>write('/releases/'+encode(version)+'/shadow','POST').then(data=>checkSnapshot(snapshot,data)),
         switchVersion:(version,automatic)=>automatic?
           write('/releases/upgrade','POST',{version,confirmBackwardCompatible:true}):
           write('/releases/activate','POST',{version}),

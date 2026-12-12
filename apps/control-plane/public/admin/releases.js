@@ -13,7 +13,7 @@ const resultNames={
 const schemaNames={legacy:'未声明',compatible:'兼容',migration_required:'需要迁移',unknown:'缺少合同'};
 const changeNames={added:'新增',removed:'移除',changed:'变更',renamed:'重命名'};
 const probeNames={health:'健康检查',initialize:'MCP 初始化','notifications/initialized':'初始化确认',
-  'tools/list':'工具发现','resources/list':'资源发现','resources/read':'界面读取',
+  'tools/list':'工具发现','prompts/list':'提示词发现','resources/list':'资源发现','resources/read':'界面读取',
   app:'应用检查','scoped-v2':'独立身份',selfTest:'只读自检'};
 const diffNames={added:'新增工具',removed:'移除工具',changed:'合同变化',incompatible:'不兼容'};
 
@@ -23,9 +23,9 @@ function renderProof(root,proof){
     const item=proof[key];
     if(!item)continue;
     const group=element('details');
-    group.append(text('summary',label+' · '+item.tools+' 个工具 · '+item.resources+' 个资源'));
+    group.append(text('summary',label+(item.version?' '+item.version:'')+' · '+item.tools+' 个工具 · '+item.resources+' 个资源'));
     const checks=(item.checks??[]).map(check=>probeNames[check]??check);
-    group.append(text('p',[item.protocol,item.uiResources!=null?item.uiResources+' 个界面资源':null,...checks].filter(Boolean).join(' · ')));
+    group.append(text('p',[item.protocol,item.runtimeRevision!=null?'代际 '+item.runtimeRevision:null,item.uiResources!=null?item.uiResources+' 个界面资源':null,...checks].filter(Boolean).join(' · ')));
     root.append(group);
   }
   if(proof.toolDiff){

@@ -1,5 +1,5 @@
 import {spawn} from 'node:child_process';
-import {randomBytes} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {once} from 'node:events';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
@@ -32,8 +32,8 @@ async function discover(read,label){
     items.push(...result[label]);
     if(items.length>2048)throw Error('Too many '+label);
     cursor=result.nextCursor;
-    if(!cursor)return items;
-    if(seen.has(cursor))throw Error('Repeated '+label+' cursor');
+    if(cursor===undefined)return items;
+    if(typeof cursor!=='string'||!cursor||cursor.length>2048||seen.has(cursor))throw Error('Invalid or repeated '+label+' cursor');
     seen.add(cursor);
   }
   throw Error('Too many '+label+' pages');
@@ -80,17 +80,35 @@ export async function probeProject(dir,manifest){
     const tools=capabilities?.tools?await discover(p=>client.listTools(p,options),'tools'):[];
     const resources=capabilities?.resources?await discover(p=>client.listResources(p,options),'resources'):[];
     if(manifest.capabilities.includes('mcp')&&!tools.length)throw Error('No MCP tools discovered');
-    const names=new Set();
+    const names=new Set(),ui=new Set(manifest.readiness?.uiResources??[]);
+    for(const {uri} of resources)if(uri.startsWith('ui://'))ui.add(uri);
     for(const tool of tools){
       if(names.has(tool.name)||tool.inputSchema?.type!=='object')throw Error('Invalid or duplicate tool contract: '+tool.name);
       names.add(tool.name);
-      const uri=tool._meta?.ui?.resourceUri;
-      if(uri&&!resources.some(r=>r.uri===uri&&r.mimeType===RESOURCE_MIME_TYPE))throw Error('Missing declared MCP App resource: '+uri);
+      const uri=tool._meta?.ui?.resourceUri??tool._meta?.['ui/resourceUri'];
+      if(uri!==undefined)ui.add(uri);
+    }
+    for(const name of manifest.readiness?.requiredTools??[])if(!names.has(name))throw Error('Missing required tool: '+name);
+    if(ui.size>64)throw Error('Too many MCP App resources');
+    const uiResources=[];
+    let totalBytes=0;
+    for(const uri of ui){
+      if(typeof uri!=='string'||!uri.startsWith('ui://')||!capabilities?.resources)throw Error('Invalid MCP App resource declaration');
+      const {contents}=await client.readResource({uri},options);
+      const item=contents.length===1?contents[0]:undefined;
+      if(item?.uri!==uri||item.mimeType!==RESOURCE_MIME_TYPE||typeof item.text===typeof item.blob)
+        throw Error('Invalid MCP App resource: '+uri);
+      // Inspect content only. No app scripts, upstream credentials or user
+      // arguments are replayed, and generated HTML is never printed.
+      const bytes=typeof item.text==='string'?Buffer.from(item.text):Buffer.from(item.blob,'base64');
+      totalBytes+=bytes.length;
+      if(!bytes.length||totalBytes>8*1024*1024)throw Error('Empty or oversized MCP App resources');
+      uiResources.push({uri,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});
     }
     return {
       id:manifest.id,version:manifest.version,server:client.getServerVersion(),health:health.status,
       tools:tools.map(({name,inputSchema,outputSchema})=>({name,inputSchema,outputSchema})),
-      resources:resources.map(({uri,mimeType})=>({uri,mimeType})),
+      uiResources,resources:resources.map(({uri,mimeType})=>({uri,mimeType})),
     };
   }finally{
     try{await client.close();}

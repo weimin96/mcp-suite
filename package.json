@@ -14,6 +14,7 @@
     "build:all": "npm run build:control-plane && npm run build:control-client && npm run build:plugin-sdk && npm run build -w @mcp-suite/sqlite-file-backup",
     "build:contracts": "npm run build:control-contracts && npm run build:share-contracts && npm run build:plugin-sdk",
     "test:all": "npm run build:contracts && npm run test:share-contracts && npm run test:control-plane:prepared && npm run build -w @mcp-suite/control-client && npm run test -w @mcp-suite/control-client && npm run test:plugin-sdk && npm run test:root",
+    "test:admin:browser": "npm run build:control-plane && npm run build:plugin-sdk && node scripts/smoke-plugin-admin-flow.mjs",
     "test:root": "node --import tsx --test test/*.test.ts",
     "typecheck:all": "npm run build:contracts && npm run typecheck -w @mcp-suite/share-contracts && npm run typecheck:control-plane && npm run typecheck:control-client && npm run typecheck:plugin-sdk",
     "build:control-client": "npm run build:control-contracts && npm run build -w @mcp-suite/control-client",
