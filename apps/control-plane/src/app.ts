@@ -5,6 +5,7 @@ import {validateSharePublicBase} from '@mcp-suite/share-contracts';
 import {Fault} from './model.js';
 import {applicationGateway} from './plugin-application-gateway.js';
 import {mountPluginGateway} from './plugin-gateway.js';
+import {mountWorkspace} from './workspace-routes.js';
 import {PluginRuntimeController} from './plugin-runtime.js';
 import {mountPlugins} from './plugin-routes.js';
 import {mountPluginResources} from './plugin-resource-routes.js';
@@ -45,7 +46,8 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   mountPlugins(app,store,controller,license);
   mountPluginResources(app,store,controller);
   mountPluginReleases(app,store,controller);
-  mountPluginGateway(app,store,controller,secrets,license,appGateway);
+  const gateway=mountPluginGateway(app,store,controller,secrets,license,appGateway);
+  mountWorkspace(app,{store,gateway,license},secrets.admin);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountLegacyControl(app,store,adapters,secrets.sharePublicBase,license);
   const pub=fileURLToPath(new URL('../public/',import.meta.url));
