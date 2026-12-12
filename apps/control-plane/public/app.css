@@ -54,3 +54,5 @@
 @media(max-width:650px){.plugin-market-row{align-items:flex-start;flex-wrap:wrap}.plugin-market-actions{width:100%}}
 
 .plugin-app-approval:not([hidden]){padding:.6rem;border:1px solid #cdd2d9;margin:.5rem 0;border-radius:.35rem}.plugin-app-approval pre{max-height:12rem;overflow:auto}
+
+.plugin-release-row>span,.plugin-release-row>small{min-width:0;overflow-wrap:anywhere}

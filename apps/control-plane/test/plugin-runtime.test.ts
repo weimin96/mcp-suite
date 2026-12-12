@@ -357,3 +357,28 @@ test('health recovery continues after the immediate retry budget is exhausted', 
   assert.ok(hits>=4);
   assert.equal((await controller.resolve('retry.fixture')).mcpUrl,url+'/mcp');
 });
+
+test('durable runtime history fences obsolete generations and is never sufficient for routing',async t=>{
+ const store=await temporaryStore(t);
+ const url=await listening(t,createServer((_req,res)=>res.end('ok')));
+ const id='history.fixture';
+ store.registerPlugin(validatePluginManifest({schemaVersion:1,id,version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:url+'/mcp',healthUrl:url+'/health'}}));
+ const controller=new PluginRuntimeController(store,{pollMs:20});
+ controller.start();controller.setDesiredState(id,'enabled');await controller.waitForState(id,'ready');
+ const previous=store.getPluginRuntime(id);
+ const history=store.pluginRuntimeHistory(id,Number.MAX_SAFE_INTEGER,20);
+ assert.equal(history.observation?.phase,'ready');
+ assert.ok(history.events.some(e=>e.event==='intent_changed'));
+ assert.ok(history.events.some(e=>e.event==='runtime_ready'));
+ await controller.close();
+ const replacement=new PluginRuntimeController(store);
+ await assert.rejects(replacement.resolve(id),{status:503});
+ replacement.start();t.after(()=>replacement.close());
+ await replacement.waitForState(id,'ready');
+ replacement.setDesiredState(id,'disabled');
+ assert.equal(store.notePluginObservation(id,previous.owner,previous.revision,'ready',0),false);
+ assert.equal(store.pluginRuntimeHistory(id,Number.MAX_SAFE_INTEGER,20).observation?.phase,'stopped');
+ replacement.unregister(id);
+ assert.equal(store.pluginRuntimeHistory(id,Number.MAX_SAFE_INTEGER,20).observation,null);
+ assert.equal(store.pluginRuntimeHistory(id,Number.MAX_SAFE_INTEGER,1).events[0]?.event,'unregistered');
+});

@@ -100,7 +100,7 @@ function assertPptx(buffer, fixture) {
   }
 }
 
-async function generatePptx(url, token, label, signal, productOrigin) {
+async function generatePptx(url, token, label, signal, productOrigin,artifactGateway) {
   const client = new Client({name: 'ppt-smoke', version: '1.0.0'}, {versionNegotiation: {mode: 'legacy'}});
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     requestInit: {headers: authorization(token)},
@@ -148,6 +148,16 @@ async function generatePptx(url, token, label, signal, productOrigin) {
     assert.equal(buffer.length, artifact.sizeBytes);
     assertPptx(buffer, fixture);
 
+    if(artifactGateway){
+      const path=artifactGateway+'/'+artifact.artifactId+'.pptx';
+      const response=await fetchWithTimeout(signal,path,{headers:{...authorization(token),'x-mcp-artifact-key':artifact.artifactKey}});
+      assert.equal(response.status,200,'平台制品网关下载失败');
+      assert.equal(response.headers.get('content-type'),mime);
+      assert.ok(buffer.equals(Buffer.from(await response.arrayBuffer())),'平台 HTTP 取件字节与 MCP 不一致');
+      const denied=await fetchWithTimeout(signal,path,{headers:{...authorization(token),'x-mcp-artifact-key':secret()}});
+      assert.equal(denied.status,404);await denied.body?.cancel();
+      console.log('PASS 平台制品网关、双重授权与字节一致性');
+    }
     if (productOrigin) {
       const path = productOrigin + artifact.downloadPath;
       const missingKey = await fetchWithTimeout(signal, path, {headers: authorization(token)});
@@ -161,6 +171,7 @@ async function generatePptx(url, token, label, signal, productOrigin) {
       assert.ok(buffer.equals(Buffer.from(await response.arrayBuffer())), 'HTTP 下载与 MCP 取件字节不一致');
     }
   } finally {
+    await transport.terminateSession().catch(()=>{});
     await client.close();
   }
 }
@@ -227,7 +238,7 @@ async function run(args) {
     await setPluginState(admin, id, 'enabled');
     await waitForPlugin(admin, id);
     await expectDenied(gateway, upstreamToken, 401, abort.signal);
-    await generatePptx(gateway, issuedKey, '控制面网关', abort.signal);
+    await generatePptx(gateway, issuedKey, '控制面网关', abort.signal,undefined,origin+'/api/plugins/'+id+'/artifacts');
     await admin(`/api/admin/plugin-keys/${issued.record.id}`, 'DELETE');
     await expectDenied(gateway, issuedKey, 401, abort.signal);
     console.log('PASS 控制面注册、启用、授权和 MCP 生成取件，XML 验证两页内容、比例和主题，未启用或撤权均拒绝访问');

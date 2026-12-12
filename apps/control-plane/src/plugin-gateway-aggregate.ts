@@ -2,7 +2,7 @@ import type {Request, Response} from 'express';
 import {Fault} from './model.js';
 import {
   discard, MAX_RESPONSE_BYTES, mediaType, PluginUnavailable, sameTarget, upstreamRequest, upstreamSession,
-  type Channel, type GatewaySessions, type Target,
+  type Channel, type GatewaySessions, type Target, type UpstreamBudget,
 } from './plugin-gateway-transport.js';
 
 // Streamable HTTP versions supported by the P0 JSON tools gateway.
@@ -110,7 +110,7 @@ export async function confirmsInitialization(response: globalThis.Response, requ
 
 export async function aggregateMcp(
   req: Request, res: Response, session: Session, sessions: GatewaySessions,
-  targetOf: TargetOf, candidates: () => Promise<string[]>, signal: AbortSignal,
+  targetOf: TargetOf, candidates: () => Promise<string[]>, signal: AbortSignal,budget:UpstreamBudget,
 ) {
   const request = object(req.body);
   if (!request || request.jsonrpc !== '2.0' || typeof request.method !== 'string' ||
@@ -122,7 +122,9 @@ export async function aggregateMcp(
   const result = (value: unknown) => res.json({jsonrpc: '2.0', id, result: value});
   const error = (code: number, message: string) => res.json({jsonrpc: '2.0', id, error: {code, message}});
 
-  async function post(target: Target, channel: Channel, body: Rpc) {
+  async function post(pluginId:string,target: Target, channel: Channel, body: Rpc) {
+    const release=budget.acquire(pluginId);
+    try{
     const response = await upstreamRequest(target, 'POST',
       AbortSignal.any([signal, AbortSignal.timeout(UPSTREAM_TIMEOUT)]), {
         body: {jsonrpc: '2.0', ...body}, upstreamId: channel.upstreamId, protocol: channel.protocol,
@@ -142,17 +144,20 @@ export async function aggregateMcp(
     } finally {
       discard(response);
     }
+    }finally{release();}
   }
 
-  async function channelFor(pluginId: string) {
+  async function channelFor(pluginId: string,refresh=false) {
     const target = await targetOf(pluginId);
     const existing = session.channels.get(pluginId);
     if (existing) {
-      sameTarget(existing, target);
-      return existing;
+      if(existing.target.identity===target.identity)return existing;
+      if(!refresh)sameTarget(existing,target);
+      session.channels.delete(pluginId);
+      session.discovery?.delete(pluginId);
     }
     const channel: Channel = {target: {url: target.url, identity: target.identity}};
-    const reply = await post(target, channel, {id: 1, method: 'initialize', params: {
+    const reply = await post(pluginId,target, channel, {id: 1, method: 'initialize', params: {
       protocolVersion: session.protocol, capabilities: session.uiCapability?{extensions:{[APP_EXTENSION]:session.uiCapability}}:{}, clientInfo: {name: 'mcp-suite-gateway', version: '1.0.0'},
     }});
     const version = object(reply?.result)?.protocolVersion;
@@ -163,7 +168,7 @@ export async function aggregateMcp(
     sameTarget(channel, admitted);
     sessions.bind(session, pluginId, channel);
     try {
-      await post(admitted, channel, {method: 'notifications/initialized'});
+      await post(pluginId,admitted, channel, {method: 'notifications/initialized'});
     } catch (failure) {
       session.channels.delete(pluginId);
       throw failure;
@@ -172,11 +177,12 @@ export async function aggregateMcp(
   }
 
   const rpc = async (pluginId: string, method: string, params: Rpc = {}) => {
-    const channel = await channelFor(pluginId);
+    const channel = await channelFor(pluginId,method==='tools/list');
     const target = await targetOf(pluginId);
     sameTarget(channel, target);
-    const response = await post(target, channel, {id: 2, method, params});
+    const response = await post(pluginId,target, channel, {id: 2, method, params});
     if (!response) throw new Fault(502, '上游 MCP 缺少工具响应');
+    sameTarget(channel,await targetOf(pluginId));
     return response;
   };
 
@@ -209,53 +215,92 @@ export async function aggregateMcp(
   try {
     if (method === 'tools/list'||method==='resources/list') {
       if (params?.cursor !== undefined) return error(-32602, '聚合工具列表不接受游标');
-      const tools: Rpc[] = [];
-      const names = new Set<string>();
-      let toolBytes = 0;
+      const tools:Rpc[]=[];
+      const names=new Set<string>();
+      let toolBytes=0;
       const uiResources=new Map<string,{pluginId:string;uri:string;name:string}>();
-      for (const pluginId of await candidates()) {
-        let cursor: string | undefined;
-        for (let page = 0; page < MAX_PAGES; page++) {
-          let reply: Rpc;
-          try { reply = await rpc(pluginId, 'tools/list', cursor ? {cursor} : {}); } catch (failure) {
-            if (page === 0 && failure instanceof PluginUnavailable) break;
-            throw failure;
+      const ids=await candidates();
+      const eligible=new Set(ids);
+      const cache=session.discovery??=new Map();
+      for(const id of cache.keys())if(!eligible.has(id))cache.delete(id);
+      const lists=new Map<string,{tools:Rpc[];identity:string}>();
+      const failures:{pluginId:string;reason:string}[]=[];
+      let next=0,discoveredBytes=0,discoveredCount=0;
+      async function discover(pluginId:string){
+        const target=await targetOf(pluginId);
+        const hit=cache.get(pluginId);
+        if(hit&&hit.identity===target.identity&&hit.expiresAt>Date.now())return {tools:hit.tools,identity:target.identity};
+        cache.delete(pluginId);
+        const finish=budget.discovery(target.identity);
+        try{
+        const list:Rpc[]=[];let cursor:string|undefined,bytes=0;
+        for(let page=0;page<MAX_PAGES;page++){
+          const reply=await rpc(pluginId,'tools/list',cursor?{cursor}:{});
+          const payload=object(reply.result);
+          if(!Array.isArray(payload?.tools))throw new Fault(502,'上游工具列表无效');
+          for(const entry of payload.tools){
+            const tool=object(entry);
+            if(!tool||typeof tool.name!=='string'||!TOOL_NAME.test(pluginId+'--'+tool.name)||!object(tool.inputSchema))throw new Fault(502,'上游工具名称或定义不兼容');
+            list.push(tool);bytes+=Buffer.byteLength(JSON.stringify(tool))+1;
+            if(list.length>MAX_TOOLS||bytes>MAX_RESPONSE_BYTES)throw new Fault(502,'单插件工具列表超过上限');
           }
-          const list = object(reply.result);
-          if (!Array.isArray(list?.tools)) throw new Fault(502, '上游工具列表无效');
-          for (const entry of list.tools) {
-            const tool = object(entry);
-            const name = typeof tool?.name === 'string' ? pluginId + '--' + tool.name : '';
-            if (!tool || !tool.name || !TOOL_NAME.test(name) || names.has(name) || !object(tool.inputSchema)) {
-              throw new Fault(502, '上游工具名称或定义不兼容');
-            }
-            if (tools.length >= MAX_TOOLS) throw new Fault(502, '聚合工具列表超过上限');
-            const namespaced:Rpc = {...tool, name};
-            const meta=object(tool._meta),ui=object(meta?.ui);
-            const uri=ui?.resourceUri??meta?.['ui/resourceUri'];
-            if(uri!==undefined){
-              if(!uiUri(uri))throw new Fault(502,'上游 MCP Apps 资源 URI 无效');
-              // A session-local mapping is both collision-free and capability-scoped.
-              const mapped='ui://mcp-suite/'+pluginId+'/'+Buffer.from(uri).toString('base64url');
-              uiResources.set(mapped,{pluginId,uri,name:String(tool.title??tool.name)});
-              namespaced._meta={...meta,ui:{...ui,resourceUri:mapped},'ui/resourceUri':mapped};
-            }
-            toolBytes += Buffer.byteLength(JSON.stringify(namespaced)) + 1;
-            if (toolBytes > MAX_RESPONSE_BYTES) throw new Fault(502, '聚合工具列表过大');
-            names.add(name);
-            tools.push(namespaced);
+          if(payload.nextCursor===undefined)break;
+          if(typeof payload.nextCursor!=='string'||!payload.nextCursor||payload.nextCursor===cursor||payload.nextCursor.length>2048||page===MAX_PAGES-1)throw new Fault(502,'上游工具列表分页无效或超过上限');
+          cursor=payload.nextCursor;
+        }
+        if((await targetOf(pluginId)).identity!==target.identity)throw new Fault(503,'插件运行状态已变更');
+        // Small session-local cache, never shared across authorization scopes.
+        const used=[...cache.values()].reduce((n,v)=>n+v.bytes,0);
+        if(used+bytes<=256*1024)cache.set(pluginId,{identity:target.identity,expiresAt:Date.now()+5000,tools:list,bytes});
+        finish(true);return {tools:list,identity:target.identity};
+        }catch(error){finish(false);throw error;}
+      }
+      const worker=async()=>{
+        while(next<ids.length){
+          const pluginId=ids[next++]!;
+          try{
+            const list=await discover(pluginId);
+            discoveredCount+=list.tools.length;
+            discoveredBytes+=Buffer.byteLength(JSON.stringify(list.tools));
+            if(discoveredCount>MAX_TOOLS||discoveredBytes>MAX_RESPONSE_BYTES)throw new Fault(413,'聚合工具列表超过上限');
+            lists.set(pluginId,list);
+          }catch(failure){
+            if(!(failure instanceof Fault)||![429,502,503,504].includes(failure.status))throw failure;
+            failures.push({pluginId,reason:failure instanceof PluginUnavailable?'未就绪':failure.message==='插件工具发现暂时熔断'?'熔断冷却':'发现失败'});
+            cache.delete(pluginId);
           }
-          if (list.nextCursor === undefined) break;
-          if (typeof list.nextCursor !== 'string' || !list.nextCursor || list.nextCursor === cursor ||
-              list.nextCursor.length > 2048 || page === MAX_PAGES - 1) {
-            throw new Fault(502, '上游工具列表分页无效或超过上限');
+        }
+      };
+      const outcomes=await Promise.allSettled(Array.from({length:Math.min(4,ids.length)},worker));
+      const rejected=outcomes.find(o=>o.status==='rejected');
+      if(rejected?.status==='rejected')throw rejected.reason;
+      if(ids.length&&!lists.size&&failures.some(f=>f.reason!=='未就绪'))throw new Fault(502,'全部插件工具发现失败');
+      // Keep deterministic ordering independent of upstream completion order.
+      for(const pluginId of ids){
+        const list=lists.get(pluginId);if(!list)continue;
+        // Revalidate permission/state even when reading cached metadata.
+        const target=await targetOf(pluginId);
+        if(list.identity!==target.identity)throw new Fault(503,'插件运行状态已变更');
+        for(const tool of list.tools){
+          const name=pluginId+'--'+tool.name;
+          if(names.has(name))throw new Fault(502,'上游工具名称重复');
+          const namespaced:Rpc={...tool,name};
+          const meta=object(tool._meta),ui=object(meta?.ui),uri=ui?.resourceUri??meta?.['ui/resourceUri'];
+          if(uri!==undefined){
+            if(!uiUri(uri))throw new Fault(502,'上游 MCP Apps 资源 URI 无效');
+            const mapped='ui://mcp-suite/'+pluginId+'/'+Buffer.from(uri).toString('base64url');
+            uiResources.set(mapped,{pluginId,uri,name:String(tool.title??tool.name)});
+            namespaced._meta={...meta,ui:{...ui,resourceUri:mapped},'ui/resourceUri':mapped};
           }
-          cursor = list.nextCursor;
+          toolBytes+=Buffer.byteLength(JSON.stringify(namespaced))+1;
+          if(toolBytes>MAX_RESPONSE_BYTES)throw new Fault(502,'聚合工具列表过大');
+          names.add(name);tools.push(namespaced);
         }
       }
+      const diagnostic=failures.length?{_meta:{'mcp-suite/discoveryFailures':failures.sort((a,b)=>a.pluginId.localeCompare(b.pluginId))}}:{};
       session.uiResources=uiResources;
-      if(method==='resources/list')return result({resources:[...uiResources].map(([uri,v])=>({uri,name:v.name,mimeType:APP_MIME}))});
-      return result({tools});
+      if(method==='resources/list')return result({resources:[...uiResources].map(([uri,v])=>({uri,name:v.name,mimeType:APP_MIME})),...diagnostic});
+      return result({tools,...diagnostic});
     }
     if(method==='resources/read'){
       const uri=params?.uri;

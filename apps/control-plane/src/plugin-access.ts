@@ -88,7 +88,7 @@ export function revokePluginKey(store: PluginAccessStore, id: unknown) {
 }
 
 export type GatewayCredential =
-  | {kind: 'plugin'; id: string; hash: string; grants: ReadonlySet<string>; sourceId?:string}
+  | {kind: 'plugin'; id: string; hash: string; grants: ReadonlySet<string>; sourceId?:string;tools?:ReadonlySet<string>}
   | {kind: 'legacy'; id: string; raw: string};
 
 export function gatewayCredential(store: PluginAccessStore, header: string | undefined): GatewayCredential {

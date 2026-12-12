@@ -91,6 +91,10 @@ test('resource API binds one account to one registration, rotates only its secre
   assert.equal((await req(resource+'/postgres','PUT',body)).status,409);
   store.setPluginDesiredState('resource.alpha','disabled');
   controller.unregister('resource.alpha');
+  const retained=await (await req('plugin-resources?state=retained')).json();
+  assert.equal(retained.resources[0].resourceId,first.resourceId);
+  assert.equal(retained.resources[0].state,'retained');
+  assert.doesNotMatch(JSON.stringify(retained),/first-secret|rotated-secret|dedicated@/);
   store.registerPlugin(validatePluginManifest({schemaVersion:1,id:'resource.alpha',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:'fixture/plugin:1',port:8080},resources:{services:['postgres']}}));
   assert.throws(()=>controller.config.runtime('resource.alpha'),{status:503});
   assert.equal((await req(resource+'/postgres','PUT',body)).status,409);

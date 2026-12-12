@@ -32,6 +32,7 @@ type Session = {
   uiCapability?: Record<string,unknown>;
   uiResources?:Map<string,{pluginId:string;uri:string;name:string}>;
   ready?: boolean;
+  discovery?:Map<string,{identity:string;expiresAt:number;tools:Record<string,unknown>[];bytes:number}>;
 };
 
 export class GatewaySessions {
@@ -128,6 +129,36 @@ export function upstreamSession(response: globalThis.Response) {
   return id;
 }
 
+// Bound independently of gateway sessions, by registered plugin ID.
+// Read-only discovery gets a bounded failure circuit; tool calls are never replayed.
+export class UpstreamBudget {
+  private readonly active=new Map<string,number>();
+  private readonly circuits=new Map<string,{failures:number;until:number;probe:boolean}>();
+  acquire(pluginId:string){
+    const count=this.active.get(pluginId)??0;
+    if(count>=16)throw new Fault(429,'插件并发请求已达上限');
+    this.active.set(pluginId,count+1);
+    let released=false;
+    return ()=>{if(released)return;released=true;const left=(this.active.get(pluginId)??1)-1;if(left)this.active.set(pluginId,left);else this.active.delete(pluginId);};
+  }
+  discovery(identity:string,now=Date.now()){
+    const existing=this.circuits.get(identity);
+    if(existing&&existing.failures>=2&&(existing.until>now||existing.probe))throw new Fault(503,'插件工具发现暂时熔断');
+    if(existing&&existing.failures>=2)existing.probe=true;
+    let finished=false;
+    return (success:boolean,failedAt=Date.now())=>{
+      if(finished)return;finished=true;
+      if(success){this.circuits.delete(identity);return;}
+      if(this.circuits.size>=1024&&!this.circuits.has(identity)){
+        for(const [key,value] of this.circuits)if(!value.probe&&value.until<=failedAt)this.circuits.delete(key);
+        if(this.circuits.size>=1024)return;
+      }
+      const old=this.circuits.get(identity);
+      const count=old?.failures===1&&old.until<=failedAt?1:Math.min(2,(old?.failures??0)+1);
+      this.circuits.set(identity,{failures:count,until:failedAt+(count>=2?15_000:30_000),probe:false});
+    };
+  }
+}
 export function upstreamRequest(
   target: Target, method: string, signal: AbortSignal,
   {accept, body, upstreamId, protocol, cesiumSession}: {accept?: string; body?: unknown; upstreamId?: string; protocol?: string; cesiumSession?: string} = {},

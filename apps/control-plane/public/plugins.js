@@ -200,6 +200,7 @@ export function pluginAdmin(root,text){
     void loadReleases(state,detail,record);
     renderCallGrants(state,detail,record);
     if(record.manifest.runtime.kind==='container')renderMonitor(state,detail);
+    renderRuntimeHistory(state,detail);
     if(record.manifest.resources?.services?.length||record.manifest.resources?.storage)void loadResources(state,detail,record);
     packageForm.onsubmit=event=>{
       event.preventDefault();
@@ -370,6 +371,10 @@ export function pluginAdmin(root,text){
     const statusNode=status(),list=element('div'),issued=element('div');
     const select=element('select',{ariaLabel:'调用目标'});
     for(const target of targets)select.append(element('option',{value:target,textContent:target}));
+    const toolInput=element('input',{placeholder:'工具名称，逗号分隔；留空为全部',ariaLabel:'工具范围'});
+    const ttl=element('select',{ariaLabel:'授权有效期'});
+    for(const [value,label] of [[3600,'1 小时'],[86400,'24 小时'],[604800,'7 天'],[2592000,'30 天']])ttl.append(element('option',{value:String(value),textContent:label}));
+    ttl.value='86400';
     const active=()=>current===state&&state.detail===detail;
     let keyInput;
     const hide=()=>{if(keyInput)keyInput.value='';keyInput=undefined;issued.replaceChildren();};
@@ -377,7 +382,7 @@ export function pluginAdmin(root,text){
       try{
         const grants=await state.request('/api/admin/plugin-call-grants');
         if(!active())return;
-        const rows=grants.filter(g=>g.sourceId===detail.id&&g.revokedAt===null);
+        const rows=grants.filter(g=>g.sourceId===detail.id&&g.revokedAt===null&&(!g.expiresAt||Date.parse(g.expiresAt)>Date.now()));
         list.replaceChildren(...rows.map(g=>{
           const row=element('div',{className:'plugin-release-row'}),output=status();
           const revoke=button('撤销',event=>void run(state,event.currentTarget,output,async()=>{
@@ -385,7 +390,7 @@ export function pluginAdmin(root,text){
             await state.request('/api/admin/plugin-call-grants/'+g.id,'DELETE');
             hide();if(active())await load();
           }));
-          const facts=element('div');facts.append(text('strong',g.targetId),text('small',g.keyHint),output);
+          const facts=element('div');facts.append(text('strong',g.targetId),text('small',g.keyHint),text('small',(g.tools?.join('、')??'全部工具')+' · '+(g.expiresAt?new Date(g.expiresAt).toLocaleString():'旧版长期授权')),output);
           row.append(facts,revoke);return row;
         }));
         if(!rows.length)list.append(text('p','暂无调用授权'));
@@ -394,17 +399,46 @@ export function pluginAdmin(root,text){
     const issue=button('创建授权',event=>void run(state,event.currentTarget,statusNode,async()=>{
       hide();
       const targetId=select.value;
-      const result=await state.request('/api/admin/plugin-call-grants','POST',{sourceId:detail.id,targetId});
+      const tools=toolInput.value.split(',').map(v=>v.trim()).filter(Boolean);
+      const result=await state.request('/api/admin/plugin-call-grants','POST',{sourceId:detail.id,targetId,ttlSeconds:Number(ttl.value),...(tools.length?{tools}:{})});
       if(!active())return;
       keyInput=element('input',{type:'password',value:result.key,readOnly:true,autocomplete:'off',ariaLabel:'调用密钥'});
       const copy=button('复制密钥',async()=>{try{await navigator.clipboard.writeText(keyInput.value);message(statusNode,'已复制');}catch{keyInput.type='text';keyInput.focus();keyInput.select();}});
       issued.replaceChildren(text('p','调用密钥（仅显示一次）'),keyInput,copy,button('已保存',hide));
       await load();
     }));
-    root.append(text('h4','跨插件调用权限'),select,issue,statusNode,issued,list);
+    root.append(text('h4','跨插件调用权限'),select,toolInput,ttl,issue,statusNode,issued,list);
     detail.links.append(root);
     detail.disposeCallGrants=hide;
     void load();
+  }
+
+  function renderRuntimeHistory(state,detail){
+    const section=element('details',{className:'plugin-runtime-history'}),output=element('div'),feedback=status();
+    const labels={registered:'登记',intent_changed:'运行意图变更',unregistered:'注销',runtime_starting:'开始协调',runtime_ready:'就绪',runtime_error:'运行异常',runtime_stopping:'停止中',runtime_stopped:'已停止',call_granted:'签发调用授权',call_revoked:'撤销调用授权',release_imported:'导入版本',resource_bound:'绑定资源',resource_updated:'更新资源',key_granted:'API Key 授权',key_revoked:'API Key 撤销'};
+    let before,loading=false;
+    const active=()=>current===state&&state.detail===detail;
+    const load=async(reset=false)=>{
+      if(loading)return;loading=true;
+      if(reset){before=undefined;output.replaceChildren();}
+      try{
+        const result=await state.request(endpoint(detail.id)+'/history?limit=30'+(before?'&before='+before:''));
+        if(!active())return;
+        for(const event of result.events){
+          const line=element('div',{className:'plugin-release-row'});
+          line.append(text('small',new Date(event.occurredAt).toLocaleString()),text('span',labels[event.event]??event.event),text('small',event.detail??''));
+          output.append(line);
+        }
+        before=result.events.at(-1)?.seq;more.hidden=result.events.length<30;
+        message(feedback,output.childElementCount?'':'暂无历史记录');
+      }catch(error){if(active())message(feedback,error.message);}
+      finally{loading=false;}
+    };
+    const refresh=button('刷新',()=>void load(true)),more=button('加载更多',()=>void load());
+    more.hidden=true;
+    section.append(text('summary','运行历史'),refresh,feedback,output,more);
+    section.addEventListener('toggle',()=>{if(section.open&&!output.childElementCount)void load(true);});
+    detail.monitor.after(section);
   }
 
   function renderMonitor(state,detail){
@@ -563,25 +597,21 @@ export function pluginAdmin(root,text){
   function renderApplication(state,detail){
     const output=status();
     const active=()=>current===state&&state.detail===detail;
-    const entry=button('重试获取应用链接',()=>void load());
-    async function load(){
-      entry.hidden=true;
-      message(output,'正在获取应用链接…');
-      try{
-        const {url}=await state.request(endpoint(detail.id)+'/application');
-        if(!active())return;
-        const href=safeApplicationUrl(url,location.origin);
-        const link=element('a',{href,target:'_blank',rel:'noopener noreferrer',textContent:'打开应用（新标签页）'});
-        entry.replaceWith(link);
-        message(output,'');
-      }catch(error){
-        if(!active())return;
-        message(output,'应用链接加载失败：'+error.message);
-        entry.hidden=false;
-      }
-    }
+    const entry=button('打开应用（新标签页）',()=>{
+      // A fresh one-time ticket is requested at the click, not on page load.
+      const tab=window.open('about:blank','_blank');
+      if(tab)tab.opener=null;
+      void run(state,entry,output,async()=>{
+        try{
+          const {url}=await state.request(endpoint(detail.id)+'/application');
+          if(!active()){tab?.close();return;}
+          const href=safeApplicationUrl(url,location.origin);
+          if(tab)tab.location.replace(href);
+          else{const link=element('a',{href,target:'_blank',rel:'noopener noreferrer',textContent:'打开应用'});output.replaceChildren(link);}
+        }catch(error){tab?.close();throw error;}
+      });
+    });
     detail.links.append(entry,output);
-    void load();
   }
 
   async function loadConfig(state,detail,fields){

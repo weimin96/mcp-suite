@@ -21,10 +21,12 @@ catch{await controller.close();await db.close();console.error('控制面应用�
 const server=app.listen(Number(raw),host,()=>{
   const addr=server.address();if(addr&&typeof addr==='object')console.log('Control Plane listening at http://'+(host.includes(':')?'['+host+']':host)+':'+addr.port);
 });
+app.locals.pluginApplicationGateway?.attach(server);
 let stopping=false;
 const stop=async(code=0)=>{
   if(stopping)return;
   stopping=true;
+  app.locals.pluginApplicationGateway?.close();
   const closed=new Promise<void>(resolve=>server.close(()=>resolve()));
   const drain=setTimeout(()=>server.closeAllConnections(),5000);
   drain.unref();

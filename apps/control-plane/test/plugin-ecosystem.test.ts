@@ -57,6 +57,21 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
   assert.deepEqual((await invoke(key) as any).structuredContent,{text:'verified',label:'second'});
   assert.equal((await req('/api/admin/plugin-call-grants/'+record.id,'DELETE')).status,200);
   await assert.rejects(invoke(key));
+  const scoped=await req('/api/admin/plugin-call-grants','POST',{sourceId:'fixture.first',targetId:'fixture.second',tools:['echo'],ttlSeconds:60});
+  assert.equal(scoped.status,201);const scopedBody=await scoped.json();
+  assert.deepEqual(scopedBody.record.tools,['echo']);
+  assert.ok(Date.parse(scopedBody.record.expiresAt)>Date.now());
+  assert.deepEqual((await invoke(scopedBody.key) as any).structuredContent,{text:'verified',label:'second'});
+  const scopedClient=new Client({name:'scoped-proof',version:'1.0.0'},{versionNegotiation:{mode:'legacy'}});
+  const scopedTransport=new StreamableHTTPClientTransport(new URL(base+'/mcp/fixture.second'),{requestInit:{headers:{authorization:'Bearer '+scopedBody.key}}});
+  await scopedClient.connect(scopedTransport);
+  try{
+    assert.deepEqual((await scopedClient.listTools()).tools.map(t=>t.name),['echo']);
+    await assert.rejects(scopedClient.callTool({name:'unlisted',arguments:{}}));
+    await assert.rejects(scopedClient.readResource({uri}));
+  }finally{await scopedTransport.terminateSession();await scopedClient.close();}
+  store.pluginAccessWrite(db=>db.prepare('UPDATE mcp_plugin_call_grants SET expires_at=? WHERE id=?').run(new Date(Date.now()-1000).toISOString(),scopedBody.record.id));
+  await assert.rejects(invoke(scopedBody.key));
   const created=await req('/api/admin/plugin-keys','POST',{name:'MCP Apps proof',grants:['fixture.first','fixture.second']});assert.equal(created.status,201);const access=(await created.json()).key;
   const preview=(id:string,body:unknown)=>req('/api/admin/plugins/'+id+'/mcp-preview','POST',body);
   const discovered=await preview('fixture.first',{action:'discover',key:access});

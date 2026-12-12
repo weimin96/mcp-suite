@@ -4,6 +4,7 @@ import {controlProducts,isControlProduct,isControlUuid,type ControlProduct,type 
 import {validateSharePublicBase} from '@mcp-suite/share-contracts';
 import {Fault, nameOf, grantsOf, beatOf} from './model.js';
 import {mountCatalogs} from './default-layer-routes.js';
+import {applicationGateway} from './plugin-application-gateway.js';
 import {mountPluginGateway} from './plugin-gateway.js';
 import {PluginRuntimeController} from './plugin-runtime.js';
 import {mountPlugins} from './plugin-routes.js';
@@ -32,6 +33,8 @@ export function config(env:NodeJS.ProcessEnv){
 }
 export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller=new PluginRuntimeController(store),license?:PluginLicense){
   const app=express();app.disable('x-powered-by');
+  const appGateway=applicationGateway(store,controller,license,process.env,new Set([secrets.admin,...secrets.tokens.values()]));
+  if(appGateway){app.locals.pluginApplicationGateway=appGateway;app.use(appGateway.middleware);}
   const adapters=adapterAccess(secrets.tokens);
   app.use((_req,res,next)=>{
     res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"});next();
@@ -51,7 +54,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   mountPlugins(app,store,controller,license);
   mountPluginResources(app,store,controller);
   mountPluginReleases(app,store,controller);
-  mountPluginGateway(app,store,controller,secrets,license);
+  mountPluginGateway(app,store,controller,secrets,license,appGateway);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountShares(app,store,adapters,secrets.sharePublicBase);
   const adapter:RequestHandler=(req,res,next)=>{

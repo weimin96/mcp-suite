@@ -8,6 +8,21 @@ import {resourceAddress,type ResourceKind} from './plugin-resource-address.js';
 
 export function mountPluginResources(app:Express,store:Store,controller:PluginRuntimeController){
   const base='/api/admin/plugins/:pluginId/resources';
+  // Inventory includes retained allocations after unregistration; no credentials
+  // or destructive cleanup operations are exposed.
+  app.get('/api/admin/plugin-resources',(req,res)=>{
+    const state=req.query.state??'all',raw=req.query.limit??'100',after=req.query.after??'';
+    if(typeof state!=='string'||!['all','active','retained'].includes(state)||typeof raw!=='string'||!/^\d{1,3}$/.test(raw)||Number(raw)<1||Number(raw)>200||typeof after!=='string'||after.length>64)throw new Fault(400,'无效的资源分页参数');
+    res.json(store.pluginAccessRead(db=>{
+      const rows=db.prepare(`SELECT r.plugin_id AS pluginId,r.runtime_owner AS owner,r.kind,r.resource_id AS resourceId,r.mode,r.created_at AS createdAt,
+        CASE WHEN p.id IS NULL THEN 'retained' ELSE 'active' END AS state
+        FROM mcp_plugin_resources r LEFT JOIN mcp_plugins p ON p.id=r.plugin_id AND p.runtime_owner=r.runtime_owner
+        WHERE r.resource_id>? AND (?='all' OR ?=CASE WHEN p.id IS NULL THEN 'retained' ELSE 'active' END)
+        ORDER BY r.resource_id LIMIT ?`).all(after,state,state,Number(raw)+1);
+      const page=rows.slice(0,Number(raw));
+      return {resources:page,nextCursor:rows.length>page.length?page.at(-1)?.resourceId:null};
+    }));
+  });
   app.get(base+'/policy',(req,res)=>{
     store.getPlugin(String(req.params.pluginId));
     res.json({autoAllocate:controller.managesResources});

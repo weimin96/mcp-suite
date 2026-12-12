@@ -44,9 +44,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10||version===11||version===12||version===13)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10||version===11||version===12||version===13||version===14)) {
           this.checkState();
-          if(version===13)return;
+          if(version===14)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -66,7 +66,8 @@ export class Store {
         if(version<11)db.exec(readFileSync(new URL('../sql/011-plugin-upgrades.sql',import.meta.url),'utf8'));
         if(version<12)db.exec(readFileSync(new URL('../sql/012-plugin-calls.sql',import.meta.url),'utf8'));
         if(version<13)db.exec(readFileSync(new URL('../sql/013-plugin-release-proof.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=13');
+        if(version<14)db.exec(readFileSync(new URL('../sql/014-plugin-runtime-history.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=14');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -150,6 +151,23 @@ export class Store {
   }
   notePluginContainer(id:string,owner:string,revision:number,daemon:string|null){
     return this.tx(()=>this.plugins.setContainerDaemon(id,owner,revision,daemon));
+  }
+  notePluginObservation(id:string,owner:string,revision:number,phase:'starting'|'checking'|'stopping'|'ready'|'stopped'|'error',failureCount:number,error?:string){
+    return this.tx(()=>{
+      const current=this.db.prepare('SELECT 1 FROM mcp_plugins WHERE id=? AND runtime_owner=? AND runtime_revision=?').get(id,owner,revision);
+      if(!current)return false;
+      const previous=this.db.prepare('SELECT runtime_owner,runtime_revision,phase,error FROM mcp_plugin_runtime_observation WHERE plugin_id=?').get(id);
+      const now=new Date().toISOString();
+      this.db.prepare(`INSERT INTO mcp_plugin_runtime_observation(plugin_id,runtime_owner,runtime_revision,phase,failure_count,updated_at,error)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET runtime_owner=excluded.runtime_owner,runtime_revision=excluded.runtime_revision,phase=excluded.phase,failure_count=excluded.failure_count,updated_at=excluded.updated_at,error=excluded.error`).run(id,owner,revision,phase,failureCount,now,error??null);
+      if(!previous||previous.runtime_owner!==owner||previous.runtime_revision!==revision||previous.phase!==phase||previous.error!==(error??null))
+        this.db.prepare('INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,runtime_revision,event,detail) VALUES(?,?,?,?,?)').run(id,owner,revision,'runtime_'+phase,error??null);
+      return true;
+    });
+  }
+  pluginRuntimeHistory(id:string,before:number,limit:number){
+    return this.pluginAccessRead(db=>({observation:db.prepare('SELECT runtime_owner AS owner,runtime_revision AS revision,phase,failure_count AS failures,updated_at AS updatedAt,error FROM mcp_plugin_runtime_observation WHERE plugin_id=?').get(id)??null,
+      events:db.prepare('SELECT seq,event,runtime_owner AS owner,runtime_revision AS revision,detail,occurred_at AS occurredAt FROM mcp_plugin_events WHERE plugin_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(id,before,limit)}));
   }
   getPluginRuntime(id:string){return this.plugins.runtime(id);}
   restartPlugin(id:string){return this.write(()=>this.plugins.restart(id));}

@@ -45,9 +45,10 @@ try{
  browser('select','[data-part=catalog-installed]','new');assert.equal(count(),1);
  browser('select','[data-part=catalog-category]','mcp');assert.equal(count(),0);
  browser('select','[data-part=catalog-category]','app');assert.equal(count(),1);
- browser('wait','.plugin-call-grants');browser('click','.plugin-call-grants button:first-of-type');
+ browser('wait','.plugin-call-grants');browser('fill','[aria-label="工具范围"]','echo');browser('select','[aria-label="授权有效期"]','3600');browser('click','.plugin-call-grants button:first-of-type');
  browser('wait','--text','调用密钥（仅显示一次）');
- assert.equal((await (await api('plugin-call-grants')).json()).length,1);
+ const scoped=(await (await api('plugin-call-grants')).json())[0];assert.deepEqual(scoped.tools,['echo']);assert.ok(Date.parse(scoped.expiresAt)>Date.now());
+ browser('click','.plugin-runtime-history summary');browser('wait','--text','签发调用授权');
  console.log('PASS real browser: grouped catalog versions, search, filters and scoped call grant');
  browser('click','.plugin-monitor button:first-of-type');
  browser('wait','--text','未创建');

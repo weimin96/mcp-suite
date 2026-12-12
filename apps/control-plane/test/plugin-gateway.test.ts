@@ -12,7 +12,7 @@ import {Store} from '../src/db.js';
 import {digest, Fault} from '../src/model.js';
 import {gatewayCredential, hasPluginGrant, issuePluginKey, pluginKeys, revokePluginKey} from '../src/plugin-access.js';
 import {mountPluginGateway, type PluginGatewayController} from '../src/plugin-gateway.js';
-import {GatewaySessions} from '../src/plugin-gateway-transport.js';
+import {GatewaySessions,UpstreamBudget} from '../src/plugin-gateway-transport.js';
 
 const PROTOCOL = '2025-11-25';
 const initialize = {jsonrpc: '2.0', id: 1, method: 'initialize', params: {
@@ -52,6 +52,22 @@ test('SQLite authorization is transactional, frozen and tied to the registration
     await store.close();
     await rm(directory, {recursive: true, force: true});
   }
+});
+
+test('per-plugin upstream budget and half-open discovery circuit are bounded',()=>{
+ const budget=new UpstreamBudget();
+ const releases=Array.from({length:16},()=>budget.acquire('plugin-a'));
+ assert.throws(()=>budget.acquire('plugin-a'),/并发/);
+ const other=budget.acquire('plugin-b');other();
+ releases.forEach(release=>release());
+ const release=budget.acquire('plugin-a');release();release();
+ budget.discovery('generation-a',1000)(false,1000);
+ budget.discovery('generation-a',1100)(false,1100);
+ assert.throws(()=>budget.discovery('generation-a',1200),/熔断/);
+ budget.discovery('generation-b',1200)(true);
+ const probe=budget.discovery('generation-a',17000);
+ assert.throws(()=>budget.discovery('generation-a',17000),/熔断/);
+ probe(true,17000);budget.discovery('generation-a',17001)(true);
 });
 
 test('gateway session ownership, upstream collisions, caps and revocation', () => {
@@ -94,7 +110,9 @@ async function upstream(t: TestContext) {
     marker?: string; selector: unknown; rpc?: string}[] = [];
   const sessions = new Map<string, {plugin: string; auth?: string; ready: boolean}>();
   let disconnected: (() => void) | undefined;
-  app.all('/:plugin/mcp', (req, res) => {
+  const delayed=new Map<string,number>();const broken=new Set<string>();
+  let simultaneous=0,peak=0;
+  app.all('/:plugin/mcp', async (req, res) => {
     const plugin = req.params.plugin;
     const {body} = req;
     const auth = req.get('authorization');
@@ -136,6 +154,9 @@ async function upstream(t: TestContext) {
     if (!state.ready) return res.status(409).end();
     let result: unknown;
     if (body.method === 'tools/list') {
+      simultaneous++;peak=Math.max(peak,simultaneous);
+      try{if(delayed.has(plugin))await new Promise(r=>setTimeout(r,delayed.get(plugin)));if(broken.has(plugin))return res.status(503).end();}
+      finally{simultaneous--;}
       result = {tools: [{name: 'lookup', inputSchema: {type: 'object'}}]};
     } else if (body.method === 'tools/call') {
       result = {content: [{type: 'text', text: plugin + ':' + body.params.name + ':' + body.params.arguments?.value}]};
@@ -146,7 +167,7 @@ async function upstream(t: TestContext) {
   });
   const origin = await listen(t, app);
   return {
-    origin, calls, onDisconnect: () => new Promise<void>(resolve => { disconnected = resolve; }),
+    origin, calls, delayed, broken,peak:()=>peak,onDisconnect: () => new Promise<void>(resolve => { disconnected = resolve; }),
   };
 }
 
@@ -289,9 +310,22 @@ test('aggregate MCP clients discover scoped tools and use independent upstream s
   const first = await connect(a);
   const second = await connect(b);
   assert.equal(f.upstream.calls.length, 0);
+  f.upstream.delayed.set('alpha',80);f.upstream.delayed.set('beta',80);
   assert.deepEqual((await first.request('tools/list')).result.tools.map((tool: {name: string}) => tool.name),
     [f.alpha + '--lookup', f.beta + '--lookup']);
+  assert.equal(f.upstream.peak(),2);
+  const discoveries=f.upstream.calls.filter(c=>c.rpc==='tools/list').length;
+  await first.request('tools/list');
+  assert.equal(f.upstream.calls.filter(c=>c.rpc==='tools/list').length,discoveries,'session-local cache');
+
   assert.deepEqual((await second.request('tools/list')).result.tools.map((tool: {name: string}) => tool.name), [f.beta + '--lookup']);
+  const faulted=await connect(a);
+  f.upstream.broken.add('beta');
+  const partial=await faulted.request('tools/list');
+  assert.deepEqual(partial.result.tools.map((tool:{name:string})=>tool.name),[f.alpha+'--lookup']);
+  assert.equal(partial.result._meta['mcp-suite/discoveryFailures'][0].pluginId,f.beta);
+  f.upstream.broken.delete('beta');
+  assert.equal((await f.api('/mcp',a,undefined,faulted.session,'DELETE')).status,204);
   const input = {name: f.beta + '--lookup', arguments: {value: 'one'}};
   assert.deepEqual((await first.request('tools/call', input)).result.content, [{type: 'text', text: 'beta:lookup:one'}]);
   assert.deepEqual((await second.request('tools/call', input)).result.content, [{type: 'text', text: 'beta:lookup:one'}]);

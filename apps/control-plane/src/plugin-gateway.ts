@@ -1,3 +1,5 @@
+import type {PluginApplicationGateway} from './plugin-application-gateway.js';
+import {downloadArtifact} from './plugin-artifact-gateway.js';
 import {previewInput,previewMcp} from './plugin-app-preview.js';
 import {issueCallGrant,listCallGrants,revokeCallGrant} from './plugin-call-grants.js';
 import type {PluginLicense} from './plugin-license.js';
@@ -10,9 +12,9 @@ import {
   gatewayCredential, hasPluginGrant, issuePluginKey, pluginKeys, revokePluginKey,
   type GatewayCredential, type GatewayRegistration, type PluginAccessStore,
 } from './plugin-access.js';
-import {aggregateMcp, confirmsInitialization, isInitialize} from './plugin-gateway-aggregate.js';
+import {aggregateMcp, confirmsInitialization, isInitialize,readRpc} from './plugin-gateway-aggregate.js';
 import {
-  discard, forwardMcp, GatewaySessions, PluginUnavailable, REQUEST_TIMEOUT, runtimeOrigin, sameTarget, targetIdentity,
+  discard, forwardMcp, GatewaySessions, UpstreamBudget, PluginUnavailable, REQUEST_TIMEOUT, runtimeOrigin, sameTarget, targetIdentity,
   upstreamRequest, upstreamSession, type Target,
 } from './plugin-gateway-transport.js';
 
@@ -72,8 +74,9 @@ function visibleAppUrl(req: Request, publicOrigin: string | undefined, url: stri
   return app.href;
 }
 
-export function mountPluginGateway(app: Express, store: PluginAccessStore, controller: PluginGatewayController, secrets: GatewaySecrets, license?:PluginLicense) {
+export function mountPluginGateway(app: Express, store: PluginAccessStore, controller: PluginGatewayController, secrets: GatewaySecrets, license?:PluginLicense,appGateway?:PluginApplicationGateway) {
   const sessions = new GatewaySessions();
+  const budget=new UpstreamBudget();
   const legacy = new Map<ControlProduct, URL>();
   for (const product of controlProducts) {
     const configured = secrets.legacyMcpUrls?.get(product) ?? process.env['MCP_PLUGIN_' + product.toUpperCase() + '_MCP_URL'];
@@ -109,7 +112,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
   const callsPath='/api/admin/plugin-call-grants';
   app.get(callsPath,(req,res)=>{admin(req);res.json(listCallGrants(store));});
   app.post(callsPath,express.json({limit:'2kb',strict:true}),(req,res)=>{
-    admin(req);res.status(201).json(issueCallGrant(store,req.body?.sourceId,req.body?.targetId));
+    admin(req);res.status(201).json(issueCallGrant(store,req.body?.sourceId,req.body?.targetId,{tools:req.body?.tools,ttlSeconds:req.body?.ttlSeconds}));
   });
   app.delete(callsPath+'/:id',(req,res)=>{
     admin(req);const result=revokeCallGrant(store,req.params.id);sessions.revoke('plugin:'+result.id);res.json(result);
@@ -135,6 +138,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     if (available(id, 'app').version !== version || !runtime?.appUrl) {
       throw new Fault(503, '插件应用未就绪');
     }
+    if(appGateway){res.json(await appGateway.issue(id));return;}
     const url = visibleAppUrl(req, publicOrigin, runtime.appUrl, [...controlTokens, runtime.upstreamToken ?? '']);
     res.set({'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'}).json({url});
   });
@@ -209,6 +213,18 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     return ids;
   }
 
+  app.get('/api/plugins/:pluginId/artifacts/:file',async(req,res)=>{
+    if(req.get('origin')!==undefined)throw new Fault(403,'制品网关仅支持非浏览器跨来源请求');
+    const credential=gatewayCredential(store,req.get('authorization'));
+    if(credential.kind!=='plugin'||credential.sourceId)throw new Fault(403,'制品下载需要普通插件访问密钥');
+    const id=pluginId(req),target=await targetFor(id,credential,'artifact');
+    const contract=store.getPlugin(id).manifest.artifacts;
+    if(!contract)throw new Fault(404,'插件未声明制品下载能力');
+    const release=budget.acquire(id);
+    try{await downloadArtifact(req,res,contract,target,()=>targetFor(id,credential,'artifact'));}
+    finally{release();}
+  });
+
   app.post('/api/admin/plugins/:pluginId/mcp-preview',express.json({limit:'256kb',strict:true}),async(req,res)=>{
     admin(req);
     const id=pluginId(req),input=previewInput(req.body);
@@ -249,6 +265,15 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
       throw new Fault(406, '客户端须接受 MCP 响应类型');
     }
 
+    // Tool-scoped service credentials are not generic upstream RPC credentials.
+    if(credential.kind==='plugin'&&credential.sourceId&&credential.tools){
+      if(method==='GET')throw new Fault(403,'工具级授权不允许服务端事件流');
+      if(method==='POST'){
+        const rpc=req.body;
+        if(!rpc||Array.isArray(rpc)||rpc.jsonrpc!=='2.0'||!['initialize','notifications/initialized','ping','tools/list','tools/call'].includes(rpc.method))throw new Fault(403,'工具级授权不允许此 MCP 方法');
+        if(rpc.method==='tools/call'&&(typeof rpc.params?.name!=='string'||!credential.tools.has(rpc.params.name)))throw new Fault(403,'工具授权未通过');
+      }
+    }
     const query = new URL(req.originalUrl, 'http://gateway.invalid').searchParams;
     const selectors = query.getAll('sessionId');
     const selector = selectors[0];
@@ -290,6 +315,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     res.once('close', onClose);
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]);
     let release: (() => void) | undefined;
+    let releaseUpstream:(()=>void)|undefined;
     try {
       release = sessions.begin(session, aggregate ? 1 : 8);
       const targetOf = (id: string) => targetFor(id, credential, session.id, selector);
@@ -309,7 +335,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
           }));
           return res.status(204).end();
         }
-        return await aggregateMcp(req, res, session, sessions, targetOf, () => candidates(credential), signal);
+        return await aggregateMcp(req, res, session, sessions, targetOf, () => candidates(credential), signal,budget);
       }
 
       const channel = session.channels.get(route);
@@ -328,6 +354,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
       if (channel) sameTarget(channel, target);
       if (!initializing && isInitialize(req.body)) throw new Fault(400, 'MCP 会话已初始化');
 
+      releaseUpstream=budget.acquire(route);
       const upstream = await upstreamRequest(target, method, signal, {
         accept: method === 'GET' ? 'text/event-stream' : undefined,
         body: method === 'POST' ? req.body : undefined,
@@ -344,6 +371,14 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
           throw new Fault(502, '上游 MCP 会话 ID 意外变更');
         }
         if (upstream.status === 404) sessions.close(session);
+        if(credential.kind==='plugin'&&credential.tools&&req.body?.method==='tools/list'&&upstream.ok){
+          const reply=await readRpc(upstream,req.body.id);
+          await targetOf(route);
+          const payload=reply.result as {tools?:unknown[]}|undefined;
+          if(reply.error)return res.json(reply);
+          if(!Array.isArray(payload?.tools))throw new Fault(502,'上游工具列表无效');
+          return res.json({...reply,result:{...payload,tools:payload.tools.filter(tool=>tool&&typeof tool==='object'&&'name' in tool&&typeof tool.name==='string'&&credential.tools!.has(tool.name))}});
+        }
         return await forwardMcp(upstream, res, signal);
       } finally {
         discard(upstream);
@@ -358,6 +393,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
       throw error;
     } finally {
       res.off('close', onClose);
+      releaseUpstream?.();
       release?.();
       if (initializing && !session.initialized) sessions.close(session);
     }

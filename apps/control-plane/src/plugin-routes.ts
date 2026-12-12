@@ -31,6 +31,11 @@ export function mountPlugins(app: Express, store: Store, controller: PluginRunti
     const registration = controller.get(manifest.id);
     res.status(201).location(`${base}/${manifest.id}`).json(registration);
   });
+  app.get(base+'/:pluginId/history',(req,res)=>{
+    const id=idOf(req),raw=req.query.before??String(Number.MAX_SAFE_INTEGER),limit=req.query.limit??'50';
+    if(typeof raw!=='string'||!/^\d{1,16}$/.test(raw)||!Number.isSafeInteger(Number(raw))||Number(raw)<1||typeof limit!=='string'||!/^\d{1,3}$/.test(limit)||Number(limit)<1||Number(limit)>200)throw new Fault(400,'无效的运行历史分页');
+    res.json(store.pluginRuntimeHistory(id,Number(raw),Number(limit)));
+  });
   app.get(base + '/:pluginId', (req, res) => res.json(controller.get(idOf(req))));
   app.put(base + '/:pluginId/desired-state', express.json({limit: '2kb', strict: true}), (req, res) => {
     const state = parse(() => readPluginDesiredState(req.body));

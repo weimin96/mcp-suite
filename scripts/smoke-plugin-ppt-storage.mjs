@@ -5,7 +5,7 @@ import {randomBytes} from 'node:crypto';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
 import {unzipSync,strFromU8} from 'fflate';
-const image=process.env.PPT_SMOKE_IMAGE??'mcp-suite/ppt-mcp:0.2.0';
+const image=process.env.PPT_SMOKE_IMAGE??'mcp-suite/ppt-mcp:0.2.1';
 const suffix=randomBytes(8).toString('hex'),name='ppt-storage-fixture-'+suffix,volume=name+'-data';
 const token=randomBytes(32).toString('hex');
 const docker=(args,options={})=>execFileSync('docker',args,{encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe'],...options}).trim();

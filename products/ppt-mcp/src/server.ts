@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { ArtifactStore, artifactIdPattern, artifactKeyPattern } from './artifacts.js'
 import { presentationSchema } from './presentation-schema.js'
 
-const identity = { name: 'ppt-mcp', version: '0.2.0' }
+const identity = { name: 'ppt-mcp', version: '0.2.1' }
 const maxRequestBodySize = 256 * 1024
 const bearerToken = /^[!-~]{1,4096}$/
 

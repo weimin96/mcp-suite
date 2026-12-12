@@ -54,5 +54,5 @@ test('plugin registration: real v5 migration, authorization, lifecycle intent, f
   assert.equal((await req('/external.dbhub','DELETE')).status,204);
   assert.equal((await req('/external.dbhub')).status,404);
   assert.equal((await (await req()).json()).length,1);
-  const db=new DatabaseSync(file,{readOnly:true});try{assert.equal(db.prepare('PRAGMA user_version').get()?.user_version,13);assert.equal(db.prepare('SELECT count(*) AS count FROM mcp_plugins').get()?.count,1);}finally{db.close();}
+  const db=new DatabaseSync(file,{readOnly:true});try{assert.equal(db.prepare('PRAGMA user_version').get()?.user_version,14);assert.equal(db.prepare('SELECT count(*) AS count FROM mcp_plugins').get()?.count,1);}finally{db.close();}
 });

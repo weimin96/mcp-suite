@@ -89,6 +89,8 @@ export class PluginRuntimeController {
   readonly config: PluginConfig;
   private readonly observations = new Map<string, Observation>();
   private readonly jobs = new Map<string, Promise<void>>();
+  private readonly maxJobs=8;
+  private schedulingCursor=0;
   private readonly pollMs: number;
   private readonly healthTimeoutMs: number;
   private readonly retryDelaysMs: readonly number[];
@@ -137,7 +139,12 @@ export class PluginRuntimeController {
 
   private tick() {
     try {
-      for (const {manifest} of this.store.listPlugins()) this.schedule(manifest.id);
+      const ids=this.store.listPlugins().map(row=>row.manifest.id);
+      if(!ids.length)return;
+      // Rotate the start position so retrying plugins cannot starve later IDs.
+      const start=this.schedulingCursor%ids.length;
+      this.schedulingCursor=(start+1)%ids.length;
+      for(let i=0;i<ids.length;i++)this.schedule(ids[(start+i)%ids.length]!);
     } catch {
       // A database failure denies routing. The next tick can resume when storage is available.
     }
@@ -168,13 +175,14 @@ export class PluginRuntimeController {
         due: 0,
       };
       this.observations.set(id, observation);
+      if(observation.state==='stopped')this.store.notePluginObservation(id,record.owner,record.revision,'stopped',0);
     }
     if (force) {
       observation.failures = 0;
       observation.exhausted = false;
       observation.due = 0;
     }
-    if (this.jobs.has(id) || observation.due > Date.now()) return;
+    if (this.jobs.has(id) || this.jobs.size>=this.maxJobs || observation.due > Date.now()) return;
     if (record.registration.desiredState === 'disabled' &&
         (!this.needsStopCheck(record) || observation.state === 'stopped')) return;
     const signal = this.shutdown.signal;
@@ -205,6 +213,12 @@ export class PluginRuntimeController {
       let blocked:unknown;
       if(desiredState==='enabled')try{this.assertRunnable(id);}catch(error){blocked=error;}
       if(blocked&&manifest.runtime.kind==='remote')throw blocked;
+      // Persist intent before any external side effect. The revision fence
+      // prevents a late completion from replacing a newer observation.
+      if(observed.state!=='ready'){
+        const phase=desiredState==='disabled'||blocked?'stopping':'starting';
+        if(!this.store.notePluginObservation(id,owner,revision,phase,observed.failures))throw new Fault(409,'插件运行期望已变更');
+      }
       let configuration:ReturnType<PluginConfig['runtime']>|undefined;
       if (manifest.runtime.kind === 'container' && docker) {
         const daemon = await docker.daemon();
@@ -221,6 +235,7 @@ export class PluginRuntimeController {
           current();
           if (containerDaemon) mark(null);
           if(blocked)throw blocked;
+          if(!this.store.notePluginObservation(id,owner,revision,'stopped',0))throw new Fault(409,'插件运行期望已变更');
           Object.assign(observed, {state: 'stopped', checked: Date.now(), error: undefined});
           return;
         }
@@ -240,6 +255,7 @@ export class PluginRuntimeController {
       const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort);
       await (this.options.healthProbe ?? probe)(healthUrl, target, AbortSignal.any([signal, AbortSignal.timeout(this.healthTimeoutMs)]));
       current();
+      if(!this.store.notePluginObservation(id,owner,revision,'ready',0))throw new Fault(409,'插件运行期望已变更');
       Object.assign(observed, {
         state: 'ready', target, checked: Date.now(), failures: 0, exhausted:false, due: Date.now() + this.pollMs, error: undefined,
       });
@@ -250,11 +266,14 @@ export class PluginRuntimeController {
       // Continue slow recovery probes; synchronous upgrade waits still fail fast.
       const slow=Math.max(this.pollMs,this.options.recoveryPollMs??30_000);
       const retry=delay??Math.round(slow*(1+Math.random()*0.2));
+      const message=error instanceof Fault && (error.status===503||error.status===403) ? error.message : '无法核对插件运行状态';
       Object.assign(observed, {
         state: 'error', target: undefined, checked: Date.now(),
         due: Date.now() + retry, exhausted:delay===undefined,
-        error: error instanceof Fault && (error.status === 503||error.status===403) ? error.message : '无法核对插件运行状态',
+        error: message,
       });
+      // Keep routing closed even if persistence itself is unavailable.
+      try{this.store.notePluginObservation(id,owner,revision,'error',observed.failures,message);}catch{observed.error='无法保存插件运行状态';}
     }
   }
 
@@ -344,7 +363,13 @@ export class PluginRuntimeController {
   async recover(id: string) {
     this.schedule(id, true);
     const record = this.store.getPluginRuntime(id);
-    while (this.jobs.has(id) && same(record, this.store.getPluginRuntime(id))) await this.jobs.get(id);
+    const deadline=Date.now()+60_000;
+    while(same(record,this.store.getPluginRuntime(id))){
+      const job=this.jobs.get(id);
+      if(job){await job;continue;}
+      if(this.jobs.size<this.maxJobs||Date.now()>=deadline||!this.shutdown||this.shutdown.signal.aborted)break;
+      await sleep(25);this.schedule(id);
+    }
     return this.get(id);
   }
 

@@ -35,6 +35,7 @@ export type PluginManifest = {
   config?: PluginConfigField[];
   resources?: PluginResources;
   permissions?: {calls?: string[]; network?: 'private' | 'outbound'};
+  artifacts?: {path:string;keyHeader?:string};
 };
 export type PluginDesiredState = 'disabled' | 'enabled';
 export type PluginObservedState = 'not_managed' | 'stopped' | 'starting' | 'ready' | 'stopping' | 'error';
@@ -212,8 +213,8 @@ function readResources(value: unknown): PluginResources {
 }
 
 export function validatePluginManifest(value: unknown): PluginManifest {
-  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions']);
-  const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions} = input;
+  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions','artifacts']);
+  const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions,artifacts} = input;
   if (schemaVersion !== PLUGIN_MANIFEST_SCHEMA_VERSION) invalid('schemaVersion', '当前仅支持 1');
   if (!isPluginId(id)) invalid('id', '须为 1–96 位小写字母和数字，可用点、连字符或下划线分段');
   if (typeof version !== 'string' || version.length > 128 || !semver.test(version)) invalid('version', '须为语义化版本');
@@ -241,12 +242,21 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     if(network==='private'&&Array.isArray(calls)&&calls.length)invalid('permissions','私有网络模式不支持跨插件出站调用');
     parsedPermissions={...(calls!==undefined&&{calls:[...(calls as string[])]}),...(network!==undefined&&{network})};
   }
+  let parsedArtifacts:PluginManifest['artifacts'];
+  if(artifacts!==undefined){
+    const {path,keyHeader}=object(artifacts,'artifacts',['path','keyHeader']);
+    const prefix=runtimePath(path,'artifacts.path');
+    if(!capabilities.includes('mcp')||!prefix.startsWith('/')||prefix==='/'||prefix.endsWith('/'))invalid('artifacts.path','须为非根目录的绝对站内路径，且声明 MCP 能力');
+    if(keyHeader!==undefined&&(typeof keyHeader!=='string'||!/^x-[a-z0-9-]{1,32}-artifact-key$/.test(keyHeader)))invalid('artifacts.keyHeader','须为 x-*-artifact-key');
+    parsedArtifacts={path:prefix,...(keyHeader!==undefined&&{keyHeader})};
+  }
   return {
     schemaVersion, id, version, ...(name !== undefined && {name}), capabilities: [...capabilities],
     runtime: parsedRuntime,
     ...(config !== undefined && {config: readConfig(config)}),
     ...(parsedResources !== undefined && {resources: parsedResources}),
     ...(parsedPermissions!==undefined&&{permissions:parsedPermissions}),
+    ...(parsedArtifacts!==undefined&&{artifacts:parsedArtifacts}),
   };
 }
 
