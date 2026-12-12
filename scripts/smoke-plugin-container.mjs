@@ -1,14 +1,18 @@
 // Real, isolated Docker acceptance. Only removes fixture-owned resources.
 import assert from 'node:assert/strict';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,generateKeyPairSync,createHash,sign} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
-import {mkdtemp, writeFile, rm} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {DatabaseSync} from 'node:sqlite';
 const fixture=randomBytes(8).toString('hex');
 const image='mcp-suite-fixture:'+fixture;
+const signed=process.env.MCP_SMOKE_SIGNED_UPGRADE==='1';
+const extraImages=[];
+const pair=signed?generateKeyPairSync('ed25519'):undefined;
+const canonical=v=>Array.isArray(v)?'['+v.map(canonical).join(',')+']':v&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}':JSON.stringify(v);
 const dir=await mkdtemp(join(tmpdir(),'mcp-suite-container-'));
 const path=join(dir,'control.sqlite');
 const token=randomBytes(32).toString('base64url');
@@ -18,7 +22,7 @@ const docker=(args,opts={})=>execFileSync('docker',args,{encoding:'utf8',timeout
 const socket=docker(['context','inspect','--format','{{.Endpoints.docker.Host}}']);
 let control,owner,origin;
 async function request(url,method='GET',payload,key=token,session){
- const response=await fetch(origin+url,{method,headers:{authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(payload===undefined?{}:{'content-type':'application/json'}),...(session?{'mcp-session-id':session}: {})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(method==='POST'&&url.endsWith('/restart')?60000:10000),redirect:'error'});
+ const response=await fetch(origin+url,{method,headers:{authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(payload===undefined?{}:{'content-type':'application/json'}),...(session?{'mcp-session-id':session}: {})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(method==='POST'&&(url.endsWith('/restart')||url.endsWith('/upgrade'))?180000:10000),redirect:'error'});
  const text=await response.text();
  let data;try{data=JSON.parse(text)}catch{}
  return {status:response.status,data,session:response.headers.get('mcp-session-id')};
@@ -41,7 +45,7 @@ async function stop(){
 }
 try{
  docker(['image','inspect','node:22-bookworm']);
- await writeFile(join(dir,'Dockerfile'), 'FROM node:22-bookworm\nCOPY server.mjs /server.mjs\nRUN mkdir /data && chown node:node /data\nVOLUME ["/data"]\nUSER node\nEXPOSE 8080\nCMD ["node","/server.mjs"]\n');
+ await writeFile(join(dir,'Dockerfile'), 'FROM node:22-bookworm\nCOPY server.mjs /server.mjs\nARG FIXTURE_VERSION=1\nENV FIXTURE_VERSION=$FIXTURE_VERSION\nRUN mkdir /data && chown node:node /data\nVOLUME ["/data"]\nUSER node\nEXPOSE 8080\nCMD ["node","/server.mjs"]\n');
  await writeFile(join(dir,'server.mjs'), `import {createServer} from 'node:http';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {connect} from 'node:net';
@@ -54,7 +58,7 @@ async function checkResources(){
 }
 const f='/data/counter';const count=Number(existsSync(f)?readFileSync(f,'utf8'):0)+1;writeFileSync(f,String(count));
 const server=createServer(async(req,res)=>{
- if(req.url==='/health'){try{await checkResources();res.end('ok')}catch{res.writeHead(503);res.end('resource unavailable')}return;}
+ if(req.url==='/health'){if(process.env.FIXTURE_VERSION==='bad'){res.writeHead(503);res.end('unhealthy');return;}try{await checkResources();res.end('ok')}catch{res.writeHead(503);res.end('resource unavailable')}return;}
  if(req.url!=='/mcp'){res.writeHead(404);res.end();return;}
  if(req.method==='GET'){res.writeHead(405);res.end();return;}
  let body='';for await(const c of req)body+=c;const q=JSON.parse(body);
@@ -64,12 +68,27 @@ const server=createServer(async(req,res)=>{
 }).listen(8080,'0.0.0.0');
 process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>process.exit(0));});`);
  docker(['build','--pull=false','-t',image,dir]);
+ const baseManifest={schemaVersion:1,id:pluginId,name:'Docker fixture',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image,port:8080,healthPath:'/health'},...(managed?{resources:{services:['postgres','redis']}}:{})};
+ const packages=[];
+ if(signed){
+  await mkdir(join(dir,'package'));
+  for(const [version,value] of [['1.0.0','1'],['1.1.0','2'],['1.2.0','bad']]){
+   let tag=image;
+   if(value!=='1'){tag=image+'-'+value;extraImages.push(tag);docker(['build','--pull=false','--build-arg','FIXTURE_VERSION='+value,'-t',tag,dir]);}
+   const pinned=docker(['image','inspect','--format','{{index .RepoDigests 0}}',tag]);assert.match(pinned,/@sha256:[a-f0-9]{64}$/);
+   const manifest={...baseManifest,version,runtime:{...baseManifest.runtime,image:pinned}};
+   await writeFile(join(dir,'package','plugin-manifest.json'),JSON.stringify(manifest));
+   const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
+   const digest=createHash('sha256').update(archive).digest('hex');
+   packages.push({package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest,digest})),pair.privateKey).toString('base64'),publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()});
+  }
+ }
  let log='';
- control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
+ control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,...(signed?{MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
  control.stdout.on('data',b=>log+=b);control.stderr.on('data',b=>log+=b);
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(log);if(m){origin=m[1];break;}if(control.exitCode!==null)break;await sleep(100);}
  assert.ok(origin,log);
- await admin('plugins','POST',{schemaVersion:1,id:pluginId,name:'Docker fixture',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image,port:8080,healthPath:'/health'},...(managed?{resources:{services:['postgres','redis']}}:{})},201);
+ if(signed){for(const pkg of packages)await admin('plugin-packages','POST',{package:pkg},201);}else await admin('plugins','POST',baseManifest,201);
  const db=new DatabaseSync(path,{readOnly:true});try{owner=db.prepare('SELECT runtime_owner FROM mcp_plugins WHERE id=?').get(pluginId).runtime_owner;}finally{db.close();}
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');console.log('PASS initial Docker plugin ready');
  const {key}=await admin('plugin-keys','POST',{name:'fixture',grants:[pluginId]},201);
@@ -86,6 +105,16 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');console.log('PASS stopped container');
  assert.equal(docker(['ps','-aq','--filter','label=io.mcp-suite.runtime.owner='+owner]),'');
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');assert.equal(await count(),'3');
+ if(signed){
+  const upgrade='plugins/'+pluginId+'/releases/upgrade';
+  const updated=await admin(upgrade,'POST',{version:'1.1.0',confirmBackwardCompatible:true});
+  assert.equal(updated.status,'succeeded');assert.equal(await count(),'4');
+  const rolled=await admin(upgrade,'POST',{version:'1.2.0',confirmBackwardCompatible:true},503);
+  assert.equal(rolled.status,'rolled_back');
+  assert.equal((await admin('plugins/'+pluginId)).manifest.version,'1.1.0');
+  assert.equal(await count(),'6');
+  console.log('PASS signed container update and automatic health-failure rollback preserve volume and key');
+ }
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');
  if(managed){
   const resources=await admin('plugins/'+pluginId+'/resources');
@@ -105,6 +134,6 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
    for(const id of docker(['network','ls','-q','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['network','rm',id]);
   }
  }
- try{docker(['image','rm',image])}catch{}
+ for(const tag of [image,...extraImages])try{docker(['image','rm',tag])}catch{}
  await rm(dir,{recursive:true,force:true});
 }

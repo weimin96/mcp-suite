@@ -39,6 +39,11 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   app.get('/healthz',(_req,res)=>res.json({ok:true}));
   app.get('/readyz',async(_req,res)=>{await store.ready();res.json({ok:true});});
   app.use('/api/admin',(req,_res,next)=>authenticated(req.get('authorization'),secrets.admin)?next():next(new Fault(401,'管理凭据无效')));
+  // Read-only inspection stays available during a release operation.
+  app.use('/api/admin/plugins/:pluginId',(req,_res,next)=>{
+    try{if(!['GET','HEAD','OPTIONS'].includes(req.method))store.assertNoPluginUpgrade(String(req.params.pluginId));next();}
+    catch(error){next(error);}
+  });
   app.use('/api/control/v1',(req,_res,next)=>req.get('origin')?next(new Fault(403,'仅支持服务端调用')):next());
   app.get('/api/admin/products',(_req,res)=>res.json({products:adapters.products}));
   mountCatalogs(app,store,adapters);

@@ -1,5 +1,5 @@
 import express, {type Express, type Request} from 'express';
-import {createHash,createPublicKey,verify} from 'node:crypto';
+import {createHash,createPublicKey,verify,randomUUID} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {isPluginId,validatePluginManifest,type PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import type {Store} from './db.js';
@@ -128,37 +128,48 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
     const data=Buffer.from(row.package as Uint8Array);if(digest(data)!==row.digest)throw new Fault(503,'已存储插件包摘要校验失败');
     res.type('application/gzip').send(data);
   });
-  // Activation is an atomic metadata switch at a confirmed stopped boundary.
-  // Explicit re-enable is intentional: failed new health checks leave the old
-  // signed version available for rollback, with credentials and data untouched.
-  function activate(id:string,requested?:string){
+  // Signed manifests are revalidated at both preflight and the stopped switch boundary.
+  function loadRelease(db:DatabaseSync,id:string,version:string){
+    const item=db.prepare('SELECT manifest,package,digest,signer FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
+    if(!item)throw new Fault(404,'插件版本不存在');
+    const pkg=Buffer.from(item.package as Uint8Array);
+    if(digest(pkg)!==item.digest)throw new Fault(503,'已存储插件包摘要校验失败');
+    let manifest:PluginManifest;
+    try{manifest=validatePluginManifest(JSON.parse(unpackPluginArchive(pkg).get('package/plugin-manifest.json')!.toString('utf8')));}
+    catch{throw new Fault(503,'已存储插件包清单无效');}
+    if(manifest.id!==id||manifest.version!==version||canonical(manifest)!==canonical(JSON.parse(item.manifest as string)))throw new Fault(503,'插件包清单与已签名版本不一致');
+    let trusted:unknown;
+    try{trusted=JSON.parse(process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS??'[]');}
+    catch{throw new Fault(503,'可信公钥配置无效');}
+    if(!Array.isArray(trusted)||!trusted.some(k=>typeof k==='string'&&digest(Buffer.from(k,'base64'))===item.signer))throw new Fault(403,'插件签名者不再受信任');
+    return manifest;
+  }
+  function compatible(current:PluginManifest,manifest:PluginManifest){
+    if(canonical(current.resources??{})!==canonical(manifest.resources??{})||current.runtime.kind!==manifest.runtime.kind)throw new Fault(409,'版本资源或运行时不兼容');
+    if(['product.modra','product.cesium','product.openlayers'].includes(current.id)&&canonical(current.runtime)!==canonical(manifest.runtime))throw new Fault(409,'内置产品运行地址由部署方维护');
+    const contract=(fields:PluginManifest['config'])=>(fields??[]).map(({label:_label,...f})=>f).sort((a,b)=>a.key.localeCompare(b.key));
+    if(canonical(contract(current.config))!==canonical(contract(manifest.config)))throw new Fault(409,'配置结构不兼容，拒绝切换');
+  }
+  function verifyCurrent(db:DatabaseSync,current:PluginManifest){
+    if(canonical(loadRelease(db,current.id,current.version))!==canonical(current))throw new Fault(409,'当前版本与签名包不一致，不能安全回滚');
+  }
+  function activate(id:string,requested?:string,operationId?:string){
     const before=store.getPluginRuntime(id);
     const status=controller.get(id);
     if(before.registration.desiredState!=='disabled'||before.containerDaemon||!['stopped','not_managed'].includes(status.observedState))throw new Fault(409,'请先停用插件并等待停止后再切换版本');
     return store.pluginAccessWrite(db=>{
       const repo=new PluginRepository(db),fresh=repo.runtime(id);
+      const operation=db.prepare("SELECT operation_id FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id);
+      if(operationId===undefined?Boolean(operation):operation?.operation_id!==operationId)throw new Fault(409,'插件升级操作已变更');
       if(fresh.owner!==before.owner||fresh.revision!==before.revision||fresh.containerDaemon||fresh.registration.desiredState!=='disabled')throw new Fault(409,'插件状态已变更');
       const current=fresh.registration.manifest;
       const state=db.prepare('SELECT current_version,previous_version FROM mcp_plugin_release_state WHERE plugin_id=?').get(id);
       const version=requested??state?.previous_version;
       if(typeof version!=='string')throw new Fault(409,'没有可回滚的插件版本');
-      const item=db.prepare('SELECT manifest,package,digest,signer FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
-      if(!item)throw new Fault(404,'插件版本不存在');
-      const pkg=Buffer.from(item.package as Uint8Array);
-      if(digest(pkg)!==item.digest)throw new Fault(503,'已存储插件包摘要校验失败');
-      let manifest:PluginManifest;
-      try{manifest=validatePluginManifest(JSON.parse(unpackPluginArchive(pkg).get('package/plugin-manifest.json')!.toString('utf8')));}
-      catch{throw new Fault(503,'已存储插件包清单无效');}
-      if(canonical(manifest)!==canonical(JSON.parse(item.manifest as string)))throw new Fault(503,'插件包清单与已签名版本不一致');
-      const trusted=JSON.parse(process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS??'[]') as unknown;
-      if(!Array.isArray(trusted)||!trusted.some(k=>typeof k==='string'&&digest(Buffer.from(k,'base64'))===item.signer))throw new Fault(403,'插件签名者不再受信任');
-      if(canonical(current.resources??{})!==canonical(manifest.resources??{})||current.runtime.kind!==manifest.runtime.kind)throw new Fault(409,'版本资源或运行时不兼容');
-      if(['product.modra','product.cesium','product.openlayers'].includes(id)&&canonical(current.runtime)!==canonical(manifest.runtime))throw new Fault(409,'内置产品运行地址由部署方维护');
-      const contract=(fields:PluginManifest['config'])=>(fields??[]).map(({label:_label,...f})=>f).sort((a,b)=>a.key.localeCompare(b.key));
-      if(canonical(contract(current.config))!==canonical(contract(manifest.config)))throw new Fault(409,'配置结构不兼容，拒绝切换');
+      const manifest=loadRelease(db,id,version);
+      compatible(current,manifest);
       if(current.version===version){if(canonical(current)!==canonical(manifest))throw new Fault(409,'当前版本内容不同');return {id,version,desiredState:'disabled'};}
-      const old=db.prepare('SELECT manifest FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,current.version);
-      if(!old||canonical(JSON.parse(old.manifest as string))!==canonical(current))throw new Fault(409,'请先导入当前版本签名包，确保可回滚');
+      verifyCurrent(db,current);
       const now=nextPluginUpdate(fresh.registration.updatedAt);
       db.prepare('UPDATE mcp_plugins SET manifest=?,runtime_revision=runtime_revision+1,updated_at=? WHERE id=?').run(JSON.stringify(manifest),now,id);
       db.prepare('INSERT INTO mcp_plugin_release_state(plugin_id,current_version,previous_version,updated_at) VALUES(?,?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET current_version=excluded.current_version,previous_version=excluded.previous_version,updated_at=excluded.updated_at').run(id,version,current.version,now);
@@ -171,4 +182,59 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
   });
   app.post(base+'/:version/activate',(req,res)=>res.json(activate(plugin(req),param(req,'version'))));
   app.post(base+'/rollback',(req,res)=>res.json(activate(plugin(req))));
+  app.get(base+'/upgrade', (req,res)=>{const id=plugin(req);store.getPlugin(id);res.json(store.pluginUpgrade(id));});
+  app.post(base+'/upgrade',express.json({limit:'2kb',strict:true}),async(req,res)=>{
+    const id=plugin(req),version=req.body?.version;
+    if(!registryVersion(version)||req.body?.confirmBackwardCompatible!==true)throw new Fault(400,'需要目标版本与数据向后兼容确认');
+    const operationId=randomUUID();
+    const initial=controller.get(id);
+    if(initial.desiredState!=='enabled'||initial.observedState!=='ready')throw new Fault(409,'自动升级要求当前插件正在健康运行');
+    const from=store.pluginAccessWrite(db=>{
+      const {owner,registration}=new PluginRepository(db).runtime(id);
+      if(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id))throw new Fault(409,'插件正在升级');
+      if(registration.desiredState!=='enabled'||registration.manifest.version===version)throw new Fault(409,'目标版本或运行状态无效');
+      verifyCurrent(db,registration.manifest);
+      compatible(registration.manifest,loadRelease(db,id,version));
+      db.prepare(`INSERT INTO mcp_plugin_upgrades(plugin_id,operation_id,runtime_owner,from_version,to_version,status,phase,error,updated_at)
+        VALUES(?,?,?,?,?,'running','stopping',NULL,?) ON CONFLICT(plugin_id) DO UPDATE SET operation_id=excluded.operation_id,runtime_owner=excluded.runtime_owner,from_version=excluded.from_version,to_version=excluded.to_version,status='running',phase='stopping',error=NULL,updated_at=excluded.updated_at`)
+        .run(id,operationId,owner,registration.manifest.version,version,new Date().toISOString());
+      return registration.manifest.version;
+    });
+    const phase=(value:string,status='running',error:string|null=null)=>store.pluginAccessWrite(db=>{
+      const result=db.prepare("UPDATE mcp_plugin_upgrades SET phase=?,status=?,error=?,updated_at=? WHERE plugin_id=? AND operation_id=? AND status='running'").run(value,status,error,new Date().toISOString(),id,operationId);
+      if(result.changes!==1)throw new Fault(409,'插件升级操作已变更');
+    });
+    const stop=async()=>{
+      controller.setDesiredState(id,'disabled',operationId);
+      await controller.waitForState(id,'stopped');
+    };
+    const start=async()=>{
+      controller.setDesiredState(id,'enabled',operationId);
+      await controller.waitForState(id,'ready');
+    };
+    const reason=(e:unknown)=>e instanceof Fault?e.message:'插件升级操作失败';
+    try{
+      await stop();
+      phase('switching');
+      activate(id,version,operationId);
+      phase('starting');
+      await start();
+      phase('completed','succeeded');
+      res.json(store.pluginUpgrade(id));
+    }catch(error){
+      const failure=reason(error);
+      try{
+        phase('rolling_back','running',failure);
+        await stop();
+        if(store.getPlugin(id).manifest.version!==from)activate(id,from,operationId);
+        await start();
+        phase('completed','rolled_back',failure);
+      }catch(rollbackError){
+        // Do not route an unverified target after compensation fails.
+        controller.setDesiredState(id,'disabled',operationId);
+        phase('completed','failed',failure+'；回滚失败：'+reason(rollbackError));
+      }
+      res.status(503).json(store.pluginUpgrade(id));
+    }
+  });
 }

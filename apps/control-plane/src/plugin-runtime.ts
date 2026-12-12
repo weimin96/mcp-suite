@@ -23,13 +23,15 @@ export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptio
   if (enabled !== undefined && enabled !== '0' && enabled !== '1') {
     throw new Error('MCP_CONTROL_PLUGIN_DOCKER_ENABLED 须为 0 或 1');
   }
+  const offline=env.MCP_CONTROL_PLUGIN_OFFLINE;
+  if(offline!==undefined&&offline!=='0'&&offline!=='1')throw new Error('MCP_CONTROL_PLUGIN_OFFLINE 须为 0 或 1');
   const managed=env.MCP_CONTROL_MANAGED_RESOURCES;
   if(managed!==undefined&&managed!=='0'&&managed!=='1')throw new Error('MCP_CONTROL_MANAGED_RESOURCES 须为 0 或 1');
   if(managed==='1'&&enabled!=='1')throw new Error('托管资源需要启用 Docker');
   return {
     masterKey: pluginMasterKey(env),
     docker: enabled === '1'
-      ? new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock',undefined,managed==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined)
+      ? new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock',undefined,managed==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined,offline==='1')
       : undefined,
   };
 }
@@ -100,6 +102,7 @@ export class PluginRuntimeController {
   start() {
     if (this.shutdown) return;
     this.release = this.store.acquirePluginRuntime();
+    try{this.store.interruptPluginUpgrades();}catch(error){this.release();this.release=undefined;throw error;}
     this.shutdown = new AbortController();
     this.tick();
     this.timer = setInterval(() => this.tick(), Math.min(this.pollMs, 1000));
@@ -262,6 +265,7 @@ export class PluginRuntimeController {
   }
 
   async resolve(id: string): Promise<PluginTarget> {
+    if(this.store.pluginUpgrade(id)?.status==='running')throw new Fault(503,'插件正在升级');
     const record = this.store.getPluginRuntime(id);
     const observed = this.observations.get(id);
     if (!this.shutdown || this.shutdown.signal.aborted || record.registration.desiredState !== 'enabled' ||
@@ -271,7 +275,9 @@ export class PluginRuntimeController {
     return {...observed.target};
   }
 
-  setDesiredState(id: string, state: PluginDesiredState) {
+  setDesiredState(id: string, state: PluginDesiredState,operationId?:string) {
+    if(operationId===undefined)this.store.assertNoPluginUpgrade(id);
+    else if(this.store.pluginUpgrade(id)?.operationId!==operationId||this.store.pluginUpgrade(id)?.status!=='running')throw new Fault(409,'升级操作已变更');
     if(state==='enabled')this.options.assertCanRun?.(id);
     this.store.setPluginDesiredState(id, state);
     this.schedule(id, true);
@@ -279,6 +285,7 @@ export class PluginRuntimeController {
   }
 
   updateConfig(id: string, body: unknown) {
+    this.store.assertNoPluginUpgrade(id);
     const result = this.config.update(id, body);
     this.schedule(id);
     return result;
@@ -291,27 +298,33 @@ export class PluginRuntimeController {
     return this.get(id);
   }
 
-  async restart(id: string) {
-    this.options.assertCanRun?.(id);
-    if (!this.shutdown || this.shutdown.signal.aborted) throw new Fault(503, '插件运行控制器未启动');
-    const record = this.store.restartPlugin(id);
-    const signal=this.shutdown.signal;
-    const deadline=Date.now()+45_000;
-    let result=await this.recover(id);
-    // Container start confirms process creation, not application readiness.
-    // Observe the existing retry schedule without resetting its failure budget.
+  async waitForState(id:string,wanted:'ready'|'stopped',timeoutMs=60_000){
+    if(!this.shutdown||this.shutdown.signal.aborted)throw new Fault(503,'插件运行控制器未启动');
+    const record=this.store.getPluginRuntime(id),signal=this.shutdown.signal,deadline=Date.now()+timeoutMs;
+    // Observe the existing retry schedule; do not reset the failure budget.
+    this.schedule(id);
     while(true){
       if(signal.aborted||!same(record,this.store.getPluginRuntime(id)))throw new Fault(409,'插件运行期望已变更');
-      if(result.observedState==='ready')return result;
+      const result=this.get(id);
+      if(result.observedState===wanted)return result;
       const observation=this.observations.get(id);
-      if(Date.now()>=deadline||observation?.due===Infinity)throw new Fault(503,result.lastError??'插件尚未就绪');
-      try{await sleep(200,undefined,{signal});}catch{throw new Fault(409,'插件运行控制器已停止');}
+      if(Date.now()>=deadline||observation?.due===Infinity)throw new Fault(503,result.lastError??'插件未达到期望状态');
+      try{await sleep(100,undefined,{signal});}catch{throw new Fault(409,'插件运行控制器已停止');}
       this.schedule(id);
-      result=this.get(id);
     }
   }
 
+  async restart(id: string) {
+    this.store.assertNoPluginUpgrade(id);
+    this.options.assertCanRun?.(id);
+    if (!this.shutdown || this.shutdown.signal.aborted) throw new Fault(503, '插件运行控制器未启动');
+    this.store.restartPlugin(id);
+    this.schedule(id,true);
+    return this.waitForState(id,'ready',45_000);
+  }
+
   unregister(id: string) {
+    this.store.assertNoPluginUpgrade(id);
     const record = this.store.getPluginRuntime(id);
     if (record.registration.desiredState === 'disabled' &&
         this.needsStopCheck(record) && this.view(record).observedState !== 'stopped') {

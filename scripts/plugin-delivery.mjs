@@ -11,16 +11,19 @@ async function verify(dir){
   const expected=await Promise.all(files.map(async name=>(await hash(join(dir,name)))+'  '+name));
   if(readFileSync(join(dir,'SHA256SUMS'),'utf8')!==expected.join('\n')+'\n')throw new Error('离线包 SHA-256 校验失败');
 }
-if(!output)throw new Error('build <new-directory> [additional-local-image...] | verify <directory>');
+if(!output)throw new Error('build|build-managed <new-directory> [additional-local-image...] | verify <directory>');
 const root=resolve(output);
-if(command==='build'){
+if(command==='build'||command==='build-managed'){
+  const managed=command==='build-managed';
   if(existsSync(root))throw new Error('目标目录已存在');
   if(extra.some(ref=>!(/^[a-zA-Z0-9][a-zA-Z0-9./_:@-]{0,511}$/.test(ref))))throw new Error('镜像引用无效');
   mkdirSync(root,{mode:0o700});
   try{
-    run('docker',['build','-f','apps/control-plane/Dockerfile','-t','mcp-suite/control-plane:offline','.']);
-    run('docker',['save','-o',join(root,'images.tar'),'mcp-suite/control-plane:offline',...extra]);
-    copyFileSync('deploy/plugin-compose.yml',join(root,'compose.yml'));
+    const image=managed?'mcp-suite/control-plane:managed-offline':'mcp-suite/control-plane:offline';
+    run('docker',['build','--target',managed?'managed':'standard','-f','apps/control-plane/Dockerfile','-t',image,'.']);
+    const bundled=[...new Set([image,...(managed?['postgres:16-alpine','redis:7-alpine','node:22-bookworm']:[]),...extra])];
+    run('docker',['save','-o',join(root,'images.tar'),...bundled]);
+    copyFileSync(managed?'deploy/plugin-compose-managed.yml':'deploy/plugin-compose.yml',join(root,'compose.yml'));
     copyFileSync('deploy/plugin-install.sh',join(root,'install.sh'));
     chmodSync(join(root,'install.sh'),0o700);
     const sums=await Promise.all(files.map(async name=>(await hash(join(root,name)))+'  '+name));

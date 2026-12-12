@@ -3,7 +3,7 @@ WORKDIR /suite
 COPY . .
 RUN npm ci --no-audit --no-fund
 RUN npm run build -w @mcp-suite/share-contracts && npm run build -w @mcp-suite/control-plane && npm prune --omit=dev --workspace @mcp-suite/control-plane --include-workspace-root=false
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim AS runtime
 WORKDIR /suite/apps/control-plane
 COPY --from=build /suite/node_modules /suite/node_modules
 COPY --from=build /suite/apps/control-plane/package.json ./
@@ -20,3 +20,9 @@ ENV MCP_CONTROL_SQLITE_PATH=/var/lib/mcp-control/control.sqlite
 ENV MCP_CONTROL_HOST=0.0.0.0 MCP_CONTROL_PORT=9120
 EXPOSE 9120
 CMD ["node","dist/main.js"]
+
+# Optional managed deployment includes the Docker CLI, not a Docker daemon.
+FROM docker:29-cli AS docker-cli
+FROM runtime AS managed
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+FROM runtime AS standard

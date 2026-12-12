@@ -44,9 +44,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10||version===11)) {
           this.checkState();
-          if(version===10)return;
+          if(version===11)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -63,7 +63,8 @@ export class Store {
         if(version<8)db.exec(readFileSync(new URL('../sql/008-plugin-access.sql',import.meta.url),'utf8'));
         if(version<9)db.exec(readFileSync(new URL('../sql/009-plugin-resources.sql',import.meta.url),'utf8'));
         if(version<10)db.exec(readFileSync(new URL('../sql/010-plugin-releases.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=10');
+        if(version<11)db.exec(readFileSync(new URL('../sql/011-plugin-upgrades.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=11');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -110,6 +111,7 @@ export class Store {
   async freezeAndExport(){
     return this.tx(()=>{
       this.checkState();
+      if(this.db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE status='running' LIMIT 1").get())throw new Fault(409,'插件正在升级，暂不能冻结管理写入');
       this.db.exec('UPDATE mcp_control_state SET writes_frozen=1 WHERE singleton=1');
       return {version:2,keys:this.registry.rows()};
     });
@@ -129,6 +131,21 @@ export class Store {
   }
   pluginAccessRead<T>(fn:(db:DatabaseSync)=>T):T{return this.tx(()=>fn(this.db),true);}
   pluginAccessWrite<T>(fn:(db:DatabaseSync)=>T):T{return this.write(()=>fn(this.db));}
+  pluginUpgrade(id:string){
+    return this.pluginAccessRead(db=>db.prepare('SELECT operation_id AS operationId,from_version AS fromVersion,to_version AS toVersion,status,phase,error,updated_at AS updatedAt FROM mcp_plugin_upgrades WHERE plugin_id=?').get(id)??null);
+  }
+  assertNoPluginUpgrade(id:string){
+    if(this.pluginUpgrade(id)?.status==='running')throw new Fault(409,'插件正在升级');
+  }
+  interruptPluginUpgrades(){
+    // Called under the exclusive runtime lock, before any enabled plugin is started.
+    if(!this.pluginAccessRead(db=>db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE status='running' LIMIT 1").get()))return;
+    this.pluginAccessWrite(db=>{
+      db.exec(`UPDATE mcp_plugins SET desired_state='disabled',runtime_revision=runtime_revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE EXISTS(SELECT 1 FROM mcp_plugin_upgrades u WHERE u.plugin_id=mcp_plugins.id AND u.runtime_owner=mcp_plugins.runtime_owner AND u.status='running');
+        UPDATE mcp_plugin_upgrades SET status='interrupted',phase='completed',error='控制面在升级期间中断，插件已停用；请确认数据兼容性后手动回滚或启用',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status='running';`);
+    });
+  }
   notePluginContainer(id:string,owner:string,revision:number,daemon:string|null){
     return this.tx(()=>this.plugins.setContainerDaemon(id,owner,revision,daemon));
   }

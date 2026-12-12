@@ -28,6 +28,7 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
     const {address,identity}=resourceAddress(kind,body?.endpoint);
     const credential=body?.credential;
     if(typeof credential!=='string'||!credential.length||credential.length>4096||/[\u0000\r\n]/.test(credential))throw new Fault(400,'请输入有效的资源密码');
+    store.assertNoPluginUpgrade(id);
     if(!['stopped','not_managed'].includes(controller.get(id).observedState))throw new Fault(409,'请等待插件停止后再绑定资源');
     const result=store.pluginAccessWrite(db=>{
       const {owner,containerDaemon,registration:{manifest,desiredState,updatedAt}}=new PluginRepository(db).runtime(id);

@@ -133,3 +133,78 @@ test('private registry catalog installs a trusted package and rejects mismatches
     await store.close();rmSync(dir,{recursive:true,force:true});
   }
 });
+
+test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls back an unhealthy signed target',async()=>{
+  const {Store}=await import('../src/db.js');
+  const {makeApp,config}=await import('../src/app.js');
+  const {PluginRuntimeController}=await import('../src/plugin-runtime.js');
+  const {createServer}=await import('node:http');
+  const {setTimeout:sleep}=await import('node:timers/promises');
+  const dir=mkdtempSync(join(tmpdir(),'plugin-auto-upgrade-'));
+  const store=new Store(join(dir,'control.sqlite'));await store.init();
+  const controller=new PluginRuntimeController(store,{pollMs:50,retryDelaysMs:[20,40],healthTimeoutMs:1000});
+  const admin='fixture-auto-upgrade-admin-123456';
+  let permitBadHealth:()=>void=()=>{},enteredBadHealth:()=>void=()=>{};
+  const badGate=new Promise<void>(resolve=>permitBadHealth=resolve);
+  const entered=new Promise<void>(resolve=>enteredBadHealth=resolve);
+  const upstream=createServer(async(req,res)=>{
+    if(req.url==='/bad'){enteredBadHealth();await badGate;res.writeHead(503);res.end('not ready');return;}
+    res.end('ready');
+  }).listen(0,'127.0.0.1');await once(upstream,'listening');
+  const ua=upstream.address();assert.ok(ua&&typeof ua==='object');
+  const server=makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller).listen(0,'127.0.0.1');await once(server,'listening');
+  const sa=server.address();assert.ok(sa&&typeof sa==='object');
+  const origin='http://127.0.0.1:'+ua.port,base='http://127.0.0.1:'+sa.port+'/api/admin/';
+  const pair=generateKeyPairSync('ed25519'),saved=process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;
+  process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')]);
+  mkdirSync(join(dir,'package'));
+  function envelope(version:string,path:string){
+    const current={...manifest,version,runtime:{kind:'remote',url:origin+path}};
+    writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(current));
+    const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
+    const digest=createHash('sha256').update(archive).digest('hex');
+    return {package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest:current,digest})),pair.privateKey).toString('base64'),publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()};
+  }
+  const request=(path:string,method='GET',body?:unknown)=>fetch(base+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+  const path='plugins/'+manifest.id;
+  try{
+    for(const [version,endpoint] of [['1.0.0','/old'],['1.1.0','/new'],['1.2.0','/bad']]){
+      assert.equal((await request('plugin-packages','POST',{package:envelope(version,endpoint)})).status,201);
+    }
+    controller.start();
+    controller.setDesiredState(manifest.id,'enabled');
+    await controller.waitForState(manifest.id,'ready',3000);
+    const owner=store.getPluginRuntime(manifest.id).owner;
+    assert.equal((await request(path+'/releases/upgrade','POST',{version:'1.1.0'})).status,400);
+    const upgraded=await request(path+'/releases/upgrade','POST',{version:'1.1.0',confirmBackwardCompatible:true});
+    assert.equal(upgraded.status,200,await upgraded.clone().text());
+    assert.equal((await upgraded.json()).status,'succeeded');
+    assert.equal((await controller.resolve(manifest.id)).mcpUrl,origin+'/new');
+    const failing=request(path+'/releases/upgrade','POST',{version:'1.2.0',confirmBackwardCompatible:true});
+    await Promise.race([entered,sleep(4000).then(()=>{throw Error('upgrade did not probe target');})]);
+    assert.equal((await (await request(path+'/releases/upgrade')).json()).status,'running');
+    assert.equal((await request(path+'/desired-state','PUT',{desiredState:'disabled'})).status,409);
+    assert.equal((await request(path+'/releases/activate','POST',{version:'1.0.0'})).status,409);
+    await assert.rejects(store.freezeAndExport(),{status:409});
+    await assert.rejects(controller.resolve(manifest.id),{status:503});
+    permitBadHealth();
+    const rolled=await failing;
+    assert.equal(rolled.status,503);
+    assert.equal((await rolled.json()).status,'rolled_back');
+    assert.equal(store.getPluginRuntime(manifest.id).owner,owner);
+    assert.equal((await controller.resolve(manifest.id)).mcpUrl,origin+'/new');
+    // Persist a deliberately interrupted operation and simulate process restart.
+    await controller.close();
+    store.pluginAccessWrite(db=>db.prepare("UPDATE mcp_plugin_upgrades SET status='running',phase='starting' WHERE plugin_id=?").run(manifest.id));
+    controller.start();
+    assert.equal(store.pluginUpgrade(manifest.id)?.status,'interrupted');
+    assert.equal(store.getPlugin(manifest.id).desiredState,'disabled');
+    await assert.rejects(controller.resolve(manifest.id),{status:503});
+  }finally{
+    permitBadHealth();
+    if(saved===undefined)delete process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;else process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=saved;
+    await controller.close();server.closeAllConnections();upstream.closeAllConnections();
+    await Promise.all([new Promise<void>(r=>server.close(()=>r())),new Promise<void>(r=>upstream.close(()=>r()))]);
+    await store.close();rmSync(dir,{recursive:true,force:true});
+  }
+});

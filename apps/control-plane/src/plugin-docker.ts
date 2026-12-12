@@ -36,7 +36,7 @@ export const runDocker: DockerCommand = (args, input, timeout = 5000) => new Pro
 export class PluginDockerDriver {
   private cliConfig?: string;
 
-  constructor(private readonly socket: string, private readonly run: DockerCommand = runDocker, private readonly managedImages?:ManagedImages) {
+  constructor(private readonly socket: string, private readonly run: DockerCommand = runDocker, private readonly managedImages?:ManagedImages,private readonly offline=false) {
     if (!/^unix:\/\/\/[^\s?#]+$/.test(socket)) {
       throw new Error('MCP_CONTROL_PLUGIN_DOCKER_HOST 须为本机 unix:/// 形式的 Docker 地址');
     }
@@ -134,6 +134,7 @@ export class PluginDockerDriver {
     try {
       proof = await inspect();
     } catch {
+      if(this.offline)throw new Fault(503,'离线模式：插件镜像尚未导入');
       await this.command('无法拉取插件镜像', ['image','pull',image], undefined, 45_000);
       proof = await inspect();
     }

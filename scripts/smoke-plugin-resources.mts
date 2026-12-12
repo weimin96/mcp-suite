@@ -2,13 +2,14 @@
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Store} from '../apps/control-plane/src/db.js';
 import {PluginConfig} from '../apps/control-plane/src/plugin-config.js';
 import {PluginDockerDriver} from '../apps/control-plane/src/plugin-docker.js';
+import {pluginDataBackup} from '../apps/control-plane/src/plugin-data-backup.js';
 import {managedNetwork} from '../apps/control-plane/src/plugin-managed-resources.js';
 const docker=(args:string[],input?:string)=>execFileSync('docker',args,{encoding:'utf8',input,timeout:30000,stdio:[input===undefined?'ignore':'pipe','pipe','pipe']}).trim();
 const dir=await mkdtemp(join(tmpdir(),'mcp-resource-smoke-'));
@@ -17,6 +18,7 @@ const driver=new PluginDockerDriver(docker(['context','inspect','--format','{{.E
 const master=randomBytes(32),config=new PluginConfig(store,master);
 const daemon=await driver.daemon();
 const owners:string[]=[];
+let fileVolume:string|undefined;
 try{
   for(const id of ['fixture.resources.a','fixture.resources.b']){
     store.registerPlugin({schemaVersion:1,id,version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:'node:22-bookworm',port:8080},resources:{services:['postgres','redis']}});
@@ -60,8 +62,46 @@ try{
   const serialized=JSON.stringify(store.pluginAccessRead(db=>db.prepare('SELECT secret FROM mcp_plugin_resources').all()));
   assert.ok(!serialized.includes(get(a,'postgres'))&&!serialized.includes(get(a,'redis')));
   console.log('PASS real PostgreSQL role/data isolation, Redis credential/data isolation, no published resource ports, restart persistence and encrypted credentials');
+  const owner=owners[0],plugin='fixture.resources.a';
+  const backupDir=join(dir,'business-backup');
+  const backupEnv={...process.env,MCP_CONTROL_PLUGIN_DOCKER_HOST:docker(['context','inspect','--format','{{.Endpoints.docker.Host}}'])};
+  await assert.rejects(pluginDataBackup('backup',join(dir,'control.sqlite'),plugin,backupDir,backupEnv),/停用/);
+  fileVolume='mcp-plugin-'+owner+'-'+'1'.repeat(32);
+  docker(['volume','create','--label','io.mcp-suite.runtime.owner='+owner,fileVolume]);
+  docker(['run','--rm','--network','none','--mount','type=volume,src='+fileVolume+',dst=/data','node:22-bookworm','sh','-c','printf fixture-document > /data/report.txt']);
+  await driver.stopResources(owner,a,()=>{});
+  store.setPluginDesiredState(plugin,'disabled');
+  const lock=store.acquirePluginRuntime();
+  try{await assert.rejects(pluginDataBackup('backup',join(dir,'control.sqlite'),plugin,backupDir,backupEnv),/已由其他插件运行控制器/);}finally{lock();}
+  const saved=await pluginDataBackup('backup',join(dir,'control.sqlite'),plugin,backupDir,backupEnv);
+  assert.equal(saved.volumes,3);
+  await assert.rejects(pluginDataBackup('restore',join(dir,'control.sqlite'),plugin,backupDir,backupEnv),/已存在/);
+  // Simulate loss of fixture volumes only; never remove a non-fixture resource.
+  for(const kind of ['postgres','redis']){
+    const name='mcp-resource-'+owner+'-'+kind;
+    assert.equal(docker(['inspect','--format','{{index .Config.Labels "io.mcp-suite.resource.owner"}}',name]),owner);
+    assert.equal(docker(['inspect','--format','{{.State.Running}}',name]),'false');
+    docker(['rm',name]);docker(['volume','rm',name+'-data']);
+  }
+  docker(['volume','rm',fileVolume]);
+  const archivePath=join(backupDir,fileVolume+'.tar');
+  const original=await readFile(archivePath);
+  const corrupted=Buffer.from(original);corrupted[0]^=1;
+  await writeFile(archivePath,corrupted);
+  await assert.rejects(pluginDataBackup('restore',join(dir,'control.sqlite'),plugin,backupDir,backupEnv),/校验失败/);
+  await writeFile(archivePath,original);
+  assert.equal((await pluginDataBackup('restore',join(dir,'control.sqlite'),plugin,backupDir,backupEnv)).volumes,3);
+  store.setPluginDesiredState(plugin,'enabled');
+  await start(plugin,owner);
+  assert.equal(pg(owner,get(a,'postgres'),'SELECT value FROM proof;'),'alpha');
+  assert.equal(redis(owner,get(a,'redis'),'GET','proof'),'alpha');
+  assert.equal(docker(['run','--rm','--network','none','--mount','type=volume,src='+fileVolume+',dst=/data,readonly','node:22-bookworm','cat','/data/report.txt']),'fixture-document');
+  assert.equal(pg(owners[1],get(b,'postgres'),"SELECT to_regclass('public.proof') IS NULL;"),'t');
+  console.log('PASS real cold backup, tamper rejection, no overwrite, restore PostgreSQL, Redis and file contents');
+
 }finally{
   driver.close();await store.close();
+  if(fileVolume){try{if(docker(['volume','inspect','--format','{{index .Labels "io.mcp-suite.runtime.owner"}}',fileVolume])===owners[0])docker(['volume','rm',fileVolume]);}catch{}}
   for(const owner of owners){
     for(const kind of ['postgres','redis']){
       const name='mcp-resource-'+owner+'-'+kind;

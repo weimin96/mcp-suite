@@ -12,7 +12,10 @@ try{await db.init();}catch{await db.close();console.error('控制面数据库初
 const license=pluginLicense({...process.env,MCP_CONTROL_DATA_DIR:process.env.MCP_CONTROL_DATA_DIR??dirname(sqlitePath(process.env))});
 const controller=new PluginRuntimeController(db,{...runtimeOptions,assertCanRun:id=>license.assertCanEnable(id)});
 let app;
-try{app=makeApp(db,secrets,controller,license);controller.start();}
+try{
+  if(process.env.MCP_CONTROL_MANAGED_RESOURCES==='1')await runtimeOptions.docker?.daemon();
+  app=makeApp(db,secrets,controller,license);controller.start();
+}
 catch{await controller.close();await db.close();console.error('控制面应用或插件运行控制器初始化失败');process.exit(1);}
 const server=app.listen(Number(raw),host,()=>{
   const addr=server.address();if(addr&&typeof addr==='object')console.log('Control Plane listening at http://'+(host.includes(':')?'['+host+']':host)+':'+addr.port);

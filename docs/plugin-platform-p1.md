@@ -31,7 +31,7 @@ superuser，Redis 使用独立 ACL 账户。凭据在创建资源前加密写入
 由运维保证外部账户实际权限及数据库网络可达。外部资源密码更新保留 resourceId，
 不允许覆盖绑定为另一账户。托管资源凭据由平台管理。启停、版本切换和注销不删除
 资源卷；注销后旧账户和卷保留，重新注册生成新 owner，不自动复用旧资源。
-资源容器停用后保留，重新启用时恢复。当前不提供自动清理、资源迁移或数据库逻辑备份，
+资源容器停用后保留，重新启用时恢复。当前不提供自动清理、跨主机资源迁移或数据库逻辑备份。停机物理备份见下文；
 不能以控制面 SQLite 快照代替业务数据备份。
 
 ### 插件发布与仓库
@@ -52,7 +52,10 @@ superuser，Redis 使用独立 ACL 账户。凭据在创建资源前加密写入
 版本为不可变记录。先导入当前版本签名包与目标版本，停用插件并等待确认停止，
 然后切换版本。相容的配置合同、资源合同、运行时类型及 owner、API Key、数据保留；
 不相容合同拒绝切换。切换后显式启用并检查健康状态。若失败，先停用再选择上一签名版本
-回滚。此流程不是自动在线升级，也不自动回滚业务数据库 Schema。
+回滚。此流程仍可用于手动切换。健康运行的插件可在后台确认业务数据向后兼容后执行自动升级：
+停用并等待确认、切换签名版本、启用并等待健康检查。失败自动回滚到原版本；回滚失败保持停用。
+升级期间阻止网关调用、其他管理写入和冻结。操作状态持久化，控制面异常重启时将未完成操作标为中断并停用，须人工核对恢复。
+自动升级有短时停机，不自动回滚业务数据库 Schema；不兼容的迁移必须单独备份与验证。
 
 ### License 和客户交付
 
@@ -73,8 +76,43 @@ node scripts/plugin-delivery.mjs verify /absolute/new-bundle
 `./install.sh install`。以 `MCP_CONTROL_INSTALL_DIR`、`MCP_CONTROL_COMPOSE_PROJECT` 指定
 独立安装目录及 Compose 项目。升级用 `./install.sh upgrade`，会先生成一致性 SQLite 快照；
 `./install.sh backup /new/absolute/snapshot.sqlite` 备份注册表；卸载保留数据卷。
-必须分别安全保存主密钥及业务数据备份。当前交付 Compose 为远程插件控制面模式；
-容器托管模式的客户机部署需按宿主机运行方案配置，尚不包含一键安装。
+必须分别安全保存主密钥及业务数据备份。标准 Compose 为远程插件控制面模式。Linux 托管模式使用下面的独立离线包。
+
+## 业务数据停机备份与恢复
+
+在同一 Docker 守护进程、同一插件登记实例和签名版本下，停止目标插件及所有托管资源，
+再停止控制面。工具取得实际注册表的独占运行锁，拒绝启用、运行中或仍被占用的数据卷。
+使用本地 `node:22-bookworm` 辅助镜像（可通过 `MCP_CONTROL_BACKUP_IMAGE` 指定）。
+通过 Docker named volume 流式归档 PostgreSQL、Redis 及插件文件卷；归档目录与 SQLite
+主密钥均应单独安全保存，备份可能含敏感业务数据。工具检查 SHA-256、大小、资源归属
+及业务数据库镜像 ID；备份清单最后生成，防止不完整备份被恢复。
+
+```sh
+node apps/control-plane/dist/plugin-data-backup.js backup /absolute/control.sqlite plugin.id /absolute/new-backup
+node apps/control-plane/dist/plugin-data-backup.js restore /absolute/control.sqlite plugin.id /absolute/verified-backup
+```
+
+恢复仅创建尚不存在的目标卷，不清空或覆盖任何已有卷。实际故障恢复前应先安全保全旧卷，
+由管理员明确解除已停止容器对目标卷的引用，再处理缺失卷。使用完全相同的数据库镜像和
+加密主密钥，恢复后启动控制面并启用插件验收业务数据。外部数据库/Redis 不受该工具管理。
+这是同实例物理恢复，不是跨版本数据库迁移，不支持热备或跨守护进程迁移。
+
+## Linux 完整托管离线包
+
+```sh
+node scripts/plugin-delivery.mjs build-managed /absolute/new-managed-bundle <local-plugin-image> ...
+node scripts/plugin-delivery.mjs verify /absolute/new-managed-bundle
+```
+
+包内含带 Docker CLI 的控制面镜像、PostgreSQL 16、Redis 7、备份辅助镜像和所指定的
+本地插件镜像。发布前须为客户目标 CPU 架构准备镜像。设置安装目录 `.env`，
+增加 `MCP_CONTROL_DOCKER_GID`（Docker socket 的数字 GID），可选
+`MCP_CONTROL_DOCKER_SOCKET`；需 Linux Docker Engine 28+ 与 Compose。
+管理端口默认绑定回环。控制面拥有 Docker socket 的主机管理权限，仅交付给可信管理员，
+插件本身不挂载 socket。安装验证客户许可及控制面到随机宿主机回环端口的真实连通性。
+失败会停止控制面并保留数据卷，不会更改宿主机网络配置。离线模式缺少镜像时报错，
+不隐式拉取。Docker Desktop host 网络因宿主与 Linux VM 的网络差异可能不支持该模式；
+Mac 开发继续使用宿主机原生控制面。最终客户 Linux 安装成功需在目标环境验收。
 
 ## 验证入口
 
@@ -88,6 +126,8 @@ node scripts/smoke-plugin-container.mjs
 MCP_SMOKE_MANAGED_RESOURCES=1 node scripts/smoke-plugin-container.mjs
 npm run smoke:ppt
 node scripts/smoke-plugin-delivery.mjs
+MCP_SMOKE_SIGNED_UPGRADE=1 node scripts/smoke-plugin-container.mjs
+node scripts/smoke-plugin-managed-delivery.mjs
 ```
 
 Docker smoke 使用唯一 fixture owner 和 Compose 项目，清理其专属资源。PPT MCP

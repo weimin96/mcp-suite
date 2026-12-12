@@ -220,7 +220,7 @@ export function pluginAdmin(root,text){
     message(detail.releaseStatus,'正在加载版本…');
     detail.releaseList.replaceChildren();
     try{
-      const [data,versionState]=await Promise.all([state.request(endpoint(detail.id)+'/releases','GET',undefined,read.signal),state.request(endpoint(detail.id)+'/releases/state','GET',undefined,read.signal)]);
+      const [data,versionState,operation]=await Promise.all([state.request(endpoint(detail.id)+'/releases','GET',undefined,read.signal),state.request(endpoint(detail.id)+'/releases/state','GET',undefined,read.signal),state.request(endpoint(detail.id)+'/releases/upgrade','GET',undefined,read.signal)]);
       if(!read.active())return;
       const releases=Array.isArray(data)?data:data.releases;
       if(!Array.isArray(releases))throw new Error('接口未返回版本列表');
@@ -239,11 +239,14 @@ export function pluginAdmin(root,text){
         if(item.version!==currentVersion){
           const action=item.version===previous?'回滚':direction>0?'升级':'激活';
           const control=button(action==='回滚'?'回滚到此版本':action,event=>void activateRelease(state,detail,item.version,action,event.currentTarget));
+          control.disabled=operation?.status==='running';
           row.append(control);
         }
         return row;
       }));
-      message(detail.releaseStatus,'');
+      const labels={running:'升级中',succeeded:'升级成功',rolled_back:'升级失败，已回滚',failed:'升级失败，插件已停用',interrupted:'升级中断，插件已停用'};
+      const phases={stopping:'停止旧版本',switching:'切换版本',starting:'等待新版本就绪',rolling_back:'正在回滚'};
+      message(detail.releaseStatus,operation?[labels[operation.status],operation.status==='running'?phases[operation.phase]:null,operation.error].filter(Boolean).join(' · '):'');
     }catch(error){
       if(read.active())message(detail.releaseStatus,'版本加载失败：'+error.message);
     }finally{read.finish();}
@@ -254,9 +257,27 @@ export function pluginAdmin(root,text){
     void run(state,control,detail.releaseStatus,async()=>{
       for(const button of detail.releaseList.querySelectorAll('button'))button.disabled=true;
       try{
-        const record=state.records.find(item=>item.manifest.id===detail.id);
-        if(record?.desiredState!=='disabled'||!['stopped','not_managed'].includes(record?.observedState))throw new Error('请先停用插件，等待停止后再切换版本');
-        await state.request(endpoint(detail.id)+'/releases/activate','POST',{version});
+        const latestRecord=await state.request(endpoint(detail.id),'GET');
+        if(current!==state||state.detail!==detail)return;
+        if(latestRecord.desiredState==='enabled'&&latestRecord.observedState==='ready'){
+          if(!confirm('切换到 '+version+' 将短暂停止服务。确认新旧版本业务数据向后兼容，可安全回滚？'))return;
+          message(detail.releaseStatus,'正在停止、切换及检查新版本…');
+          try{await state.request(endpoint(detail.id)+'/releases/upgrade','POST',{version,confirmBackwardCompatible:true});}
+          catch(error){
+            if(current!==state||state.detail!==detail)return;
+            await refreshPlugins(state);
+            const latest=state.records.find(item=>item.manifest.id===detail.id);
+            if(current===state&&state.detail===detail&&latest){
+              selectDetail(state,latest);await loadReleases(state,state.detail,latest);
+              const operation=await state.request(endpoint(latest.manifest.id)+'/releases/upgrade','GET').catch(()=>null);
+              if(current===state&&state.detail?.id===latest.manifest.id&&!operation?.error)message(state.detail.releaseStatus,error.message);
+            }
+            return;
+          }
+        }else{
+          if(latestRecord.desiredState!=='disabled'||!['stopped','not_managed'].includes(latestRecord.observedState))throw new Error('请等待插件就绪或确认停用后再切换版本');
+          await state.request(endpoint(detail.id)+'/releases/activate','POST',{version});
+        }
         if(current!==state||state.detail!==detail)return;
         await refreshPlugins(state);
         const latest=state.records.find(item=>item.manifest.id===detail.id);
