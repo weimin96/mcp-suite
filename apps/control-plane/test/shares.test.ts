@@ -27,7 +27,7 @@ test('a share public origin must be a credential-free HTTP(S) base',()=>{
     'https://share.example.test/apps');
 });
 
-test('existing v1 through v4 control databases upgrade to v5 and gain the share tables',async t=>{
+test('existing v1 through v4 control databases upgrade and gain the share tables',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'mcp-share-migration-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const scripts=['001-registry.sql','002-default-layers.sql','003-spaces.sql','004-catalog-epoch.sql'];
@@ -48,7 +48,7 @@ test('existing v1 through v4 control databases upgrade to v5 and gain the share 
     }finally{await store.close();}
     const proof=new DatabaseSync(file,{readOnly:true});
     try{
-      assert.equal(proof.prepare('PRAGMA user_version').get()?.user_version,5);
+      assert.equal(proof.prepare('PRAGMA user_version').get()?.user_version,6);
       assert.equal(proof.prepare('SELECT writes_frozen AS frozen FROM mcp_control_state WHERE singleton=1').get()?.frozen,1);
       const tables=proof.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('mcp_work_refs','mcp_share_links') ORDER BY name").all().map(row=>row.name);
       assert.deepEqual(tables,['mcp_share_links','mcp_work_refs']);

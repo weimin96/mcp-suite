@@ -4,6 +4,7 @@ import {controlProducts,isControlProduct,isControlUuid,type ControlProduct,type 
 import {validateSharePublicBase} from '@mcp-suite/share-contracts';
 import {Fault, nameOf, grantsOf, beatOf} from './model.js';
 import {mountCatalogs} from './default-layer-routes.js';
+import {mountPlugins} from './plugin-routes.js';
 import {mountShares} from './share-routes.js';
 import {adapterAccess,authenticated} from './adapter-access.js';
 import type {Store} from './db.js';
@@ -36,6 +37,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   app.use('/api/control/v1',(req,_res,next)=>req.get('origin')?next(new Fault(403,'仅支持服务端调用')):next());
   app.get('/api/admin/products',(_req,res)=>res.json({products:adapters.products}));
   mountCatalogs(app,store,adapters);
+  mountPlugins(app,store);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountShares(app,store,adapters,secrets.sharePublicBase);
   const adapter:RequestHandler=(req,res,next)=>{

@@ -2,9 +2,11 @@ import {constants,closeSync,fstatSync,mkdirSync,openSync,readFileSync} from 'nod
 import {dirname,isAbsolute} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import type {ControlProduct,DefaultLayerTree,MapProduct,RuntimeHeartbeat} from '@mcp-suite/control-contracts';
+import type {PluginDesiredState,PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import type {ShareCreateRequest,ShareProduct,ShareUpdateRequest} from '@mcp-suite/share-contracts';
 import {CatalogRepository} from './default-layers.js';
 import {Fault,type Key} from './model.js';
+import {PluginRepository} from './plugins.js';
 import {RegistryRepository} from './registry.js';
 import {RuntimeObservationRepository} from './runtime-observations.js';
 import {ShareRepository} from './shares.js';
@@ -39,9 +41,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6)) {
           this.checkState();
-          if(version===5)return;
+          if(version===6)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -53,7 +55,8 @@ export class Store {
         if(version<3)db.exec(readFileSync(new URL('../sql/003-spaces.sql',import.meta.url),'utf8'));
         if(version<4)db.exec(readFileSync(new URL('../sql/004-catalog-epoch.sql',import.meta.url),'utf8'));
         if(version<5)db.exec(readFileSync(new URL('../sql/005-shares.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=5');
+        if(version<6)db.exec(readFileSync(new URL('../sql/006-plugins.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=6');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -105,6 +108,13 @@ export class Store {
     });
   }
   async thaw(){this.tx(()=>{this.checkState();this.db.exec('UPDATE mcp_control_state SET writes_frozen=0 WHERE singleton=1');});}
+
+  private get plugins(){return new PluginRepository(this.db);}
+  listPlugins(){return this.plugins.list();}
+  getPlugin(id:string){return this.plugins.get(id);}
+  registerPlugin(manifest:PluginManifest){return this.write(()=>this.plugins.register(manifest));}
+  setPluginDesiredState(id:string,state:PluginDesiredState){return this.write(()=>this.plugins.setDesiredState(id,state));}
+  unregisterPlugin(id:string){return this.write(()=>this.plugins.unregister(id));}
 
   private get observations(){return new RuntimeObservationRepository(this.db);}
   async heartbeat(product:ControlProduct,heartbeat:RuntimeHeartbeat){
