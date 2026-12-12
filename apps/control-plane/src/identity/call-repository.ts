@@ -105,12 +105,22 @@ export class CallRepository {
     }
     const now=new Date().toISOString(),expiresAt=new Date(Math.min(Date.now()+ttlSeconds*1000,Date.parse(row.expiresAt))).toISOString();
     if(Date.parse(expiresAt)-Date.now()<1000)throw new Fault(401,'授权即将过期');
-    this.db.prepare(`DELETE FROM mcp_plugin_call_leases WHERE expires_at<=? OR NOT EXISTS(
-      SELECT 1 ${grants} WHERE g.id=mcp_plugin_call_leases.grant_id AND ${leasable}
-      AND mcp_plugin_call_leases.source_revision=s.runtime_revision
-      AND mcp_plugin_call_leases.target_revision=t.runtime_revision)`).run(now,now);
-    if(Number(this.db.prepare('SELECT count(*) AS n FROM mcp_plugin_call_leases WHERE grant_id=?').get(row.id)?.n)>=8||
-      Number(this.db.prepare('SELECT count(*) AS n FROM mcp_plugin_call_leases').get()?.n)>=4096)throw new Fault(429,'调用租约数量已达上限');
+    // Ordinary renewals use the expiry and grant indexes only. A global
+    // validation sweep is needed solely when reclaiming the fleet-wide cap.
+    this.db.prepare('DELETE FROM mcp_plugin_call_leases WHERE expires_at<=?').run(now);
+    this.db.prepare('DELETE FROM mcp_plugin_call_leases WHERE grant_id=? AND (source_revision<>? OR target_revision<>?)')
+      .run(row.id,row.sourceRevision,row.targetRevision);
+    const atCapacity=()=>Number(this.db.prepare('SELECT count(*) AS n FROM mcp_plugin_call_leases').get()?.n)>=4096;
+    if(atCapacity()){
+      this.db.prepare(`DELETE FROM mcp_plugin_call_leases WHERE NOT EXISTS(
+        SELECT 1 ${grants} WHERE g.id=mcp_plugin_call_leases.grant_id AND ${leasable}
+        AND mcp_plugin_call_leases.source_revision=s.runtime_revision
+        AND mcp_plugin_call_leases.target_revision=t.runtime_revision)`).run(now);
+      if(atCapacity())throw new Fault(429,'调用租约数量已达上限');
+    }
+    if(Number(this.db.prepare('SELECT count(*) AS n FROM mcp_plugin_call_leases WHERE grant_id=?').get(row.id)?.n)>=8){
+      throw new Fault(429,'调用租约数量已达上限');
+    }
     const key='mcpcall_'+randomBytes(32).toString('base64url');
     this.db.prepare('INSERT INTO mcp_plugin_call_leases(id,grant_id,key_hash,source_revision,target_revision,created_at,expires_at) VALUES(?,?,?,?,?,?,?)')
       .run(randomUUID(),row.id,digest(key),row.sourceRevision,row.targetRevision,now,expiresAt);

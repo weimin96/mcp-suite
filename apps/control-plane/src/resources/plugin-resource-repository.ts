@@ -104,8 +104,7 @@ export class PluginResourceRepository {
   }
 
   managed(id:string,daemon:string,create:boolean,readSecrets=true) {
-    const read=(db:DatabaseSync)=>{
-      const {owner}=new PluginRepository(db).runtime(id);
+    const read=(db:DatabaseSync,owner:string)=>{
       const records=db.prepare("SELECT kind,secret,daemon FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed'").all(owner);
       return records.map(record=>{
         if(record.daemon!==daemon)throw new Fault(503,'托管资源属于其他 Docker 守护进程');
@@ -113,15 +112,22 @@ export class PluginResourceRepository {
         return {kind,password:readSecrets?this.codec.openResource(owner,kind,String(record.secret)):''};
       });
     };
-    const missing=this.store.pluginAccessRead(db=>{
-      const {owner,registration:{manifest}}=new PluginRepository(db).runtime(id);
-      const bound=db.prepare('SELECT kind FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner);
-      return (manifest.resources?.services??[]).some(kind=>!bound.some(row=>row.kind===kind));
+    const snapshot=this.store.pluginAccessRead(db=>{
+      const {owner,revision,registration:{manifest}}=new PluginRepository(db).runtime(id);
+      if(create&&manifest.resources?.services?.length){
+        const bound=db.prepare('SELECT kind FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner);
+        if(manifest.resources.services.some(kind=>!bound.some(row=>row.kind===kind)))return {owner,revision};
+      }
+      return {owner,revision,records:read(db,owner)};
     });
-    if(create&&missing){
-      return this.store.pluginAccessWrite(db=>{
-        const {owner,registration:{manifest,desiredState}}=new PluginRepository(db).runtime(id);
-        if(desiredState!=='enabled'||manifest.runtime.kind!=='container')throw new Fault(409,'插件运行期望已变更');
+    if(snapshot.records)return snapshot.records;
+    // Assignments can race another writer between the read and reservation.
+    // Do not allocate on behalf of a replacement or a newer runtime intent.
+    return this.store.pluginAccessWrite(db=>{
+        const {owner,revision,registration:{manifest,desiredState}}=new PluginRepository(db).runtime(id);
+        if(owner!==snapshot.owner||revision!==snapshot.revision||desiredState!=='enabled'||manifest.runtime.kind!=='container'){
+          throw new Fault(409,'插件运行期望已变更');
+        }
         for(const kind of manifest.resources?.services??[]){
           if(db.prepare('SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND kind=?').get(owner,kind))continue;
           const host='mcp-resource-'+owner+'-'+kind;
@@ -131,10 +137,8 @@ export class PluginResourceRepository {
           db.prepare("INSERT INTO mcp_plugin_resources(plugin_id,runtime_owner,kind,resource_id,endpoint,account_identity,secret,created_at,mode,daemon) VALUES(?,?,?,?,?,?,?,?,'managed',?)")
             .run(id,owner,kind,randomUUID(),address,identity,this.codec.sealResource(owner,kind,password),new Date().toISOString(),daemon);
         }
-        return read(db);
-      });
-    }
-    return this.store.pluginAccessRead(read);
+        return read(db,owner);
+    });
   }
 
   runtimeRows(db:DatabaseSync,owner:string){

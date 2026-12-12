@@ -1,3 +1,4 @@
+import {PluginConfigRepository} from './configuration/plugin-config-repository.js';
 import {PluginResourceRepository} from './resources/plugin-resource-repository.js';
 import {resourceConnection,type ResourceKind} from './plugin-resource-address.js';
 import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
@@ -32,11 +33,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype;
 }
 
-function rows(db: DatabaseSync, id: string) {
-  return new Map(db.prepare('SELECT key,value,is_secret FROM mcp_plugin_config WHERE plugin_id=?').all(id)
-    .map(row => [row.key as string, {value: row.value as string, secret: row.is_secret === 1}]));
-}
-
 function storedValue(field: PluginConfigField, value: string) {
   const parsed: unknown = JSON.parse(value);
   if (!isPluginConfigValue(field, parsed)) throw new Fault(503, '插件配置存储无效');
@@ -48,7 +44,9 @@ export class PluginConfig {
   readonly resources:PluginResourceRepository;
   constructor(private readonly store: Store, private readonly key?: Buffer) {
     this.workload=new WorkloadIdentities(key);
-    this.resources=new PluginResourceRepository(store,this);
+    this.resources=new PluginResourceRepository(store,{
+      sealResource:this.sealResource.bind(this),openResource:this.openResource.bind(this),
+    });
   }
 
   private masterKey() {
@@ -81,7 +79,7 @@ export class PluginConfig {
   }
 
   private view(db: DatabaseSync, id: string) {
-    const stored = rows(db, id);
+    const stored = new PluginConfigRepository(db,id).read();
     const {manifest,owner,configRevision} = new PluginRepository(db).get(id);
     const fields = manifest.config ?? [];
     const values: Record<string, PluginConfigValue> = {};
@@ -110,7 +108,8 @@ export class PluginConfig {
       const {registration,owner}=plugins.runtime(id);
       const {manifest}=registration;
       const fields = new Map(manifest.config?.map(field => [field.key, field]));
-      const stored = rows(db, id);
+      const repository=new PluginConfigRepository(db,id);
+      const stored=repository.read();
       let changed = false, upstreamChanged=false;
       for (const [key, value] of Object.entries(patch)) {
         const field = fields.get(key);
@@ -122,7 +121,7 @@ export class PluginConfig {
         }
         if (value === null) {
           if (field.required) throw new Fault(400, '必填配置不可清除');
-          if(db.prepare('DELETE FROM mcp_plugin_config WHERE plugin_id=? AND key=?').run(id,key).changes !== 0){
+          if(repository.clear(key)){
             changed=true;
             upstreamChanged ||= key===PLUGIN_UPSTREAM_TOKEN_KEY;
           }
@@ -132,10 +131,7 @@ export class PluginConfig {
         const secret = field.type === 'secret';
         const encoded = secret ? this.seal(owner, key, String(value)) : JSON.stringify(value);
         if (!secret && (previous?.value === encoded || (!previous && value === field.default))) continue;
-        db.prepare(`
-          INSERT INTO mcp_plugin_config (plugin_id,key,value,is_secret) VALUES (?,?,?,?)
-          ON CONFLICT(plugin_id,key) DO UPDATE SET value=excluded.value,is_secret=excluded.is_secret
-        `).run(id, key, encoded, Number(secret));
+        repository.put(key,encoded,secret);
         changed = true;
         upstreamChanged ||= key===PLUGIN_UPSTREAM_TOKEN_KEY;
       }
@@ -149,7 +145,8 @@ export class PluginConfig {
   // decrypt and re-encrypt rather than copying ciphertext between fields.
   migrateKeys(db:DatabaseSync,id:string,owner:string,rename:ReadonlyMap<string,string>){
     if(!rename.size)return;
-    const current=rows(db,id);
+    const repository=new PluginConfigRepository(db,id);
+    const current=repository.read();
     const changes:[string,string,boolean][]=[];
     for(const [from,to] of rename){
       const row=current.get(from);
@@ -157,15 +154,14 @@ export class PluginConfig {
       const value=row.secret?this.seal(owner,to,this.open(owner,from,row.value)):row.value;
       changes.push([to,value,row.secret]);
     }
-    for(const from of rename.keys())db.prepare('DELETE FROM mcp_plugin_config WHERE plugin_id=? AND key=?').run(id,from);
-    for(const [to,value,secret] of changes)db.prepare('INSERT INTO mcp_plugin_config(plugin_id,key,value,is_secret) VALUES(?,?,?,?)').run(id,to,value,Number(secret));
+    repository.replaceRenamed(rename.keys(),changes);
   }
 
   redactLog(id:string,text:string){
     const secrets=this.store.pluginAccessRead(db=>{
       const {owner}=new PluginRepository(db).runtime(id);
       const values:string[]=[];
-      for(const [key,row] of rows(db,id))if(row.secret)values.push(this.open(owner,key,row.value));
+      for(const [key,row] of new PluginConfigRepository(db,id).read())if(row.secret)values.push(this.open(owner,key,row.value));
       for(const row of this.resources.runtimeRows(db,owner))values.push(this.openResource(owner,String(row.kind),String(row.secret)));
       return values;
     });
@@ -190,7 +186,7 @@ export class PluginConfig {
   runtime(id: string) {
     return this.store.pluginAccessRead(db => {
       const {registration: {manifest,desiredState}, owner, revision} = new PluginRepository(db).runtime(id);
-      const stored = rows(db, id);
+      const stored = new PluginConfigRepository(db,id).read();
       const env: Record<string, string> = Object.create(null);
       const fields = manifest.config ?? [];
       const tokenField = fields.find(field => field.key === PLUGIN_UPSTREAM_TOKEN_KEY && field.type === 'secret');
