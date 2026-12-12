@@ -1,13 +1,17 @@
 // Build a static registry from trusted signed packages. Serve it behind the organization's HTTPS server.
-import {mkdir,readFile,writeFile,rm} from 'node:fs/promises';
+import {gunzipSync} from 'node:zlib';
+import {mkdir,readFile,writeFile,rm,stat} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {parsePluginReleasePackage} from '../apps/control-plane/src/plugin-release-routes.js';
 import {catalogEntries} from '../apps/control-plane/src/plugin-registry.js';
 const [target,...files]=process.argv.slice(2);
-if(!target||!files.length||files.length>2000)throw Error('node --import tsx scripts/plugin-catalog.mts <new-directory> <signed-package.json...>');
+if(!target||!files.length||files.length>2000)throw Error('node --import tsx scripts/plugin-catalog.mts <new-directory> <signed-package.json|signed-package.mcpplug...>');
 const entries=[],packages=[];
 for(const file of files){
-  const text=await readFile(file,'utf8');
+  const limit=Math.ceil(16*1024*1024*4/3)+16384;
+  if((await stat(file)).size>limit)throw Error('插件包超过大小限制');
+  const raw=await readFile(file);
+  const text=(file.endsWith('.mcpplug')?gunzipSync(raw,{maxOutputLength:limit}):raw).toString('utf8');
   const pkg=parsePluginReleasePackage(JSON.parse(text));
   const {id,version,name,capabilities}=pkg.manifest;
   entries.push({id,version,name,capabilities,digest:pkg.digest});

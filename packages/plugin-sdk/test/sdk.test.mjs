@@ -46,3 +46,18 @@ test('guest execution rejects malformed JSON, times out and enforces concurrency
   assert.match((await invoke('echo',{})).content[0].text,/invalid JSON/);
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+
+test('SDK standalone deterministic signed release includes only a manifest and requires pinned images',async()=>{
+ const {generateKeyPairSync}=await import('node:crypto');
+ const {gunzipSync}=await import('node:zlib');
+ const {createReleasePackage}=await import('../src/release.mjs');
+ const key=generateKeyPairSync('ed25519').privateKey.export({type:'pkcs8',format:'pem'});
+ const manifest={schemaVersion:1,id:'fixture.release',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:'example/plugin@sha256:'+'a'.repeat(64),port:8080}};
+ const first=createReleasePackage(manifest,key),second=createReleasePackage(manifest,key);
+ assert.deepEqual(first.compressed,second.compressed);
+ assert.deepEqual(JSON.parse(gunzipSync(first.compressed)),first.envelope);
+ const tar=gunzipSync(Buffer.from(first.envelope.package,'base64'));
+ assert.equal(tar.subarray(0,100).toString().split('\0')[0],'package/plugin-manifest.json');
+ assert.throws(()=>createReleasePackage({...manifest,runtime:{...manifest.runtime,image:'example/plugin:latest'}},key),/immutable/);
+ assert.throws(()=>createReleasePackage({...manifest,unknownField:true},key));
+});

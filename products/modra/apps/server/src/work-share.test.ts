@@ -1,8 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,dirname,isAbsolute} from 'node:path';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -144,8 +144,15 @@ test('work_share_create MCP tool creates a fixed-revision anonymous link',{timeo
 
 async function startControlPlane(t:import('node:test').TestContext,root:string){
   const admin=await token(),adapter=await token();
-  const child=spawn(process.execPath,['--import','tsx','src/main.ts'],{
-    cwd:fileURLToPath(new URL('../../../../../apps/control-plane/',import.meta.url)),
+  const external=process.env.MCP_SUITE_CONTROL_FIXTURE;
+  // A split product checkout uses a separately built, trusted control-plane
+  // artifact. The monorepo development test still supports its local source.
+  const cwd=external?dirname(external):fileURLToPath(new URL('../../../../../apps/control-plane/',import.meta.url));
+  if(external&&!isAbsolute(external))throw Error('MCP_SUITE_CONTROL_FIXTURE must be an absolute built control-plane entry');
+  const entry=external??join(cwd,'src/main.ts');
+  try{assert.ok(statSync(entry).isFile());}catch{throw Error('Control-plane test fixture unavailable; set MCP_SUITE_CONTROL_FIXTURE to the separately built dist/main.js');}
+  const child=spawn(process.execPath,external?[entry]:['--import','tsx',entry],{
+    cwd,
     env:{PATH:process.env.PATH, MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',
       MCP_CONTROL_ADMIN_TOKEN:admin,MCP_CONTROL_MODRA_TOKEN:adapter,
       MCP_CONTROL_SQLITE_PATH:join(root,'control.sqlite')},

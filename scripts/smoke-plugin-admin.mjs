@@ -11,9 +11,14 @@ const session='mcp-admin-fixture-'+randomBytes(6).toString('hex');
 const token=randomBytes(32).toString('hex');
 const keys=generateKeyPairSync('ed25519'),publicKey=keys.publicKey.export({type:'spki',format:'pem'}).toString();
 const now=Date.now();
-const envelope=(issuedAt,expiresAt)=>{const payload=Buffer.from(JSON.stringify({customer:'Fixture',installationId:session,issuedAt:new Date(issuedAt).toISOString(),expiresAt:new Date(expiresAt).toISOString(),entitlements:['fixture.admin','fixture.call-target','fixture.lease-source','fixture.retained']}));return {payload:payload.toString('base64url'),signature:sign(null,payload,keys.privateKey).toString('base64url')};};
+const envelope=(issuedAt,expiresAt)=>{const payload=Buffer.from(JSON.stringify({customer:'Fixture',installationId:session,issuedAt:new Date(issuedAt).toISOString(),expiresAt:new Date(expiresAt).toISOString(),entitlements:['fixture.admin','fixture.call-target','fixture.lease-source','fixture.retained','fixture.package']}));return {payload:payload.toString('base64url'),signature:sign(null,payload,keys.privateKey).toString('base64url')};};
 const old=envelope(now-3000,now+3600000),next=envelope(now-1000,now+7200000);
 const file=join(dir,'renew.json');await writeFile(file,JSON.stringify(next),{mode:0o600});
+const packageDir=join(dir,'package');await mkdir(packageDir);
+await writeFile(join(packageDir,'plugin-manifest.json'),JSON.stringify({schemaVersion:1,id:'fixture.package',version:'1.0.0',name:'压缩包验收插件',capabilities:['mcp'],runtime:{kind:'container',image:'fixture/image@sha256:'+'a'.repeat(64),port:8080}}));
+const signingKey=join(dir,'fixture-signing.pem');await writeFile(signingKey,keys.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
+const packageFile=join(dir,'fixture.mcpplug');
+execFileSync(process.execPath,['packages/plugin-sdk/src/cli.mjs','pack',join(packageDir,'plugin-manifest.json'),signingKey,packageFile],{stdio:'ignore'});
 const archiveRoot=join(dir,'archives');await mkdir(archiveRoot,{mode:0o700});
 const archived=Buffer.from('fixture archive verification');const archiveRef='fixture-backup.tar';await writeFile(join(archiveRoot,archiveRef),archived,{mode:0o600});
 const env={PATH:process.env.PATH,AGENT_BROWSER_SESSION:session,AGENT_BROWSER_ARGS:'--use-mock-keychain'};
@@ -25,7 +30,7 @@ let registryOutput='';registry.stdout.on('data',b=>registryOutput+=b);
 for(let i=0;i<50&&!/^\d+\n$/.test(registryOutput);i++)await sleep(100);
 assert.match(registryOutput,/^\d+\n$/);const registryPort=Number(registryOutput);
 let output='',origin;
-const child=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:join(dir,'control.sqlite'),MCP_CONTROL_ARCHIVE_DIR:archiveRoot,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:dockerSocket,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(old),MCP_CONTROL_PLUGIN_REGISTRY_URL:'http://127.0.0.1:'+registryPort,MCP_CONTROL_INSTALLATION_ID:session,MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:publicKey},stdio:['ignore','pipe','pipe']});
+const child=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:join(dir,'control.sqlite'),MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([keys.publicKey.export({type:'spki',format:'der'}).toString('base64')]),MCP_CONTROL_ARCHIVE_DIR:archiveRoot,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:dockerSocket,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(old),MCP_CONTROL_PLUGIN_REGISTRY_URL:'http://127.0.0.1:'+registryPort,MCP_CONTROL_INSTALLATION_ID:session,MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:publicKey},stdio:['ignore','pipe','pipe']});
 child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
 try{
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(output);if(m){origin=m[1];break;}await sleep(100);}
@@ -94,6 +99,12 @@ try{
  browser('wait','--text','登记凭据（仅显示一次，用于换取短期调用租约）');
  const enrolled=(await (await api('plugin-call-grants')).json()).find(g=>g.sourceId==='fixture.lease-source');
  assert.equal(enrolled.mode,'lease');assert.deepEqual(enrolled.tools,['echo']);
+ browser('upload','[data-part=signed-file]',packageFile);
+ browser('click','[data-part=signed-import] button');
+ browser('wait','--text','已导入 fixture.package');
+ const installed=(await (await api('plugins')).json()).find(p=>p.manifest.id==='fixture.package');
+ assert.equal(installed.manifest.version,'1.0.0');assert.equal(installed.desiredState,'disabled');
+ console.log('PASS browser .mcpplug upload, signature admission and disabled registration');
  console.log('PASS real browser: retained archive registration and verification, lease mode validation and enrollment');
 }finally{
  try{browser('close')}catch{}

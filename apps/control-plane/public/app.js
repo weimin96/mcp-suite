@@ -49,8 +49,8 @@ function reset(){
 }
 async function api(path,{credential,method='GET',payload,signal}){
   const response=await fetch(path,{method,signal,cache:'no-store',headers:{
-    authorization:'Bearer '+credential,...(payload?{'content-type':'application/json'}:{}),
-  },body:payload?JSON.stringify(payload):undefined});
+    authorization:'Bearer '+credential,...(payload?{'content-type':payload instanceof Blob?'application/vnd.mcp-suite.plugin+gzip':'application/json'}:{}),
+  },body:payload instanceof Blob?payload:payload?JSON.stringify(payload):undefined});
   const data=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(data.error||'请求失败'),{status:response.status});
   return data;

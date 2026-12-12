@@ -1,19 +1,44 @@
 {
   "name": "@mcp-suite/plugin-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "engines": {"node": ">=22.18.0"},
-  "files": ["src", "README.md"],
-  "exports": {
-    ".": {"types":"./src/index.d.ts","import":"./src/index.mjs"},
-    "./runner": "./src/runner.mjs"
+  "engines": {
+    "node": ">=22.18.0"
   },
-  "scripts": {"build":"node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs","test":"node --test test/*.test.mjs","typecheck":"tsc --noEmit --skipLibCheck --module NodeNext --target ES2023 src/index.d.ts"},
+  "files": [
+    "src",
+    "README.md",
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./runner": "./src/runner.mjs",
+    "./manifest": {
+      "types": "./dist/plugin-manifest.d.ts",
+      "import": "./dist/plugin-manifest.js"
+    },
+    "./release": {
+      "types": "./src/release.d.ts",
+      "import": "./src/release.mjs"
+    }
+  },
+  "scripts": {
+    "build": "node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs && tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist ../control-contracts/src/plugin-manifest.ts && node --check src/release.mjs && node --check src/cli.mjs",
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit --skipLibCheck --module NodeNext --target ES2023 src/index.d.ts src/release.d.ts",
+    "prepack": "npm run build"
+  },
   "dependencies": {
     "@modelcontextprotocol/client": "^2.5.0",
     "@modelcontextprotocol/server": "^2.5.0",
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "zod": "^4.6.7"
+  },
+  "bin": {
+    "mcp-plugin": "./src/cli.mjs"
   }
 }

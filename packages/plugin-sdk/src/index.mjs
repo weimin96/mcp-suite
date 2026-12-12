@@ -14,7 +14,7 @@ export function configFromEnv(env=process.env){
   const raw=env.PLUGIN_PORT??'8080',port=Number(raw),token=env.MCP_UPSTREAM_TOKEN;
   if(!/^\d{1,5}$/.test(raw)||port>65535||!token||!tokenPattern.test(token)||token.includes(','))throw Error('PLUGIN_PORT or MCP_UPSTREAM_TOKEN is invalid');
   return {host:env.PLUGIN_HOST??'127.0.0.1',port,token,
-    resources:{postgres:env.MCP_RESOURCE_POSTGRES_URL,redis:env.MCP_RESOURCE_REDIS_URL,dataDir:env.MCP_RESOURCE_DATA_DIR}};
+    resources:{postgres:env.MCP_RESOURCE_POSTGRES_URL,redis:env.MCP_RESOURCE_REDIS_URL,redisPrefix:env.MCP_RESOURCE_REDIS_PREFIX,dataDir:env.MCP_RESOURCE_DATA_DIR}};
 }
 export async function startPlugin({name,version,register,host='127.0.0.1',port=8080,token}){
   if(!token||!tokenPattern.test(token)||token.includes(','))throw Error('MCP_UPSTREAM_TOKEN is required');
@@ -56,7 +56,7 @@ export async function callPlugin({gateway,pluginId,token,tool,arguments:args={},
   if(!['http:','https:'].includes(origin.protocol)||origin.username||origin.password||origin.pathname!=='/'||origin.search||origin.hash)throw Error('Invalid gateway origin');
   if(!Number.isInteger(timeoutMs)||timeoutMs<100||timeoutMs>60000)throw Error('Invalid timeout');
   const signal=AbortSignal.timeout(timeoutMs);
-  const client=new Client({name:'mcp-suite-plugin-sdk',version:'0.1.0'},{versionNegotiation:{mode:'legacy'}});
+  const client=new Client({name:'mcp-suite-plugin-sdk',version:'0.2.0'},{versionNegotiation:{mode:'legacy'}});
   const transport=new StreamableHTTPClientTransport(new URL('/mcp/'+encodeURIComponent(pluginId),origin),{
     requestInit:{headers:{Authorization:'Bearer '+token}},
     fetch:(input,init)=>fetch(input,{...init,redirect:'error',signal:init?.method==='DELETE'?AbortSignal.timeout(2000):init?.signal?AbortSignal.any([signal,init.signal]):signal})

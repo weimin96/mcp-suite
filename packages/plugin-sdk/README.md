@@ -80,3 +80,31 @@ next explicit call attempts a fresh exchange. A source generation change
 requires a new administrator-issued enrollment. This is not workload
 attestation or an automatic enrollment distribution mechanism. Use HTTPS or
 an appropriately protected internal network.
+
+### Independent plugin releases (0.2.0)
+
+The published SDK includes the platform's authoritative Manifest V1 validator,
+compiled into standalone JavaScript and TypeScript declarations. It does not
+require a source checkout of MCP Suite.
+
+```ts
+import {validatePluginManifest, type PluginManifest} from '@mcp-suite/plugin-sdk/manifest';
+const manifest: PluginManifest = validatePluginManifest(input);
+```
+
+The npm package includes the `mcp-plugin` CLI. Once the container has been built
+and its immutable registry digest is known:
+
+```sh
+npx --no-install mcp-plugin validate plugin-manifest.json
+npx --no-install mcp-plugin pack plugin-manifest.json /secure/signing-key.pem example.mcpplug
+```
+
+The deterministic manifest-only package contains an Ed25519-signed gzip tar
+envelope. No arbitrary project files or signing key are included. The platform
+accepts .mcpplug files in the signed install/upload form; old JSON packages
+remain supported. Keep the signing key in the publisher's environment. Image
+bytes are not embedded; the image must be present on the target daemon or
+available in the approved registry. Air-gapped image delivery is a separate
+large-artifact transport. Redis pool plugins should use
+`configFromEnv().resources.redisPrefix` for the assigned key namespace.

@@ -60,7 +60,12 @@ test('real HTTP signed installation, immutable versions, stopped upgrade and rol
     assert.equal((await request('plugin-packages','POST',{package:first})).status,200);
     assert.equal((await request('plugin-packages','POST',{package:envelope('1.0.0','https://other.example/mcp')})).status,409);
     assert.equal((await request('plugin-keys','POST',{name:'release key',grants:[manifest.id]})).status,201);
-    assert.equal((await request('plugin-packages','POST',{package:envelope('1.1.0')})).status,201);
+    const compressed=gzipSync(Buffer.from(JSON.stringify(envelope('1.1.0'))));
+    const upload=(bytes:Buffer,credential=admin)=>fetch(base+'/api/admin/plugin-packages/archive',{method:'POST',headers:{authorization:'Bearer '+credential,'content-type':'application/vnd.mcp-suite.plugin+gzip'},body:new Uint8Array(bytes)});
+    assert.equal((await upload(compressed,'invalid')).status,401);
+    assert.equal((await upload(Buffer.from('invalid gzip'))).status,400);
+    assert.equal((await upload(compressed)).status,201);
+    assert.equal((await upload(compressed)).status,200);
     store.setPluginDesiredState(manifest.id,'enabled');
     assert.equal((await request(path+'/releases/activate','POST',{version:'1.1.0'})).status,409);
     store.setPluginDesiredState(manifest.id,'disabled');

@@ -1,6 +1,7 @@
 // Export only tracked, allowlisted sources into a fresh directory per product.
 // No active checkout/node_modules, git remote, deployment target or service database is reused.
 import assert from 'node:assert/strict'
+import {exportPluginProject} from './export-plugin-project.mjs'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {existsSync} from 'node:fs'
 import {chmod,copyFile,lstat,mkdir,mkdtemp,readFile,rm} from 'node:fs/promises'
@@ -56,6 +57,8 @@ function run(cmd,args,cwd,extraEnv={}){
 try{
   for(const name of which){
     const spec=products[name],cwd=join(scratch,name)
+    if(name!=='control-plane')await exportPluginProject(name,cwd);
+    else{
     const paths=name==='control-plane'?await controlBuildInputs():['package.json','package-lock.json',spec.tree,...spec.extra]
     const tracked=execFileSync('git',['ls-files','-z','--',...paths],{cwd:root,encoding:'utf8'}).split('\0').filter(Boolean)
     for(const rel of tracked){
@@ -64,6 +67,7 @@ try{
       const src=join(root,rel),dest=join(cwd,rel),s=await lstat(src)
       assert.ok(s.isFile()&&!s.isSymbolicLink(),'Refusing non-regular build input: '+rel)
       await mkdir(dirname(dest),{recursive:true});await copyFile(src,dest);await chmod(dest,s.mode&0o777)
+    }
     }
     for(const [other,p] of Object.entries(products))if(other!==name)assert.ok(!existsSync(join(cwd,p.tree)))
     console.log('BUILD '+name+' with no other product checkout')

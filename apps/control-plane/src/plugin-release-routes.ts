@@ -85,6 +85,14 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
     const result=importPackage(req.body?.package,undefined,undefined,true);
     res.status(result.created?201:200).json(result);
   });
+  app.post('/api/admin/plugin-packages/archive',express.raw({type:'application/vnd.mcp-suite.plugin+gzip',limit:MAX_ENVELOPE,inflate:false}),(req,res)=>{
+    if(!Buffer.isBuffer(req.body)||!req.body.length)throw new Fault(400,'需要 .mcpplug 签名压缩包');
+    let payload:unknown;
+    try{payload=JSON.parse(gunzipSync(req.body,{maxOutputLength:MAX_ENVELOPE}).toString('utf8'));}
+    catch{throw new Fault(400,'签名压缩包格式无效或超过大小限制');}
+    const result=importPackage(payload,undefined,undefined,true);
+    res.status(result.created?201:200).json(result);
+  });
   app.get(base+'/state',(req,res)=>{
     const id=plugin(req);
     const state=store.pluginAccessRead(db=>{

@@ -4,7 +4,7 @@ export {z} from 'zod';
 export {registerAppResource,registerAppTool,RESOURCE_MIME_TYPE} from '@modelcontextprotocol/ext-apps/server';
 export type PluginOptions={name:string;version:string;register:(server:McpServer)=>void;host?:string;port?:number;token:string};
 export type PluginHandle={origin:string;close():Promise<void>};
-export function configFromEnv(env?:NodeJS.ProcessEnv):{host:string;port:number;token:string;resources:{postgres?:string;redis?:string;dataDir?:string}};
+export function configFromEnv(env?:NodeJS.ProcessEnv):{host:string;port:number;token:string;resources:{postgres?:string;redis?:string;redisPrefix?:string;dataDir?:string}};
 export function startPlugin(options:PluginOptions):Promise<PluginHandle>;
 export function runPlugin(options:PluginOptions):Promise<PluginHandle>;
 export function callPlugin(options:{gateway:string;pluginId:string;token:string;tool:string;arguments?:Record<string,unknown>;timeoutMs?:number}):Promise<unknown>;

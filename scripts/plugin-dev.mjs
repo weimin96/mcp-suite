@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // One workflow for JS MCP, native executables and WASI preview1 modules.
+import {gunzipSync} from 'node:zlib';
 import {execFileSync} from 'node:child_process';
 import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,statSync,readdirSync,rmSync} from 'node:fs';
 import {resolve,join,dirname,basename} from 'node:path';
@@ -90,7 +91,7 @@ if(command==='init'){
  const endpoint=new URL(gateway);
  if(!['http:','https:'].includes(endpoint.protocol)||endpoint.username||endpoint.password||endpoint.pathname!=='/'||endpoint.hash||endpoint.search)throw Error('Invalid control origin');
  if(statSync(dir).size>24*1024*1024)throw Error('Package exceeds limit');
- const response=await fetch(new URL('/api/admin/plugin-packages',endpoint),{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({package:JSON.parse(readFileSync(dir,'utf8'))})});
+ const response=await fetch(new URL('/api/admin/plugin-packages',endpoint),{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({package:JSON.parse((dir.endsWith('.mcpplug')?gunzipSync(readFileSync(dir),{maxOutputLength:Math.ceil(16*1024*1024*4/3)+16384}):readFileSync(dir)).toString('utf8'))})});
  const result=await response.json();if(!response.ok)throw Error(result.error??'Install failed');console.log(JSON.stringify(result,null,2));
 }else if(command==='publish'){
  // Publish a signed static registry directory, without any hidden network write.

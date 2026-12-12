@@ -5,6 +5,13 @@ const pluginPath='/api/admin/plugins';
 const keyPath='/api/admin/plugin-keys';
 const manifestLimit=16*1024;
 const packageJsonLimit=Math.ceil(16*1024*1024*4/3)+16384;
+async function importSignedPlugin(state,file){
+  if(file.size>packageJsonLimit)throw new Error('签名包文件超过大小限制');
+  if(file.name.toLowerCase().endsWith('.mcpplug'))return state.request('/api/admin/plugin-packages/archive','POST',file);
+  let pkg;try{pkg=JSON.parse(await file.text());}catch{throw new Error('签名包文件不是有效 JSON');}
+  if(!pkg||typeof pkg!=='object'||Array.isArray(pkg))throw new Error('签名包必须是 JSON 对象');
+  return state.request('/api/admin/plugin-packages','POST',{package:pkg});
+}
 const observedLabels={
   not_managed:'未托管', ready:'运行中', starting:'启动中', stopping:'停用中', stopped:'已停止', error:'错误',
 };
@@ -174,8 +181,8 @@ export function pluginAdmin(root,text){
     const releaseList=element('div');
     const releaseRefresh=button('刷新版本',()=>void loadReleases(state,detail,record));
     const packageForm=element('form',{autocomplete:'off'});
-    const packageFile=element('input',{type:'file',accept:'.json,application/json',required:true});
-    const packageLabel=text('label','签名包 JSON 文件');
+    const packageFile=element('input',{type:'file',accept:'.mcpplug,.json,application/json,application/vnd.mcp-suite.plugin+gzip',required:true});
+    const packageLabel=text('label','签名插件包');
     const packageStatus=status();
     const packageSubmit=element('button',{textContent:'导入签名包'});
     packageLabel.append(packageFile);
@@ -207,13 +214,7 @@ export function pluginAdmin(root,text){
       const file=packageFile.files[0];
       if(!file)return;
       void run(state,packageSubmit,packageStatus,async()=>{
-        if(file.size>packageJsonLimit)throw new Error('签名包文件超过大小限制');
-        const contents=await file.text();
-        if(current!==state||state.detail!==detail)return;
-        let signedPackage;
-        try{signedPackage=JSON.parse(contents);}catch{throw new Error('签名包文件不是有效 JSON');}
-        if(!signedPackage||typeof signedPackage!=='object'||Array.isArray(signedPackage))throw new Error('签名包必须是 JSON 对象');
-        const imported=await state.request('/api/admin/plugin-packages','POST',{package:signedPackage});
+        const imported=await importSignedPlugin(state,file);
         if(current!==state||state.detail!==detail)return;
         packageFile.value='';
         const result=imported&&typeof imported==='object'?imported:{};
@@ -879,10 +880,7 @@ export function pluginAdmin(root,text){
       const file=parts['signed-file'].files[0];
       if(!file)return;
       void run(state,event.submitter,parts['signed-status'],async()=>{
-        if(file.size>packageJsonLimit)throw new Error('签名包文件超过大小限制');
-        const pkg=JSON.parse(await file.text());
-        if(current!==state)return;
-        const result=await state.request('/api/admin/plugin-packages','POST',{package:pkg});
+        const result=await importSignedPlugin(state,file);
         if(current!==state)return;
         parts['signed-file'].value='';
         state.selectId=result.id;
