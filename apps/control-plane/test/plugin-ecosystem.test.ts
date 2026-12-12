@@ -1,3 +1,4 @@
+import {pluginTestHeaders} from './plugin-preconditions.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -31,7 +32,7 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
  const first=await upstream('first'),second=await upstream('second');
  const server=makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller).listen(0,'127.0.0.1');await once(server,'listening');
  const addr=server.address();assert.ok(addr&&typeof addr==='object');const base='http://127.0.0.1:'+addr.port;
- const req=(path:string,method='GET',body?:unknown,key=admin)=>fetch(base+path,{method,headers:{authorization:'Bearer '+key,'content-type':'application/json',accept:'application/json, text/event-stream'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
+ const req=(path:string,method='GET',body?:unknown,key=admin)=>fetch(base+path,{method,headers:{...pluginTestHeaders(store,path,method,body),authorization:'Bearer '+key,'content-type':'application/json',accept:'application/json, text/event-stream'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
  const callGrant=(sourceId:string,targetId:string)=>req('/api/admin/plugin-call-grants','POST',{sourceId,targetId});
  const invoke=(token:string,id='fixture.second')=>callPlugin({gateway:base,pluginId:id,token,tool:'echo',arguments:{text:'verified'},timeoutMs:3000});
  const clients:Client[]=[];

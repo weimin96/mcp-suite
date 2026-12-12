@@ -187,11 +187,11 @@ readonly = true
     const registration = await registerPlugin(admin, manifest);
     assert.equal(registration.desiredState, 'disabled');
     assert.equal((await registerPlugin(admin, manifest)).createdAt, registration.createdAt);
-    await admin(pluginPath + '/config', 'PUT', {values: {[upstreamTokenKey]: upstreamToken}});
+    await admin(pluginPath + '/config', 'PUT', {values: {[upstreamTokenKey]: upstreamToken}}, [], registration);
     const {json: config} = await admin(pluginPath + '/config');
     assert.ok(config?.secrets?.includes(upstreamTokenKey), 'GET 配置未确认上游凭据已保存');
     assert.ok(!JSON.stringify(config).includes(upstreamToken), 'GET 配置暴露明文上游凭据');
-    await setPluginState(admin, plugin, 'enabled');
+    const enabled=await setPluginState(admin, plugin, 'enabled', config);
     const {observedState} = await waitForPlugin(admin, plugin);
     console.log(`PASS 插件注册、配置、启用和 observedState=${observedState}`);
     const {json: issued} = await admin('/api/admin/plugin-keys', 'POST', {name: 'Database MCP SQLite smoke', grants: [plugin]});
@@ -202,9 +202,9 @@ readonly = true
     await queryFixture(sdk, gateway, issuedKey, abort.signal);
     console.log('PASS 插件网关 initialize、tools/list、tools/call，SQLite 两行与 fixture 一致');
 
-    await setPluginState(admin, plugin, 'disabled');
+    const disabled=await setPluginState(admin, plugin, 'disabled', enabled);
     await expectDenied(gateway, issuedKey, [403, 404, 409, 503], '禁用插件', protocol, abort.signal);
-    await setPluginState(admin, plugin, 'enabled');
+    await setPluginState(admin, plugin, 'enabled', disabled);
     await waitForPlugin(admin, plugin);
     await queryFixture(sdk, gateway, issuedKey, abort.signal);
     await admin(`/api/admin/plugin-keys/${issued.record.id}`, 'DELETE');

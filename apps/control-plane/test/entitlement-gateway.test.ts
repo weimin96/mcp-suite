@@ -1,3 +1,4 @@
+import {pluginTestHeaders} from './plugin-preconditions.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -30,7 +31,7 @@ test('license checks apply to actual enable, single and aggregate MCP and legacy
  const sa=server.address();assert.ok(sa&&typeof sa==='object');
  const base='http://127.0.0.1:'+sa.port;
  async function api(path:string,key:string,method='GET',payload?:unknown,session?:string){
-  return fetch(base+path,{method,headers:{authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(payload!==undefined?{'content-type':'application/json'}:{}),...(session?{'mcp-session-id':session}:{})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(3000)});
+  return fetch(base+path,{method,headers:{...pluginTestHeaders(store,path,method,payload),authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(payload!==undefined?{'content-type':'application/json'}:{}),...(session?{'mcp-session-id':session}:{})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(3000)});
  }
  const init={jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'fixture',version:'1'}}};
  try{

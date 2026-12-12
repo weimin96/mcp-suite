@@ -1,3 +1,4 @@
+import {pluginTestHeaders} from './plugin-preconditions.js';
 import assert from 'node:assert/strict';
 import {randomBytes,createHash} from 'node:crypto';
 import {mkdtemp,rm,mkdir,writeFile,symlink,unlink} from 'node:fs/promises';
@@ -74,7 +75,7 @@ test('resource API binds one account to one registration, rotates only its secre
   const base='http://127.0.0.1:'+addr.port+'/api/admin/';
   t.after(async()=>{await controller.close();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await store.close();await rm(dir,{recursive:true,force:true});});
   for(const id of ['resource.alpha','resource.beta'])store.registerPlugin(validatePluginManifest({schemaVersion:1,id,version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:'fixture/plugin:1',port:8080},resources:{services:['postgres']}}));
-  const req=(path:string,method='GET',body?:unknown)=>fetch(base+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+  const req=(path:string,method='GET',body?:unknown)=>fetch(base+path,{method,headers:{...pluginTestHeaders(store,path,method,body),authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
   const resource='plugins/resource.alpha/resources';
   const body={endpoint:'postgresql://dedicated@db.example:5432/alpha',credential:'first-secret'};
   assert.equal((await req(resource+'/policy')).status,200);

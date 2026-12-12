@@ -3,6 +3,7 @@ import express, {type Express} from 'express';
 import {randomUUID} from 'node:crypto';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
+import {assertPluginEdit,pluginPrecondition} from './plugin-preconditions.js';
 import type {PluginRuntimeController} from './plugin-runtime.js';
 import {PluginRepository,nextPluginUpdate} from './plugins.js';
 import {resourceAddress,type ResourceKind} from './plugin-resource-address.js';
@@ -65,7 +66,7 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
   app.post(base+'/:kind/rotate',async(req,res)=>{
     const kind=req.params.kind;
     if(kind!=='postgres'&&kind!=='redis')throw new Fault(400,'无效的资源类型');
-    res.json(await controller.rotateResource(String(req.params.pluginId),kind));
+    res.json(await controller.rotateResource(String(req.params.pluginId),kind,pluginPrecondition(req)));
   });
   app.put(base+'/:kind',express.json({limit:'8kb',strict:true}),(req,res)=>{
     const kind=String(req.params.kind) as ResourceKind;
@@ -75,9 +76,11 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
     const {address,identity}=resourceAddress(kind,body?.endpoint);
     const credential=body?.credential;
     if(typeof credential!=='string'||!credential.length||credential.length>4096||/[\u0000\r\n]/.test(credential))throw new Fault(400,'请输入有效的资源密码');
+    const expected=pluginPrecondition(req);
     store.assertNoPluginUpgrade(id);
     if(!['stopped','not_managed'].includes(controller.get(id).observedState))throw new Fault(409,'请等待插件停止后再绑定资源');
     const result=store.pluginAccessWrite(db=>{
+      assertPluginEdit(db,id,expected);
       const {owner,containerDaemon,registration:{manifest,desiredState,updatedAt}}=new PluginRepository(db).runtime(id);
       if(!manifest.resources?.services?.includes(kind))throw new Fault(400,'插件未声明此资源类型');
       if(desiredState!=='disabled'||containerDaemon)throw new Fault(409,'请先停用插件并等待停止后再绑定资源');
