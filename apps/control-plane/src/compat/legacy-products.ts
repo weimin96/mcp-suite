@@ -10,3 +10,7 @@ export function legacyProduct({manifest}:{manifest:{id:string;legacyProduct?:unk
   if(!isControlProduct(claimed)||(fixed&&fixed!==claimed))throw new Fault(403,'旧产品映射无效');
   return claimed;
 }
+
+export function isLegacyPlugin(id:string) {
+  return legacyProduct({manifest:{id}})!==undefined;
+}
