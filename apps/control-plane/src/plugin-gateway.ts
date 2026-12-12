@@ -6,7 +6,7 @@ export type {PluginGatewayController} from './plugin-gateway-access.js';
 import type {PluginApplicationGateway} from './plugin-application-gateway.js';
 import {downloadArtifact} from './plugin-artifact-gateway.js';
 import {previewInput,previewMcp} from './plugin-app-preview.js';
-import {issueCallGrant,listCallGrants,revokeCallGrant,inspectCallEnrollment,exchangeCallEnrollment} from './plugin-call-grants.js';
+import {mountPluginCallGrants} from './plugin-call-grant-routes.js';
 import type {PluginLicense} from './plugin-license.js';
 import express, {type Express, type Request, type Response} from 'express';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
@@ -77,26 +77,8 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     res.set('Cache-Control', 'no-store').json(result);
   });
 
-  const callsPath='/api/admin/plugin-call-grants';
-  app.get(callsPath,(req,res)=>{admin(req);res.json(listCallGrants(store));});
-  app.post(callsPath,express.json({limit:'2kb',strict:true}),(req,res)=>{
-    admin(req);res.set('Cache-Control','no-store').status(201).json(issueCallGrant(store,req.body?.sourceId,req.body?.targetId,{tools:req.body?.tools,ttlSeconds:req.body?.ttlSeconds,mode:req.body?.mode}));
-  });
-  app.delete(callsPath+'/:id',(req,res)=>{
-    admin(req);const result=revokeCallGrant(store,req.params.id);sessions.revoke('plugin:'+result.id);res.json(result);
-  });
-
-  app.post('/api/plugin-call-leases',express.json({limit:'1kb',strict:true}),async(req,res)=>{
-    if(req.get('origin')!==undefined)throw new Fault(403,'调用租约不接受跨来源浏览器请求');
-    res.set('Cache-Control','no-store');
-    const header=req.get('authorization');
-    const enrollment=inspectCallEnrollment(store,header);
-    for(const id of [enrollment.sourceId,enrollment.targetId]){
-      license?.assertAllowed(id);
-      if(!await controller.resolve(id))throw new Fault(503,'租约对应插件未就绪');
-    }
-    res.status(201).json(exchangeCallEnrollment(store,header,enrollment,req.body?.ttlSeconds));
-  });
+  mountPluginCallGrants(app, store, controller, admin, id => sessions.revoke('plugin:' + id),
+    id => license?.assertAllowed(id));
 
   app.get('/api/admin/plugin-traces', (req, res) => {
     admin(req);

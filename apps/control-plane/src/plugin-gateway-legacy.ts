@@ -1,8 +1,9 @@
 import type {Request} from 'express';
-import {controlProducts, isControlProduct, type ControlProduct} from '@mcp-suite/control-contracts';
+import {controlProducts, type ControlProduct} from '@mcp-suite/control-contracts';
 import type {GatewayCredential, GatewayRegistration, PluginAccessStore} from './plugin-access.js';
 import {runtimeOrigin} from './plugin-gateway-transport.js';
 import {Fault} from './model.js';
+import {legacyProduct as mappedProduct} from './compat/legacy-products.js';
 
 export const SELECTOR = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -13,13 +14,7 @@ export function safeEndpoint(value: string | undefined) {
 }
 
 export function legacyProduct(manifest: GatewayRegistration['manifest']): ControlProduct | undefined {
-  const {id, legacyProduct: claimed} = manifest;
-  const fixed = controlProducts.find(product => id === 'product.' + product);
-  if (claimed !== undefined) {
-    if (!isControlProduct(claimed) || fixed && fixed !== claimed) throw new Fault(403, '旧产品映射无效');
-    return claimed;
-  }
-  return fixed;
+  return mappedProduct({manifest});
 }
 
 // Only pinned, independently authorized legacy products may use these paths.
