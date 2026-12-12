@@ -1,4 +1,4 @@
-import {constants,closeSync,fstatSync,mkdirSync,openSync,readFileSync,realpathSync} from 'node:fs';
+import {constants,closeSync,fstatSync,mkdirSync,openSync,realpathSync} from 'node:fs';
 import {dirname,isAbsolute} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import type {ControlProduct,DefaultLayerTree,MapProduct,RuntimeHeartbeat} from '@mcp-suite/control-contracts';
@@ -10,9 +10,9 @@ import {PluginRepository} from './plugins.js';
 import {RegistryRepository} from './registry.js';
 import {RuntimeObservationRepository} from './runtime-observations.js';
 import {ShareRepository} from './shares.js';
-
-import {CONTROL_APPLICATION_ID as APP_ID,CONTROL_SCHEMA_VERSION,supportedControlSchema} from './control-schema.js';
+import {CONTROL_APPLICATION_ID as APP_ID,migrateControlSchema,supportedControlSchema} from './control-schema.js';
 import type {PluginPrecondition} from './plugin-preconditions.js';
+
 export function sqlitePath(env:NodeJS.ProcessEnv):string {
   if(env.MCP_CONTROL_DATABASE_URL)
     throw new Error('请用旧版本导出注册表，移除旧数据库 URL，设置 MCP_CONTROL_SQLITE_PATH 并导入快照');
@@ -47,33 +47,12 @@ export class Store {
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
         if(owner===APP_ID && supportedControlSchema(version)) {
           this.checkState();
-          if(version===CONTROL_SCHEMA_VERSION)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
-          db.exec(readFileSync(new URL('../sql/001-registry.sql',import.meta.url),'utf8'));
           db.exec('PRAGMA application_id='+APP_ID);
         }
-        // Ordered, non-idempotent migrations: run only the steps this database has not seen.
-        if(version<2)db.exec(readFileSync(new URL('../sql/002-default-layers.sql',import.meta.url),'utf8'));
-        if(version<3)db.exec(readFileSync(new URL('../sql/003-spaces.sql',import.meta.url),'utf8'));
-        if(version<4)db.exec(readFileSync(new URL('../sql/004-catalog-epoch.sql',import.meta.url),'utf8'));
-        if(version<5)db.exec(readFileSync(new URL('../sql/005-shares.sql',import.meta.url),'utf8'));
-        if(version<6)db.exec(readFileSync(new URL('../sql/006-plugins.sql',import.meta.url),'utf8'));
-        if(version<7)db.exec(readFileSync(new URL('../sql/007-plugin-runtime.sql',import.meta.url),'utf8'));
-        if(version<8)db.exec(readFileSync(new URL('../sql/008-plugin-access.sql',import.meta.url),'utf8'));
-        if(version<9)db.exec(readFileSync(new URL('../sql/009-plugin-resources.sql',import.meta.url),'utf8'));
-        if(version<10)db.exec(readFileSync(new URL('../sql/010-plugin-releases.sql',import.meta.url),'utf8'));
-        if(version<11)db.exec(readFileSync(new URL('../sql/011-plugin-upgrades.sql',import.meta.url),'utf8'));
-        if(version<12)db.exec(readFileSync(new URL('../sql/012-plugin-calls.sql',import.meta.url),'utf8'));
-        if(version<13)db.exec(readFileSync(new URL('../sql/013-plugin-release-proof.sql',import.meta.url),'utf8'));
-        if(version<14)db.exec(readFileSync(new URL('../sql/014-plugin-runtime-history.sql',import.meta.url),'utf8'));
-        if(version<15)db.exec(readFileSync(new URL('../sql/015-plugin-resource-pool.sql',import.meta.url),'utf8'));
-        if(version<16)db.exec(readFileSync(new URL('../sql/016-plugin-call-leases.sql',import.meta.url),'utf8'));
-        if(version<17)db.exec(readFileSync(new URL('../sql/017-plugin-archive-verification.sql',import.meta.url),'utf8'));
-        if(version<18)db.exec(readFileSync(new URL('../sql/018-plugin-key-space.sql',import.meta.url),'utf8'));
-        if(version<19)db.exec(readFileSync(new URL('../sql/019-plugin-management.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version='+CONTROL_SCHEMA_VERSION);
+        migrateControlSchema(db,version);
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
