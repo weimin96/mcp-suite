@@ -10,7 +10,7 @@ const METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list'
   'tasks/get', 'tasks/list', 'tasks/result', 'tasks/cancel', 'GET', 'DELETE', 'download', 'discover', 'read', 'call']);
 type Route = 'direct' | 'aggregate' | 'preview' | 'artifact' | 'workspace';
 type Stage = 'identity' | 'authorization' | 'discovery' | 'routing' | 'upstream' | 'artifact' | 'response';
-type Outcome = 'ok' | 'rejected' | 'upstream_error' | 'tool_error' | 'partial' | 'cancelled' | 'failed';
+type Outcome = 'ok' | 'rejected' | 'upstream_error' | 'tool_error' | 'partial' | 'unverified' | 'cancelled' | 'failed';
 type Span = {stage: Stage; durationMs: number; count: number; failures: number};
 type PluginSpan = {pluginId: string; version: string; revision: number; upstreamMs: number; upstreamCalls: number; failures: number};
 type Entry = {
@@ -129,8 +129,11 @@ export class GatewayTrace {
     if (this.closed) return;
     this.closed = true;
     const now = performance.now();
-    const status: Outcome = cancelled ? 'cancelled' : this.outcome ??
-      (httpStatus >= 500 ? 'failed' : httpStatus >= 400 ? 'rejected' : 'ok');
+    // Optional teardown and limited envelope inspection are secondary to a
+    // rejected/failed request. Preserve a known upstream transport failure.
+    const status: Outcome = cancelled || this.outcome === 'cancelled' ? 'cancelled'
+      : this.outcome === 'upstream_error' ? 'upstream_error'
+      : httpStatus >= 500 ? 'failed' : httpStatus >= 400 ? 'rejected' : this.outcome ?? 'ok';
     const stages = [...this.spans.values()].map(s => ({...s, durationMs: round(s.durationMs)}));
     if (this.responded !== undefined) stages.push({stage: 'response', durationMs: round(now - this.responded),
       count: 1, failures: cancelled ? 1 : 0});

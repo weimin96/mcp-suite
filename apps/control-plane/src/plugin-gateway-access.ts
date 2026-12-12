@@ -56,13 +56,11 @@ export function gatewayAccess(store: PluginAccessStore, controller: PluginGatewa
     return state;
   }
 
-  async function special(id: string, credential: GatewayCredential, state: ReturnType<typeof available>) {
+  async function special(credential: GatewayCredential, state: ReturnType<typeof available>) {
     if (credential.kind === 'legacy') return legacy.authorize(store, credential, state.manifest);
     if (credential.sourceId) {
       license?.assertAllowed(credential.sourceId);
-      if (!await controller.resolve(credential.sourceId) || !hasPluginGrant(store, credential, id)) {
-        throw new Fault(403, '插件授权未通过');
-      }
+      if (!await controller.resolve(credential.sourceId)) throw new Fault(403, '插件授权未通过');
     }
   }
 
@@ -104,10 +102,12 @@ export function gatewayAccess(store: PluginAccessStore, controller: PluginGatewa
       return fresh;
     };
     const alternate = credential.kind === 'legacy' || Boolean(credential.sourceId);
-    const check = () => special(id, credential, initial);
+    const check = () => special(credential, initial);
     const alternateGrant = () => trace ? trace.measure('authorization', check) : check();
     const product = alternate ? await alternateGrant() : undefined;
-    if (alternate) refresh();
+    // refresh() includes the live service grant, bound to both runtime
+    // generations. Re-read once after each actual async authority check.
+    let state = alternate ? refresh() : initial;
     const finish = trace?.begin('routing');
     let runtime: Runtime | undefined;
     try {
@@ -120,8 +120,10 @@ export function gatewayAccess(store: PluginAccessStore, controller: PluginGatewa
       if (failure instanceof Fault && failure.status === 503) throw new PluginUnavailable();
       throw failure;
     }
-    if (alternate) await alternateGrant();
-    const state = !controller.resolveCurrent || alternate ? refresh() : initial;
+    if (!controller.resolveCurrent) {
+      if (alternate) await alternateGrant();
+      state = refresh();
+    }
     return {pluginId: id, owner: state.owner, revision: state.revision, keyId: credential.id,
       spaceId: credential.kind === 'plugin' ? credential.spaceId : undefined, capabilities: state.manifest.capabilities,
       artifacts: state.manifest.artifacts, target: target(state, runtime, credential, gatewayId, selector, product)};

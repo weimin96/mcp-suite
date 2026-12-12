@@ -219,8 +219,18 @@ export function discard(response: globalThis.Response) {
   if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
 }
 
+// Direct observation and aggregate decoding must agree on notification and
+// result boundaries, including multi-line payloads and split CRLF sequences.
+export function nextSseEvent(buffered: string) {
+  const boundary = /\r?\n\r?\n|\r\r/.exec(buffered);
+  if (!boundary) return;
+  const data = buffered.slice(0, boundary.index).split(/\r\n|\n|\r/).filter(line => line.startsWith('data:'))
+    .map(line => line.slice(5).replace(/^ /, '')).join('\n');
+  return {data, rest: buffered.slice(boundary.index + boundary[0].length)};
+}
+
 export async function forwardMcp(upstream: globalThis.Response, res: ExpressResponse, signal: AbortSignal,
-  {trace, check, tool}: {trace: GatewayTrace; check: () => Promise<void>; tool: boolean}) {
+  {trace, check, toolId}: {trace: GatewayTrace; check: () => Promise<void>; toolId?: unknown}) {
   // A successful upstream POST does not authorize returning bytes after a
   // revocation, a reconnect to another generation, or a session transfer.
   await check();
@@ -228,6 +238,7 @@ export async function forwardMcp(upstream: globalThis.Response, res: ExpressResp
   const type = mediaType(upstream);
   res.status(upstream.status);
   if (upstream.status === 202 || upstream.status === 204 || upstream.status === 205) {
+    if (toolId !== undefined) trace.markIfUnset('unverified');
     discard(upstream);
     res.end();
     return;
@@ -251,7 +262,7 @@ export async function forwardMcp(upstream: globalThis.Response, res: ExpressResp
     if (!checking) void verify().catch(error => source.destroy(error));
   }, 2000);
   timer.unref();
-  const observe = tool && upstream.ok ? observeReply(type, trace) : undefined;
+  const observe = toolId !== undefined && upstream.ok ? observeReply(type, trace, toolId) : undefined;
   try {
     await pipeline(source, async function* (chunks) {
       let size = 0;
@@ -269,31 +280,39 @@ export async function forwardMcp(upstream: globalThis.Response, res: ExpressResp
 
 // Pass-through responses are not transformed or persisted. Inspect only
 // bounded JSON envelopes to distinguish MCP failures from HTTP 200 transport.
-function observeReply(type: string, trace: GatewayTrace) {
+function observeReply(type: string, trace: GatewayTrace, id: unknown) {
   const decoder = new TextDecoder();
-  let pending = '';
+  let pending = '', done = false;
   const inspect = (raw: string) => {
-    let value: {error?: unknown; result?: {isError?: unknown}} | null;
+    let value: {jsonrpc?: unknown; id?: unknown; error?: unknown; result?: {isError?: unknown}} | null;
     try { value = JSON.parse(raw); }
-    catch { return; } // Raw transport can legally carry non-RPC SSE events.
-    if (value?.error) trace.mark('upstream_error');
-    else if (value?.result?.isError === true) trace.mark('tool_error');
+    catch { return; } // Non-RPC SSE events are allowed.
+    if (value?.jsonrpc !== '2.0' || value.id !== id) return;
+    if (value.error) trace.mark('upstream_error');
+    else if (!value.result || typeof value.result !== 'object' || Array.isArray(value.result)) return;
+    else if (value.result.isError === true) trace.mark('tool_error');
+    done = true;
   };
-  let overLimit = false;
   return (chunk?: Uint8Array) => {
-    if (overLimit) return;
+    if (done) return;
     pending += decoder.decode(chunk, {stream: chunk !== undefined});
-    if (pending.length > 256 * 1024) { pending = ''; overLimit = true; return; }
-    if (type === 'application/json') {
-      if (!chunk) inspect(pending);
+    if (pending.length > 256 * 1024) {
+      pending = '';
+      done = true;
+      trace.markIfUnset('unverified');
       return;
     }
-    let delimiter: RegExpExecArray | null;
-    while ((delimiter = /\r?\n\r?\n|\r\r/.exec(pending))) {
-      const data = pending.slice(0, delimiter.index).split(/\r\n|\n|\r/).filter(line => line.startsWith('data:'))
-        .map(line => line.slice(5)).join('\n');
-      pending = pending.slice(delimiter.index + delimiter[0].length);
-      if (data) inspect(data);
+    if (type === 'application/json') {
+      if (!chunk) inspect(pending);
+    } else {
+      while (!done) {
+        const event = nextSseEvent(pending);
+        if (!event) break;
+        pending = event.rest;
+        if (event.data) inspect(event.data);
+      }
     }
+    if (done) pending = '';
+    else if (!chunk) trace.markIfUnset('unverified');
   };
 }

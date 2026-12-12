@@ -189,6 +189,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     }
     const owner = credential.kind + ':' + credential.id;
     const offered = req.get('mcp-session-id');
+    const toolId: unknown = req.body?.method === 'tools/call' ? req.body.id : undefined;
     const stateless = statelessSession(req, route, credential);
     if (stateless !== undefined) {
       const transient = sessions.open(owner, route);
@@ -204,7 +205,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         const upstream = await tracedRequest(trace, route, () => upstreamRequest(target, 'POST', signal, {
           body:req.body, protocol:rawProtocol, cesiumSession:stateless, traceId:trace.id,
         }));
-        try {return await forwardMcp(upstream,res,signal,{trace,check:async()=>sameTarget({target},await resolve()),tool:req.body.method==='tools/call'});}
+        try {return await forwardMcp(upstream,res,signal,{trace,check:async()=>sameTarget({target},await resolve()),toolId});}
         finally {discard(upstream);}
       } finally {res.off('close',onClose);release?.();sessions.close(transient);}
     }
@@ -287,7 +288,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         return await forwardMcp(upstream,res,signal,{trace,check:async()=>{
           sessions.assertOpen(session);
           sameTarget({target},await targetOf(route));
-        },tool:req.body?.method==='tools/call'});
+        },toolId});
       } finally {
         if (upstream.status === 404) sessions.close(session);
         discard(upstream);

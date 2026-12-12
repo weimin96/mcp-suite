@@ -202,6 +202,8 @@ async function upstream(t: TestContext) {
       if(body.params.taskId!=='fixture-task')return res.status(400).end();
       result={content:[{type:'text',text:plugin+' task complete'}],_meta:{'io.modelcontextprotocol/related-task':{taskId:'fixture-task'}}};
     } else if (body.method === 'tools/call') {
+      if (body.params.name === 'largeResult') return res.json({jsonrpc: '2.0', id: body.id,
+        result: {content: [{type: 'text', text: 'private-large-result'.repeat(16000)}]}});
       if (body.params.name === 'businessFailure') return res.json({jsonrpc: '2.0', id: body.id,
         result: {isError: true, content: [{type: 'text', text: body.params.arguments?.value}]}});
       if(body.params?.task){
@@ -615,6 +617,13 @@ test('correlated admin traces distinguish cache hits, transport rejection and bu
       const cached = await fetchTrace(warmed);
       assert.equal(cached.plugins[0].upstreamCalls, 0);
       assert.ok(cached.stages.some((s: {stage: string}) => s.stage === 'authorization'));
+    } else {
+      const large = await f.api(path, key, rpc('tools/call', {name: 'largeResult'}), session);
+      assert.equal((await large.json()).result.content[0].text.length, 'private-large-result'.length * 16000);
+      assert.equal((await fetchTrace(large)).status, 'unverified');
+      const streamed = await f.api(path, key, rpc('tools/call', {name: 'lookup', _meta: {progressToken: 5}}), session);
+      assert.match(await streamed.text(), /progress complete/);
+      assert.equal((await fetchTrace(streamed)).status, 'ok');
     }
     const name = path === '/mcp' ? f.alpha + '--businessFailure' : 'businessFailure';
     const call = await f.api(path, key, rpc('tools/call', {name, arguments: {value: 'private-fixture-body'}}),
@@ -633,7 +642,7 @@ test('correlated admin traces distinguish cache hits, transport rejection and bu
     assert.ok(entry.stages.every((span: {durationMs: number}) => span.durationMs >= 0));
     const all = await (await f.api(traces + '?pluginId=' + f.alpha, f.admin)).text();
     for (const forbidden of [key, f.admin, f.token, f.alphaUrl, session['mcp-session-id'], 'businessFailure',
-      'private-fixture-body', 'untrusted-caller-value', 'invalid-key']) assert.ok(!all.includes(forbidden));
+      'private-fixture-body', 'private-large-result', 'untrusted-caller-value', 'invalid-key']) assert.ok(!all.includes(forbidden));
   }
 });
 
@@ -677,4 +686,7 @@ test('workspace dispatch uses the gateway, honors the dispatch fence and never r
   f.upstream.beforeReply.set('tools/call', () => revokePluginKey(f.store, record.id));
   await assert.rejects(invoke(credential, f.alpha, spec, signal), /授权/);
   assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 2);
+  const [failure] = await (await f.api('/api/admin/plugin-traces?limit=1', f.admin)).json();
+  assert.equal(failure.httpStatus, 403);
+  assert.equal(failure.status, 'rejected', 'optional teardown cannot hide a denied result');
 });

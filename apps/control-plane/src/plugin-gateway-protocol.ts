@@ -1,5 +1,5 @@
 import {Fault} from './model.js';
-import {discard, MAX_RESPONSE_BYTES, mediaType} from './plugin-gateway-transport.js';
+import {discard, MAX_RESPONSE_BYTES, mediaType, nextSseEvent} from './plugin-gateway-transport.js';
 
 // Streamable HTTP versions supported by the P0 JSON tools gateway.
 export const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26'] as const;
@@ -61,18 +61,14 @@ export async function readRpc(response: globalThis.Response, id: RpcId,onNotific
         }
         continue;
       }
-      // Process complete SSE events, including multi-line data and arbitrary chunk boundaries.
-      let boundary = /\r?\n\r?\n|\r\r/.exec(buffered);
-      while (boundary) {
-        const event = buffered.slice(0, boundary.index);
-        buffered = buffered.slice(boundary.index + boundary[0].length);
-        const data = event.split(/\r\n|\n|\r/).filter(line => line.startsWith('data:'))
-          .map(line => line.slice(5).replace(/^ /, '')).join('\n');
-        if (data) {
-          const reply = await decodeRpc(data, id,onNotification);
+      while (true) {
+        const event = nextSseEvent(buffered);
+        if (!event) break;
+        buffered = event.rest;
+        if (event.data) {
+          const reply = await decodeRpc(event.data, id,onNotification);
           if (reply) return reply;
         }
-        boundary = /\r?\n\r?\n|\r\r/.exec(buffered);
       }
       if (chunk.done) break;
     }
