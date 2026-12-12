@@ -148,7 +148,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     admin(req);
     const id = pluginId(req);
     const {version,registration} = available(id, 'app');
-    if(registration.manifest.runtime.kind==='container'&&registration.manifest.runtime.identity==='scoped-v1')throw new Fault(409,'请使用插件访问密钥调用 show_map 获取会话应用入口');
+    if(registration.manifest.runtime.kind==='container'&&registration.manifest.runtime.identity==='scoped-v1')throw new Fault(409,'请使用插件访问密钥调用地图或应用工具获取会话应用入口');
     const runtime = await controller.resolve(id);
     if (available(id, 'app').version !== version || !runtime?.appUrl) {
       throw new Fault(503, '插件应用未就绪');

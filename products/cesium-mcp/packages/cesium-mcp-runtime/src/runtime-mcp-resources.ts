@@ -24,6 +24,7 @@ export interface RuntimeResourceDependencies {
   mapSessions: MapSessionManager
   assetStore: MapAssetStore
   sendToBrowser: (action: string, params: Record<string, unknown>) => Promise<unknown>
+  nativeViewerUrl?:()=>string|undefined
   viewerOrigin: () => string
   getViewerSessionCredential: (sessionId: string) => string
 }
@@ -83,12 +84,13 @@ export function registerRuntimeResources(
     },
     async () => {
       const sessionId = dependencies.resolveRequestSessionId() ?? dependencies.defaultSessionId
-      const parentToken = dependencies.getViewerSessionCredential(sessionId)
+      const nativeUrl=dependencies.nativeViewerUrl?.()
+      const parentToken = nativeUrl?'':dependencies.getViewerSessionCredential(sessionId)
       return {
         contents: [{
           uri: appResourceUri,
           mimeType: RESOURCE_MIME_TYPE,
-          text: getCesiumMcpAppHtml({ viewerOrigin, sessionId, parentToken }),
+          text: nativeUrl?'<a target="_blank" rel="noopener noreferrer" href="'+nativeUrl+'">打开三维地图</a>':getCesiumMcpAppHtml({ viewerOrigin, sessionId, parentToken }),
           _meta: {
             ui: {
               csp: { frameDomains: [viewerOrigin] },

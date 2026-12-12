@@ -20,18 +20,19 @@ import type {
 import { WebSocketServer, WebSocket, type RawData } from 'ws'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, createReadStream, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, isAbsolute, resolve, sep, extname } from 'node:path'
 import { isBridgeFailure } from './tool-result.js'
 import { resolveBrowserTarget } from './browser-session-router.js'
 import { BrowserCommandGateway, BrowserCommandNotDispatchedError } from './browser-command-gateway.js'
 import { createCesiumCatalogReader, type CesiumCatalogReader } from './default-layer-catalog.js'
 import { errorCauseOf } from './error-cause.js'
-import { bindControlRequest, type ManagedRequestContext } from './map-control.js'
+import { signScopedPluginIdentity,verifyScopedPluginIdentity } from '@mcp-suite/control-contracts/plugin-identity'
+import { bindNativeRequest,nativeViewerGrant,bindControlRequest, type ManagedRequestContext } from './map-control.js'
 import { createRuntimeHeartbeat, introspectControlKey } from '@mcp-suite/control-client'
 import { ManagedViewerAccess } from '@mcp-suite/map-connection/viewer-access'
-import { ControlError, isAdapterAuthorized, isControlKey, isControlSessionId } from '@mcp-suite/map-connection/server'
+import { ControlError, isAdapterAuthorized, isControlKey, isControlSessionId, scopedSessionId } from '@mcp-suite/map-connection/server'
 import { authorizeHttp, checkNetworkRequest, createNetworkPolicy, requestCredential } from './network-policy.js'
 import type { NetworkPolicy } from './network-policy.js'
 import { getViewerHtml } from './viewer-html.js'
@@ -138,6 +139,11 @@ export function isViewerRequest(method: string | undefined, url: string | undefi
 
 export function createRuntimeApp(options: RuntimeAppOptions = {}) {
   const env = { ...(options.env ?? process.env) }
+  const native=env.CESIUM_NATIVE_PLUGIN==='1'
+  if(native){
+    if(!env.MCP_RESOURCE_DATA_DIR||!isAbsolute(env.MCP_RESOURCE_DATA_DIR)||env.CESIUM_STATE_DIR||env.CESIUM_STATE_BACKEND?.trim().toLowerCase()==='redis'||env.CESIUM_VIEWER_DEV_ORIGIN||env.CESIUM_MCP_PUBLIC_ORIGIN)throw Error('Native Cesium requires platform storage and forbids legacy runtime overrides')
+    env.CESIUM_STATE_DIR=env.MCP_RESOURCE_DATA_DIR
+  }
   const WS_PORT = parseInt(env.CESIUM_WS_PORT ?? '9100')
   const networkPolicy = options.policy ?? createNetworkPolicy(env)
 
@@ -525,10 +531,19 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     readBridgeData,
   }
 
+  function nativeViewerUrl():string|undefined{
+    const scope=controlContext.getStore(),identity=scope?.identity
+    if(!identity||!scope||!networkPolicy.nativeSecret)return
+    const proof=signScopedPluginIdentity(networkPolicy.nativeSecret,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,instance:identity.instance,sessionId:scope.sessionId,appOrigin:identity.appOrigin})
+    const url=new URL('/__suite__/native/'+proof,identity.appOrigin)
+    url.hash=new URLSearchParams({nativeTicket:scope.access.issue(scope.sessionId,scope.grant)}).toString()
+    return url.href
+  }
   const runtimeSpecialToolDependencies: RuntimeSpecialToolDependencies = {
     sendToBrowser,
     resolveMapSessionId,
     waitForBrowserSession,
+    nativeViewerUrl,
     asRecord,
     readBridgeData,
     readFetchBodyWithLimit,
@@ -541,7 +556,8 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     mapSessions,
     assetStore,
     sendToBrowser,
-    viewerOrigin: () => resolveCesiumMcpAppViewerOrigin(_relayPort || _runtimeHttpPort, env),
+    nativeViewerUrl,
+    viewerOrigin: () => controlContext.getStore()?.identity?.appOrigin??resolveCesiumMcpAppViewerOrigin(_relayPort || _runtimeHttpPort, env),
     getViewerSessionCredential: id => {
       if (!isControlSessionId(id)) return getViewerSessionCredential(id)
       const scope = controlContext.getStore()
@@ -990,6 +1006,33 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     readCatalog?: CesiumCatalogReader,
   ) {
     const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname
+    if(native){
+      if(requestPath==='/health'&&req.method==='GET'){res.writeHead(200,{'Content-Type':'application/json'}).end('{"ok":true}');return}
+      const proof=verifyScopedPluginIdentity(networkPolicy.nativeSecret!,req.headers['x-mcp-suite-viewer-scope'],'viewer-request')
+      if(!proof||proof.pluginId!=='cesium.mcp'||!isControlSessionId(proof.sessionId)){res.writeHead(401).end();return}
+      if(req.method==='GET'&&requestPath.startsWith('/cesium-static/')){
+        const root=resolve(env.CESIUM_STATIC_DIR??'/suite/cesium-static')
+        try{
+          const path=realpathSync(resolve(root,decodeURIComponent(requestPath.slice('/cesium-static/'.length))))
+          if(!path.startsWith(realpathSync(root)+sep)||!statSync(path).isFile())throw Error('Not an asset')
+          const type:Record<string,string>={'.js':'application/javascript','.css':'text/css','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.svg':'image/svg+xml','.wasm':'application/wasm','.webp':'image/webp','.ktx2':'image/ktx2'}
+          res.writeHead(200,{'Content-Type':type[extname(path)]??'application/octet-stream','Content-Length':statSync(path).size,'Cache-Control':'private, max-age=3600'})
+          createReadStream(path).on('error',()=>res.destroy()).pipe(res)
+        }catch{res.writeHead(404).end()}
+        return
+      }
+      if(!isViewerRequest(req.method,req.url)&&requestPath!=='/bridge.js'){
+        const url=new URL(req.url??'/','http://localhost')
+        const session=resolveMapRequestContext(url.href,typeof req.headers['x-cesium-session-id']==='string'?req.headers['x-cesium-session-id']:undefined)
+        if(!session.context||session.error||!nativeViewerGrant(req,policy,viewerAccess,session.context.sessionId)||!await viewerAccess?.allows(session.context.sessionId,requestCredential(req))){
+          res.writeHead(401).end();return
+        }
+        // Only session-scoped Viewer APIs. Do not expose relay, command or proxy.
+        if(!['/api/default-layers','/api/works'].includes(requestPath)&&!requestPath.startsWith('/api/assets/')&&!requestPath.startsWith('/api/sessions/')){
+          res.writeHead(404).end();return
+        }
+      }
+    }
 
     if (requestPath === '/api/control/v1/status') {
       if (!authorizeHttp(req, res, { ...policy, token: undefined })) return
@@ -1411,7 +1454,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
         }
       }
       const token = env.CESIUM_ION_TOKEN || ''
-      const html = getViewerHtml(token, Boolean(policy.token), env.CESIUM_TIANDITU_TOKEN ?? '')
+      const html = getViewerHtml(token, Boolean(policy.token)||native, env.CESIUM_TIANDITU_TOKEN ?? '', native)
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
       res.end(html)
       return
@@ -1525,6 +1568,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
           const sessionId = requestedSessionId ?? 'default'
           const central = isControlSessionId(sessionId)
           const supplied = requestCredential(req, true)
+          if(native&&(!nativeViewerGrant(req,policy,viewerAccess,sessionId,true)||req.headers.origin!=='http://'+req.headers.host)){done(false,401,'Native Viewer identity required');return}
           if (central && (!viewerAccess || !supplied)) {
             done(false, 401, 'Valid Viewer ticket required')
             return
@@ -1605,6 +1649,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
 
     // Phase 2: port in use — check if it's another cesium-mcp-runtime
     await closeViewerListener(httpServer)
+    if(native)throw Error('Native Cesium listener bind failed')
     if (await _probeExistingInstance(WS_PORT)) {
       _relayPort = WS_PORT
       _runtimeHttpPort = WS_PORT
@@ -1823,6 +1868,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
   registerRuntimeWorkToolDefinitions({
     ...(workService ? { workService } : {}),
     resolveSpaceId: resolveWorkSpaceId,
+    ...(native&&{scopeSession:(external:string)=>scopedSessionId('cesium',resolveWorkSpaceId(),external)}),
     resolveSessionId: resolveMapSessionId,
     refreshSession: refreshMapSessionFromBrowser,
   }, registry)
@@ -1899,6 +1945,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
           })
         }
         const trusted = controlContext.getStore()
+        if(native&&!trusted?.identity)return Response.json({error:'Native plugin identity required'},{status:401})
         const context = trusted ?? resolved.context
         if (!trusted && isControlSessionId(context?.sessionId)) return Response.json({ error: 'Reserved session' }, { status: 403 })
         // Do not forward a long-lived user credential to SDK handlers/resources.
@@ -1973,7 +2020,9 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     }
 
     let scope: ManagedRequestContext | undefined
-    if (isCentral) {
+    if(native){
+      try{scope=bindNativeRequest(req,policy,viewerAccess)}catch(error){writeMcpRequestError(res,error instanceof ControlError?error.status:401,-32000,'Native plugin identity required');return}
+    }else if (isCentral) {
       try { scope = await bindControlRequest(req, policy, _relayPort > 0, viewerAccess) }
       catch (error) {
         writeMcpRequestError(res, error instanceof ControlError ? error.status : 503, -32000,
@@ -2022,9 +2071,9 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
 
   // Both the Viewer port and the dedicated MCP port use the same trusted
   // ingress, tool registry and ticket issuer for this Runtime only.
-  const viewerAccess = networkPolicy.control ? new ManagedViewerAccess((keyId, spaceId) =>
+  const viewerAccess = native?new ManagedViewerAccess(async()=>false,{ticketTtlMs:30*60_000}):networkPolicy.control ? new ManagedViewerAccess((keyId, spaceId) =>
     introspectControlKey(networkPolicy.control, 'cesium', keyId, spaceId)) : undefined
-  const readCatalog = createCesiumCatalogReader(networkPolicy.control, networkPolicy.defaultLayerTreeFile)
+  const readCatalog = createCesiumCatalogReader(networkPolicy.control, networkPolicy.defaultLayerTreeFile,native?env.CESIUM_DEFAULT_LAYERS_JSON:undefined)
   const httpServers = new Set<ReturnType<typeof createServer>>()
   let viewerListener: ReturnType<typeof createServer> | undefined
   const pendingOperations = new Set<Promise<unknown>>()

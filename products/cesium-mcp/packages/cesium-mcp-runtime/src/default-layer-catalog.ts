@@ -6,7 +6,13 @@ export type CesiumCatalogReader = () => Promise<PublishedDefaultLayerTree | null
 
 // Local config is operator-provided UTF-8 JSON, never a URL supplied by a client.
 // No path lookup or local config read occurs at all in managed mode.
-export function createCesiumCatalogReader(control: ControlConfig | null, file?: string): CesiumCatalogReader {
+export function createCesiumCatalogReader(control: ControlConfig | null, file?: string,inline?:string): CesiumCatalogReader {
+  if(inline!==undefined){
+    if(control||file)throw Error('Conflicting default-layer config')
+    const tree=validateDefaultLayerTree(JSON.parse(inline),'cesium')
+    const revision=createHash('sha256').update(inline).digest().readUIntBE(0,6)||1
+    return async()=>({tree,revision})
+  }
   if (control) return createDefaultLayerReader(control, 'cesium')
   if (!file) return async () => null
   let active: ReturnType<CesiumCatalogReader> | undefined

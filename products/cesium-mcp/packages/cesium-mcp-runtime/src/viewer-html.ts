@@ -99,7 +99,7 @@ export function minimalLongitudeBounds(longitudes: number[]): [number, number] {
  * @param requiresAuth runtime 配了访问 token 时为 true，页面会先要求输入连接口令。
  * @param tiandituToken `CESIUM_TIANDITU_TOKEN`，配置后默认使用天地图矢量底图与中文注记。
  */
-export function getViewerHtml(token: string, requiresAuth: boolean, tiandituToken = ''): string {
+export function getViewerHtml(token: string, requiresAuth: boolean, tiandituToken = '',native=false): string {
   const authMarkup = requiresAuth
     ? '<form id="auth"><label>连接密钥<input id="auth-token" type="password" autocomplete="off" required></label>' +
       viewerButton({ type: 'submit', label: '连接', className: 'ui-btn-primary', title: '连接 Viewer' }) +
@@ -114,8 +114,8 @@ export function getViewerHtml(token: string, requiresAuth: boolean, tiandituToke
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Cesium MCP 地图查看器</title>
-<script src="https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Cesium.js"></script>
-<link href="https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
+<script src="${native?'/cesium-static/Cesium.js':'https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Cesium.js'}"></script>
+<link href="${native?'/cesium-static/Widgets/widgets.css':'https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Widgets/widgets.css'}" rel="stylesheet">
 <script src="/bridge.js"></script>
 <style>${VIEWER_CSS}</style>
 </head>
@@ -144,9 +144,13 @@ ${renderViewerShell(authMarkup)}
       data: { act: 'adjust', id: '__LAYER_ID__' },
     }))},
   }
-  var SESSION = new URLSearchParams(location.search).get('session') || 'default'
+  var NATIVE_PLUGIN = ${JSON.stringify(native)}
+  var nativeTicket = NATIVE_PLUGIN?new URLSearchParams(location.hash.slice(1)).get('nativeTicket'):null
+  if(nativeTicket) history.replaceState(null,'',location.pathname+location.search)
+  var SESSION = new URLSearchParams(location.search).get('${native?'sessionId':'session'}') || 'default'
   var minimalLongitudeBounds = (${minimalLongitudeBoundsSource})
-${VIEWER_CORE_SCRIPT}${VIEWER_CONNECTION_SCRIPT}${VIEWER_RESTORATION_SCRIPT}${VIEWER_TOOLS_SCRIPT}${VIEWER_SELECTION_SCRIPT}${VIEWER_IDENTIFY_CLUSTER_SCRIPT}${VIEWER_DRAWING_SCRIPT}${VIEWER_DRAWING_EDIT_SCRIPT}${VIEWER_DEFAULT_LAYERS_SCRIPT}${VIEWER_LAYERS_SCRIPT}${VIEWER_ATTRIBUTE_TABLE_SCRIPT}${VIEWER_HISTORY_SCRIPT}${VIEWER_BINDINGS_SCRIPT}${VIEWER_SHARE_SCRIPT}
+${VIEWER_CORE_SCRIPT}${VIEWER_CONNECTION_SCRIPT}${VIEWER_RESTORATION_SCRIPT}${VIEWER_TOOLS_SCRIPT}${VIEWER_SELECTION_SCRIPT}${VIEWER_IDENTIFY_CLUSTER_SCRIPT}${VIEWER_DRAWING_SCRIPT}${VIEWER_DRAWING_EDIT_SCRIPT}${VIEWER_DEFAULT_LAYERS_SCRIPT}${VIEWER_LAYERS_SCRIPT}${VIEWER_ATTRIBUTE_TABLE_SCRIPT}${VIEWER_HISTORY_SCRIPT}${VIEWER_BINDINGS_SCRIPT}${native?'':VIEWER_SHARE_SCRIPT}
+  ${native?"document.getElementById('shareControl')?.remove()":''}
 })()
 </script>
 </body></html>`

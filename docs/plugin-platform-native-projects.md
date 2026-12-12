@@ -219,3 +219,52 @@ The fixture uses actual signed offline installation, independent Runner,
 Chromium, map mutation, two keys, wrong-scope Viewer admission, persisted
 work/revisions across stop/start, and revoked-key disconnect. It does not
 modify the previous product service or migrate production data.
+
+## Cesium native plugin (1.145.3)
+
+The new registration is `cesium.mcp`; the existing `product.cesium`
+remote registration and default Docker target remain untouched. The
+`native` Docker target uses the product's existing Viewer HTTP listener
+for both MCP and WebSocket, on port 9100. It does not create the separate
+9200 listener, relay to another process, or fall back to another port.
+
+```sh
+docker build --target native -f products/cesium-mcp/Dockerfile -t mcp-suite/cesium:1.145.3 .
+mcp-plugin pack-offline products/cesium-mcp/plugin/plugin-manifest.json /secure/signing-key.pem cesium.mcpoffline
+```
+
+Upload the signed offline bundle, configure a unique random 32-byte hex
+MCP_UPSTREAM_TOKEN and optional default-layer JSON, then enable. Configure
+the application's independent wildcard domain as for OpenLayers. A
+platform plugin Key with cesium.mcp grant can use
+`/mcp/cesium.mcp?sessionId=<external-id>`. The Runtime verifies the
+same scoped-v1 identity, scopes session IDs to Key IDs and verifies both
+the Viewer gateway proof and the product ticket on scoped HTTP and
+WebSocket operations. Native application links are provided by showMap
+and its MCP Apps resource. Open the returned external link before
+browser-dependent commands; the link's creation does not imply readiness.
+The native runtime rejects raw legacy credentials, legacy relay/command
+endpoints and unscoped Viewer admission. Work restore returns a new
+external selector while persisting its scene under the authenticated Space.
+
+The volume contains the product's file-based session/asset/work stores.
+Native mode does not configure legacy Redis or the legacy control adapter.
+Historical Space and Key migrations, anonymous public work shares, embedded
+MCP Apps parent messaging and cross-plugin service grants are not available
+in native mode yet; old deployments retain their behavior. The map engine
+(CesiumJS, Workers, Widgets, Assets) is included in the native image and
+served same-origin. External tile, geocoding, terrain and business data
+sources still need access to their configured services. Use browser-scoped
+Ion/Tianditu tokens only, because the Viewer uses those tokens in browser
+requests. The optional default-layer config currently has the existing
+4096-character platform string limit.
+
+Acceptance:
+```sh
+MCP_SMOKE_CESIUM_IMAGE=mcp-suite/cesium:1.145.3 node scripts/smoke-plugin-cesium-native.mjs
+```
+
+Uses a disposable signed release and control DB, an independent Runner,
+a real Chromium Viewer, scoped MCP map mutation, wrong-Key rejection,
+work restore, restart and Key revocation. Does not migrate existing
+production data or validate customer DNS/reverse-proxy configuration.

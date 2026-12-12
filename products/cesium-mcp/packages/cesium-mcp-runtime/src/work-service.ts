@@ -121,12 +121,16 @@ export class WorkService {
     return this.workStore.versions(workId, spaceId)
   }
 
-  async open(workId: string, revision?: number, spaceId?: string): Promise<OpenWorkResult> {
+  async open(workId: string, revision?: number, spaceId?: string, scopeSession?: (externalId:string)=>string): Promise<OpenWorkResult> {
     const detail = this.workStore.get(workId, revision, spaceId)
     const baseId = `work-${detail.work.workId}-r${detail.version.revision}`
-    let targetSessionId = baseId
+    let externalId=baseId
+    let targetSessionId=scopeSession?.(externalId)??externalId
     const existing = this.mapSessions.get(targetSessionId)
-    if (existing?.connected) targetSessionId = `${baseId}-${randomUUID().slice(0, 8)}`
+    if (existing?.connected){
+      externalId=`${baseId}-${randomUUID().slice(0, 8)}`
+      targetSessionId=scopeSession?.(externalId)??externalId
+    }
     if (this.mapSessions.get(targetSessionId)) {
       this.assetStore.deleteSession(targetSessionId)
       this.mapSessions.clear(targetSessionId)
@@ -152,7 +156,7 @@ export class WorkService {
       return {
         work: detail.work,
         revision: detail.version.revision,
-        sessionId: targetSessionId,
+        sessionId: externalId,
         layerCount: imported.layers.length,
         noteCount: imported.notes.length,
         assetCount: imported.assets.length,

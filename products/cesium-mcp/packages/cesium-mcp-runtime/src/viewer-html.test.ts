@@ -36,6 +36,16 @@ describe('getViewerHtml', () => {
     expect(html).not.toContain('unpkg.com/cesium-mcp-bridge')
   })
 
+  it('generates a native Viewer with same-origin Cesium assets and a distinct ticket entry', () => {
+    const native = getViewerHtml('', true, '', true)
+    expect(native).toContain('src="/cesium-static/Cesium.js"')
+    expect(native).toContain('href="/cesium-static/Widgets/widgets.css"')
+    expect(native).not.toContain('https://cesium.com/downloads/cesiumjs/')
+    expect(native).toContain("get('sessionId') || 'default'")
+    expect(native).toContain("get('nativeTicket')")
+    expect(() => new Function(inlineScript(native))).not.toThrow()
+  })
+
   it('keeps the runtime WebSocket handshake contract', () => {
     // 子协议名与 session 查询参数都是 runtime 侧 network-policy / _setupWss 依赖的约定。
     expect(html).toContain("['cesium-mcp']")

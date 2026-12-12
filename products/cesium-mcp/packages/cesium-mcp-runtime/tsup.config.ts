@@ -9,6 +9,7 @@ export default defineConfig({
   clean: true,
   target: 'node20',
   external: ['undici'],
+  noExternal:['@mcp-suite/control-contracts'],
   define: {
     __VERSION__: JSON.stringify(pkg.version),
   },

@@ -151,6 +151,7 @@ function facadeToolError(error: unknown): CallToolResult {
 export interface RuntimeSpecialToolDependencies {
   sendToBrowser: (action: string, params: Record<string, unknown>) => Promise<unknown>
   resolveMapSessionId: (sessionId?: string) => string
+  nativeViewerUrl?:()=>string|undefined
   waitForBrowserSession: (sessionId: string) => Promise<{ connected: boolean; waitedMs: number }>
   asRecord: (value: unknown) => Record<string, unknown> | undefined
   readBridgeData: (value: unknown) => unknown
@@ -266,6 +267,8 @@ export function registerRuntimeSpecialToolDefinitions(
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false, title: 'Show Map' },
     async () => {
       const sessionId = dependencies.resolveMapSessionId()
+      const nativeUrl=dependencies.nativeViewerUrl?.()
+      if(nativeUrl)return {content:[{type:'text' as const,text:JSON.stringify({success:true,connected:false,sessionId,viewerUrl:nativeUrl,message:'Open the Viewer link before issuing browser-dependent commands.'})}],structuredContent:{sessionId,viewerUrl:nativeUrl}}
       const status = await dependencies.waitForBrowserSession(sessionId)
       return {
         content: [{

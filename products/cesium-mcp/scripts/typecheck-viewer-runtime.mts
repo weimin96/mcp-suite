@@ -42,6 +42,8 @@ const bootstrap = `
   var LAYER_TYPE_REGISTRY = []
   var UI_TEMPLATES = { layerFileIcon: '', layerAdjust: '', layerAttributes: '' }
   var SESSION = 'typecheck-session'
+  var nativeTicket = null
+  var NATIVE_PLUGIN = false
   var minimalLongitudeBounds = function (longitudes) {
     return [longitudes[0] || 0, longitudes[longitudes.length - 1] || 0]
   }

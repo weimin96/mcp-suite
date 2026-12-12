@@ -17,6 +17,8 @@ export async function main(argv: string[] = []) {
   const env = { ...process.env }
   const transport = argument(argv, '--transport') ?? env.MCP_TRANSPORT ?? 'stdio'
   const mcpPort = parseInt(argument(argv, '--port') ?? env.MCP_HTTP_PORT ?? '0')
+  const native=env.CESIUM_NATIVE_PLUGIN==='1'
+  if(native&&transport!=='http')throw Error('Native Cesium requires HTTP transport')
   const app = createRuntimeApp({
     env,
     onFailure: () => process.exit(1),
@@ -46,7 +48,9 @@ export async function main(argv: string[] = []) {
     }
     await app.startBrowserServer()
 
-    if (transport === 'http') {
+    if(native){
+      console.error('[cesium-mcp-runtime] Native MCP and Viewer share one listener')
+    } else if (transport === 'http') {
       const port = mcpPort || viewerPort + 100
       const server = app.createMcpListener()
       await new Promise<void>((resolve, reject) => {

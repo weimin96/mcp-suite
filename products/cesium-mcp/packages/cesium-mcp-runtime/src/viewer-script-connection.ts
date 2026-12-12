@@ -65,6 +65,7 @@ export const VIEWER_CONNECTION_SCRIPT = `  // ---------- 6. WebSocket ----------
   }
 
   function mcpAppParentToken() {
+    if(typeof nativeTicket!=='undefined'&&nativeTicket)return nativeTicket
     var params = new URLSearchParams(location.search)
     if (params.get('parentTransport') !== 'mcp-app') return null
     var fragment = new URLSearchParams(location.hash.replace(/^#/, ''))

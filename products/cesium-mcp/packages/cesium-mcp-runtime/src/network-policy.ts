@@ -1,9 +1,11 @@
+import {isScopedPluginSecret} from '@mcp-suite/control-contracts/plugin-identity'
 import { readControlConfig, type ControlConfig } from '@mcp-suite/map-connection/server'
 import { timingSafeEqual } from 'node:crypto'
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 
 export interface NetworkPolicy {
   host: string
+  nativeSecret?:string
   defaultLayerTreeFile?: string
   control: ControlConfig | null
   token?: string
@@ -24,11 +26,14 @@ const splitList = (value: string | undefined) => value?.split(',').map(part => p
 export function createNetworkPolicy(env: NodeJS.ProcessEnv): NetworkPolicy {
   const host = env.CESIUM_HOST?.trim() || '127.0.0.1'
   const token = env.CESIUM_AUTH_TOKEN?.trim() || undefined
+  const native=env.CESIUM_NATIVE_PLUGIN==='1'
+  const nativeSecret=env.MCP_UPSTREAM_TOKEN
+  if(native&&(!isScopedPluginSecret(nativeSecret)||token||env.MCP_CONTROL_URL||env.MCP_CONTROL_ADAPTER_TOKEN))throw new Error('Native Cesium requires scoped identity and forbids legacy credentials')
   const control = readControlConfig(env)
   if (control && (!token || token === control.adapterToken || token.startsWith('mcpctl_') || control.adapterToken.startsWith('mcpctl_'))) {
     throw new Error('Control mode requires distinct CESIUM_AUTH_TOKEN and adapter token outside the mcpctl_ namespace')
   }
-  if (!loopbackHosts.has(host) && !token) {
+  if (!loopbackHosts.has(host) && !token && !native) {
     throw new Error('CESIUM_AUTH_TOKEN is required when CESIUM_HOST is not loopback')
   }
   const allowedHosts = new Set(loopbackHosts)
@@ -55,7 +60,7 @@ export function createNetworkPolicy(env: NodeJS.ProcessEnv): NetworkPolicy {
     }
     proxyAllowedOrigins.add(origin)
   }
-  return { host, control, token, allowedHosts, allowedOrigins, proxyAllowedOrigins, ...(env.CESIUM_DEFAULT_LAYER_TREE_FILE ? { defaultLayerTreeFile: env.CESIUM_DEFAULT_LAYER_TREE_FILE } : {}) }
+  return { host, control, token, ...(native&&{nativeSecret}), allowedHosts, allowedOrigins, proxyAllowedOrigins, ...(env.CESIUM_DEFAULT_LAYER_TREE_FILE ? { defaultLayerTreeFile: env.CESIUM_DEFAULT_LAYER_TREE_FILE } : {}) }
 }
 
 function parseOrigin(value: string): URL | undefined {

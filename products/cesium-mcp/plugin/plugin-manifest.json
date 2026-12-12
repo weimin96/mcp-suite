@@ -1,0 +1,17 @@
+{
+  "schemaVersion":1,
+  "id":"cesium.mcp",
+  "name":"Cesium MCP",
+  "version":"1.145.3",
+  "capabilities":["mcp","app"],
+  "runtime":{"kind":"container","image":"mcp-suite/cesium:1.145.3","identity":"scoped-v1","port":9100,"mcpPath":"/mcp","appPath":"/","healthPath":"/health"},
+  "config":[
+    {"key":"MCP_UPSTREAM_TOKEN","type":"secret","required":true,"label":"实例密钥（64 位十六进制）"},
+    {"key":"CESIUM_DEFAULT_LAYERS_JSON","type":"string","label":"默认图层 JSON"},
+    {"key":"CESIUM_TOOLSETS","type":"string","default":"all","label":"工具集"},
+    {"key":"CESIUM_ION_TOKEN","type":"secret","label":"Cesium Ion Token"},
+    {"key":"CESIUM_TIANDITU_TOKEN","type":"secret","label":"天地图 Token"}
+  ],
+  "resources":{"storage":{"mountPath":"/data"}},
+  "dataSchema":{"writeVersion":1,"readVersions":[1]}
+}

@@ -17,6 +17,7 @@ export interface RuntimeWorkToolDependencies {
   workService?: WorkService
   resolveSpaceId: () => string
   resolveSessionId: (paramSessionId?: string) => string
+  scopeSession?: (externalId:string)=>string
   refreshSession?: (sessionId: string) => Promise<string[]>
 }
 
@@ -148,7 +149,7 @@ export function registerRuntimeWorkToolDefinitions(
     async params => {
       try {
         const input = params as { workId: string; revision?: number }
-        const opened = await service().open(input.workId, input.revision, dependencies.resolveSpaceId())
+        const opened = await service().open(input.workId, input.revision, dependencies.resolveSpaceId(),dependencies.scopeSession)
         return textResult({ success: true, ...opened, work: opened.work, revision: opened.revision })
       } catch (error) {
         return failure(error)

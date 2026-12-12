@@ -29,3 +29,15 @@ RUN npm ci --omit=dev -w cesium-mcp-runtime --include-workspace-root=false --no-
 USER node
 ENTRYPOINT ["node","products/cesium-mcp/packages/cesium-mcp-runtime/dist/cli.js"]
 CMD ["--transport","http","--port","9200"]
+
+# Native single-port entry and locally shipped CesiumJS runtime assets.
+FROM runtime AS native
+COPY --from=build /suite/node_modules/cesium/Build/Cesium /suite/cesium-static
+USER root
+RUN install -d -o node -g node -m 0700 /data
+ENV CESIUM_NATIVE_PLUGIN=1 CESIUM_HOST=0.0.0.0 CESIUM_WS_PORT=9100 CESIUM_STATIC_DIR=/suite/cesium-static
+USER node
+EXPOSE 9100
+CMD ["--transport","http"]
+
+FROM runtime AS standard

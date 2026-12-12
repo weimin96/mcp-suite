@@ -2,7 +2,7 @@
   "name": "cesium-mcp-runtime",
   "version": "1.145.3",
   "private": true,
-  "description": "Cesium MCP Runtime Server — AI Agent 通过 MCP 协议操控浏览器 Cesium",
+  "description": "Cesium MCP Runtime Server \u2014 AI Agent \u901a\u8fc7 MCP \u534f\u8bae\u64cd\u63a7\u6d4f\u89c8\u5668 Cesium",
   "type": "module",
   "engines": {
     "node": ">=20.0.0"
@@ -28,7 +28,8 @@
     "@mcp-suite/map-connection": "1.0.0",
     "@mcp-suite/control-client": "1.0.0",
     "@mcp-suite/viewer-ui": "1.0.0",
-    "@mcp-suite/share-contracts": "1.0.0"
+    "@mcp-suite/share-contracts": "1.0.0",
+    "@mcp-suite/control-contracts": "1.0.0"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.0.0",
