@@ -55,16 +55,16 @@ as a sandbox for untrusted native or WASM code on a host machine.
 
 ### Short-lived call leases
 
-For a lease-mode grant, configure the source plugin with its generation-bound
-enrollment credential as a secret. Reuse one caller per target:
+For a managed container use a **workload** grant and select its allowed tools
+explicitly. It returns no copyable credential. The runtime supplies a
+generation-bound `MCP_WORKLOAD_IDENTITY` to the source container; do not store
+any enrollment in the plugin's ordinary configuration.
 
 ```js
-import { createLeasedPluginCaller } from '@mcp-suite/plugin-sdk';
-const caller = createLeasedPluginCaller({
+import {createWorkloadPluginCaller} from '@mcp-suite/plugin-sdk';
+const caller = createWorkloadPluginCaller({
   gateway: process.env.SUITE_GATEWAY,
-  pluginId: 'example.target',
-  enrollment: process.env.SUITE_CALL_ENROLLMENT,
-  ttlSeconds: 300
+  pluginId: 'example.target'
 });
 try {
   const result = await caller.call({tool: 'echo', arguments: {text: 'hello'}});
@@ -73,13 +73,14 @@ try {
 }
 ```
 
-The caller lazily exchanges and caches a short-lived lease, shares one exchange
-among concurrent calls, and renews before the remaining lease lifetime is too
-short for the requested timeout. A failed invocation is never replayed; the
-next explicit call attempts a fresh exchange. A source generation change
-requires a new administrator-issued enrollment. This is not workload
-attestation or an automatic enrollment distribution mechanism. Use HTTPS or
-an appropriately protected internal network.
+For an external runtime only, a lease grant returns a one-time enrollment.
+Deliver it out of band and use `createLeasedPluginCaller({gateway, pluginId,
+enrollment, ttlSeconds: 300})`. An external enrollment must be re-issued
+after a generation change. Never write an `mcpenroll_` value into a managed
+container's ordinary configuration. Use a protected transport.
+
+Both callers share one in-flight exchange across concurrent calls. They renew
+short-lived leases as needed and do not replay tool calls after failures.
 
 ### Independent development CLI
 

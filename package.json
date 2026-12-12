@@ -13,7 +13,7 @@
   "scripts": {
     "build:all": "npm run build:control-plane && npm run build:control-client && npm run build:plugin-sdk && npm run build -w @mcp-suite/sqlite-file-backup",
     "build:contracts": "npm run build:control-contracts && npm run build:share-contracts && npm run build:plugin-sdk",
-    "test:all": "npm run build:contracts && npm run test:share-contracts && npm run test:control-plane && npm run test:control-client && npm run test:plugin-sdk && npm run test:root",
+    "test:all": "npm run build:contracts && npm run test:share-contracts && npm run test:control-plane:prepared && npm run build -w @mcp-suite/control-client && npm run test -w @mcp-suite/control-client && npm run test:plugin-sdk && npm run test:root",
     "test:root": "node --import tsx --test test/*.test.ts",
     "typecheck:all": "npm run build:contracts && npm run typecheck -w @mcp-suite/share-contracts && npm run typecheck:control-plane && npm run typecheck:control-client && npm run typecheck:plugin-sdk",
     "build:control-client": "npm run build:control-contracts && npm run build -w @mcp-suite/control-client",
@@ -22,7 +22,8 @@
     "typecheck:control-client": "npm run typecheck -w @mcp-suite/control-client",
     "test:control-client": "npm run build:control-client && npm run test -w @mcp-suite/control-client",
     "dev:control-plane": "node --env-file-if-exists=.env --import tsx apps/control-plane/src/main.ts",
-    "test:control-plane": "npm run test -w @mcp-suite/control-plane",
+    "test:control-plane": "npm run build:contracts && npm run test:control-plane:prepared",
+    "test:control-plane:prepared": "npm run test -w @mcp-suite/control-plane",
     "start:control-plane": "npm run start -w @mcp-suite/control-plane",
     "build:control-plane": "npm run build:control-contracts && npm run build:share-contracts && npm run build -w @mcp-suite/control-plane",
     "typecheck:control-plane": "npm run typecheck -w @mcp-suite/control-plane",

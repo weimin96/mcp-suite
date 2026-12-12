@@ -26,10 +26,24 @@ const env={PATH:process.env.PATH,AGENT_BROWSER_SESSION:session,AGENT_BROWSER_ARG
 const browser=(...args)=>execFileSync('agent-browser',args,{encoding:'utf8',timeout:25000,stdio:['ignore','pipe','pipe'],env:{...process.env,...env}}).trim();
 const dockerSocket=execFileSync('docker',['context','inspect','--format','{{.Endpoints.docker.Host}}'],{encoding:'utf8'}).trim();
 const entries=[{id:'fixture.admin',name:'管理验收插件',version:'1.0.0',capabilities:['mcp'],digest:'1'.repeat(64)},{id:'fixture.admin',name:'管理验收插件',version:'1.1.0',capabilities:['mcp'],digest:'2'.repeat(64)},{id:'fixture.catalog-web',name:'Web fixture',version:'1.0.0',capabilities:['app'],digest:'3'.repeat(64)}];
-const registry=spawn(process.execPath,['-e',`const entries=${JSON.stringify(entries)};const server=require('node:http').createServer((req,res)=>{if(req.url==='/health'){res.end('ok');return;}if(req.url!=='/index.json'){res.writeHead(404);res.end();return;}res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({schemaVersion:1,entries}));});server.listen(0,'127.0.0.1',()=>console.log(server.address().port));`],{stdio:['ignore','pipe','pipe']});
+const upstreamToken=randomBytes(32).toString('hex');
+const registry=spawn(process.execPath,['--input-type=module','-e',`
+  import {startPlugin,z} from '@mcp-suite/plugin-sdk';
+  import {createServer} from 'node:http';
+  const runtime=await startPlugin({name:'lease-source',version:'1.0.0',port:0,token:process.env.FIXTURE_TOKEN,register(server){
+    server.registerTool('echo',{inputSchema:z.object({})},async()=>({content:[{type:'text',text:'ok'}]}));
+  }});
+  const entries=${JSON.stringify(entries)};
+  const server=createServer((req,res)=>{
+    if(req.url!=='/index.json'){res.writeHead(404);res.end();return;}
+    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({schemaVersion:1,entries}));
+  });
+  server.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({port:server.address().port,origin:runtime.origin})));
+`],{stdio:['ignore','pipe','pipe'],env:{PATH:process.env.PATH,FIXTURE_TOKEN:upstreamToken}});
 let registryOutput='';registry.stdout.on('data',b=>registryOutput+=b);
-for(let i=0;i<50&&!/^\d+\n$/.test(registryOutput);i++)await sleep(100);
-assert.match(registryOutput,/^\d+\n$/);const registryPort=Number(registryOutput);
+for(let i=0;i<100&&!registryOutput.includes('\n')&&registry.exitCode===null;i++)await sleep(100);
+if(!registryOutput.includes('\n')){registry.kill();throw Error('registry fixture did not start');}
+const {port:registryPort,origin:probeOrigin}=JSON.parse(registryOutput);
 let output='',origin;
 const child=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:join(dir,'control.sqlite'),MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([keys.publicKey.export({type:'spki',format:'der'}).toString('base64')]),MCP_CONTROL_ARCHIVE_DIR:archiveRoot,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:dockerSocket,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(old),MCP_CONTROL_PLUGIN_REGISTRY_URL:'http://127.0.0.1:'+registryPort,MCP_CONTROL_INSTALLATION_ID:session,MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:publicKey},stdio:['ignore','pipe','pipe']});
 child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
@@ -51,7 +65,8 @@ try{
  assert.equal(retained.status,200,await retained.clone().text());const resourceId=(await retained.json()).resourceId;
  for(let i=0;i<100;i++){const r=await (await api('plugins/fixture.retained')).json();if(r.observedState==='stopped')break;await sleep(100);}
  const unregistered=await api('plugins/fixture.retained','DELETE');assert.equal(unregistered.status,204,await unregistered.clone().text());
- assert.equal((await api('plugins','POST',{schemaVersion:1,id:'fixture.lease-source',version:'1.0.0',name:'租约验收插件',capabilities:['mcp'],permissions:{calls:['fixture.call-target']},runtime:{kind:'remote',url:'http://127.0.0.1:'+registryPort+'/health'}})).status,201);
+ assert.equal((await api('plugins','POST',{schemaVersion:1,id:'fixture.lease-source',version:'1.0.0',name:'租约验收插件',capabilities:['mcp'],permissions:{calls:['fixture.call-target']},runtime:{kind:'remote',url:probeOrigin+'/mcp',healthUrl:probeOrigin+'/health'},config:[{key:'MCP_UPSTREAM_TOKEN',type:'secret',required:true}]})).status,201);
+ assert.equal((await api('plugins/fixture.lease-source/config','PUT',{values:{MCP_UPSTREAM_TOKEN:upstreamToken}})).status,200);
  assert.equal((await api('plugins/fixture.lease-source/desired-state','PUT',{desiredState:'enabled'})).status,200);
  browser('open',origin+'/admin/plugins');
  browser('fill','#token',token);browser('click','#login button');
@@ -66,11 +81,24 @@ try{
  browser('select','[data-part=catalog-installed]','new');assert.equal(count(),1);
  browser('select','[data-part=catalog-category]','mcp');assert.equal(count(),0);
  browser('select','[data-part=catalog-category]','app');assert.equal(count(),1);
- browser('wait','.plugin-call-grants');browser('fill','[aria-label="工具范围"]','echo');browser('select','[aria-label="授权有效期"]','3600');browser('click','.plugin-call-grants button:first-of-type');
+ browser('wait','.plugin-call-grants');
+ assert.equal(browser('get','value','[aria-label="凭据模式"]'),'workload');
+ browser('click','.plugin-call-grants>button');
+ browser('wait','--text','工作负载必须明确授权工具');
+ browser('fill','[aria-label="工具范围"]','echo');browser('select','[aria-label="授权有效期"]','3600');
+ browser('click','.plugin-call-grants>button');
+ browser('wait','--text','工作负载授权已创建');
+ const managed=(await (await api('plugin-call-grants')).json())[0];
+ assert.equal(managed.mode,'workload');
+ assert.deepEqual(managed.tools,['echo']);
+ assert.equal(browser('get','count','[aria-label="调用密钥"]'),'0');
+ assert.equal((await api('plugin-call-grants/'+managed.id,'DELETE')).status,200);
+ browser('select','[aria-label="凭据模式"]','direct');
+ browser('click','.plugin-call-grants>button');
  browser('wait','--text','调用密钥（仅显示一次）');
- const scoped=(await (await api('plugin-call-grants')).json())[0];assert.deepEqual(scoped.tools,['echo']);assert.ok(Date.parse(scoped.expiresAt)>Date.now());
+ const scoped=(await (await api('plugin-call-grants')).json()).find(g=>g.mode==='direct'&&!g.revokedAt);assert.deepEqual(scoped.tools,['echo']);assert.ok(Date.parse(scoped.expiresAt)>Date.now());
  browser('click','.plugin-runtime-history summary');browser('wait','--text','签发调用授权');
- console.log('PASS real browser: grouped catalog versions, search, filters and scoped call grant');
+ console.log('PASS real browser: grouped catalog versions, search, filters and scoped workload/direct call grants');
  browser('click','.plugin-monitor button:first-of-type');
  browser('wait','--text','未创建');
  browser('upload','[data-part=license-file]',file);
@@ -98,10 +126,10 @@ try{
  browser('find','role','button','click','--name','租约验收插件');
  browser('wait','[aria-label="凭据模式"]');
  browser('select','[aria-label="凭据模式"]','lease');
- browser('click','.plugin-call-grants button:first-of-type');
+ browser('click','.plugin-call-grants>button');
  browser('wait','--text','租约模式必须明确授权工具');
  browser('fill','[aria-label="工具范围"]','echo');
- browser('click','.plugin-call-grants button:first-of-type');
+ browser('click','.plugin-call-grants>button');
  browser('wait','--text','登记凭据（仅显示一次，用于换取短期调用租约）');
  const enrolled=(await (await api('plugin-call-grants')).json()).find(g=>g.sourceId==='fixture.lease-source');
  assert.equal(enrolled.mode,'lease');assert.deepEqual(enrolled.tools,['echo']);

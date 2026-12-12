@@ -58,3 +58,33 @@
 .plugin-release-row>span,.plugin-release-row>small{min-width:0;overflow-wrap:anywhere}
 
 .plugin-resource-row form{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.plugin-resource-row form input{flex:1 1 10rem;min-width:0;max-width:100%}.plugin-resource-row form [role=status]{flex-basis:100%}
+
+#collaboration>summary,#plugins summary{cursor:pointer}
+.plugin-layout:has(.plugin-list:empty):has([data-part=detail]:not([hidden])){display:block}
+.plugin-detail-body,.plugin-detail-body>*,.plugin-detail-body form,.plugin-detail-body label{min-width:0;max-width:100%}
+.plugin-detail-body[aria-busy=true] .plugin-actions{opacity:.7}
+.plugin-conflict{padding:.75rem;border:1px solid #bf7421;border-radius:.35rem;color:#673612;background:#fff8ee}
+.plugin-conflict button{margin-left:.6rem}
+.plugin-releases h4,.plugin-traces form{margin:.25rem 0}
+.plugin-releases .row h4{margin-right:auto}
+#plugins .plugin-releases details{margin:.35rem 0}
+.release-operation:not(:empty),.release-plan{padding:.8rem;margin:.6rem 0;background:#f4f7fb;border-left:3px solid #5077a4;border-radius:.25rem}
+.release-operation p,.release-operation ul,.release-plan ul{margin:.35rem 0}
+.release-facts,.trace-timing{display:grid;grid-template-columns:minmax(5rem,auto) 1fr;gap:.35rem .85rem;margin:.75rem 0}
+.release-facts dd,.trace-timing dd{margin:0;min-width:0;font-variant-numeric:tabular-nums}
+.release-facts dt,.trace-timing dt{color:#40566e}
+.plugin-traces{padding:.75rem 0;border-top:1px solid #d9dfe4}
+.plugin-traces>summary{font-weight:600}
+#plugins .plugin-traces input[type=search]{min-width:0;flex:1 1 11rem;margin:.25rem 0}
+#plugins .plugin-trace{border-bottom:1px solid #d9dfe4;margin:0;padding:.5rem 0}
+.plugin-trace summary>*{margin-right:.65rem;overflow-wrap:anywhere}
+.plugin-trace time,.plugin-trace code{font-size:.9rem;color:#40566e}
+.plugin-trace code{user-select:all}
+.trace-upstream{display:flex;justify-content:space-between;flex-wrap:wrap;gap:.35rem .5rem;margin:.5rem 0}
+@media(max-width:650px){
+  header,main{padding:1rem}
+  nav{gap:.6rem 1rem}
+  .plugin-release-row{flex-wrap:wrap}
+  .plugin-detail-body select,.plugin-detail-body input,.plugin-detail-body button{max-width:100%}
+  .plugin-trace time{display:block}
+}

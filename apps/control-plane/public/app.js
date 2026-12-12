@@ -27,6 +27,7 @@ function leaveView(){
   previous?.read?.abort();
   editor.close();
   plugins.close();
+  closeWorkspace();
   hideIssued();
   hideShareIssued();
   $('records').replaceChildren();
@@ -47,17 +48,23 @@ function reset(){
   $('login').hidden=false;
   $('keys').hidden=$('monitor').hidden=$('shares').hidden=$('plugins').hidden=$('signout').hidden=true;
 }
-async function api(path,{credential,method='GET',payload,signal}){
+async function api(path,{credential,method='GET',payload,signal,headers}){
   const response=await fetch(path,{method,signal,cache:'no-store',headers:{
-    authorization:'Bearer '+credential,...(payload?{'content-type':payload instanceof Blob?(payload.name?.toLowerCase().endsWith('.mcpoffline')?'application/vnd.mcp-suite.offline':'application/vnd.mcp-suite.plugin+gzip'):'application/json'}:{}),
+    ...headers,authorization:'Bearer '+credential,...(payload?{'content-type':payload instanceof Blob?(payload.name?.toLowerCase().endsWith('.mcpoffline')?'application/vnd.mcp-suite.offline':'application/vnd.mcp-suite.plugin+gzip'):'application/json'}:{}),
   },body:payload instanceof Blob?payload:payload?JSON.stringify(payload):undefined});
-  const data=await response.json().catch(()=>({}));
-  if(!response.ok)throw Object.assign(new Error(data.error||'请求失败'),{status:response.status});
+  if(response.status===204)return;
+  let data;
+  try{data=await response.json();}
+  catch(error){
+    if(signal?.aborted)throw error;
+    throw Object.assign(Error('管理接口返回无效数据（HTTP '+response.status+'）'),{status:response.status});
+  }
+  if(!response.ok)throw Object.assign(Error(data?.error||'请求失败（HTTP '+response.status+'）'),{status:response.status});
   return data;
 }
-async function request(scope,path,method='GET',payload,signal){
+async function request(scope,path,method='GET',payload,signal,headers){
   try{
-    return await api(path,{credential:scope.session.credential,method,payload,signal});
+    return await api(path,{credential:scope.session.credential,method,payload,signal,headers});
   }catch(error){
     if(error.status===401&&hasView(scope)&&!signal?.aborted){
       reset();
@@ -81,7 +88,32 @@ function boxes(root,products,values,disabled=false){
   }
 }
 const editor=catalogEditor($('catalog'),(...args)=>request(view,...args),formError);
-const plugins=pluginAdmin($('plugins'),text);
+const plugins=pluginAdmin($('plugins'));
+let workspace,workspaceLoad;
+function closeWorkspace(){
+  workspaceLoad?.abort();
+  workspaceLoad=undefined;
+  workspace?.close();
+  workspace=undefined;
+  $('collaboration').open=false;
+  $('workspace').replaceChildren();
+}
+$('collaboration').ontoggle=async()=>{
+  const scope=view;
+  if(!$('collaboration').open||scope?.page!=='keys'){closeWorkspace();return;}
+  workspaceLoad?.abort();
+  const attempt=new AbortController();
+  workspaceLoad=attempt;
+  try{
+    const {workspaceAdmin}=await import('./collaboration/workspace.js');
+    if(!hasView(scope)||attempt.signal.aborted||!$('collaboration').open)return;
+    workspace=workspaceAdmin($('workspace'),text);
+    await workspace.open((path,method,body,signal,headers)=>request(scope,path,method,body,
+      signal?AbortSignal.any([attempt.signal,signal]):attempt.signal,headers));
+  }catch(error){
+    if(hasView(scope)&&!attempt.signal.aborted)$('workspace').textContent='项目协作加载失败：'+error.message;
+  }
+};
 const choices=root=>[...root.querySelectorAll('input:checked')].map(i=>i.value);
 
 function reveal(scope,raw){
@@ -359,18 +391,18 @@ $('share-copy').onclick=async()=>{
 };
 document.querySelectorAll('nav a').forEach(link=>link.onclick=event=>{
   event.preventDefault();
-  if(link.pathname===location.pathname||!editor.canLeave())return;
+  if(link.pathname===location.pathname||!editor.canLeave()||!plugins.canLeave())return;
   history.pushState(null,'',link.pathname);
   void route();
 });
 window.onpopstate=()=>{
-  if(!editor.canLeave()){
+  if(!editor.canLeave()||!plugins.canLeave()){
     history.pushState(null,'',lastPath);
     return;
   }
   void route();
 };
 window.addEventListener('beforeunload',event=>{
-  if(editor.isDirty()){event.preventDefault();event.returnValue='';}
+  if(editor.isDirty()||plugins.isDirty()){event.preventDefault();event.returnValue='';}
 });
 void route();
