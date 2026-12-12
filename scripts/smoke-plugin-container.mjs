@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {DatabaseSync} from 'node:sqlite';
+import {request as unixRequest} from 'node:http';
 const fixture=randomBytes(8).toString('hex');
 const image='mcp-suite-fixture:'+fixture;
 const signed=process.env.MCP_SMOKE_SIGNED_UPGRADE==='1';
@@ -26,7 +27,10 @@ const isolated=process.env.MCP_SMOKE_PRIVATE_NETWORK==='1';
 if(managed&&isolated)throw Error('Separate managed and private fixtures');
 const docker=(args,opts={})=>execFileSync('docker',args,{encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe'],...opts}).trim();
 const socket=docker(['context','inspect','--format','{{.Endpoints.docker.Host}}']);
-let control,owner,origin;
+const isolatedRunner=process.env.MCP_SMOKE_ISOLATED_RUNNER==='1';
+const runnerDir=isolatedRunner?await mkdtemp('/tmp/mcp-runner-'):undefined;
+const runnerSocket=runnerDir&&join(runnerDir,'r.sock');
+let control,runner,owner,origin;
 async function request(url,method='GET',payload,key=token,session){
  const response=await fetch(origin+url,{method,headers:{authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(payload===undefined?{}:{'content-type':'application/json'}),...(session?{'mcp-session-id':session}: {})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(method==='POST'&&(url.endsWith('/restart')||url.endsWith('/upgrade'))?180000:10000),redirect:'error'});
  const text=await response.text();
@@ -91,7 +95,14 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   }
  }
  let log='';
- control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...(licenseTest?{MCP_CONTROL_INSTALLATION_ID:fixture,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(makeLicense([pluginId],Date.now()-5000)),MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:licenseKeys.publicKey.export({type:'spki',format:'pem'}).toString()}:{}),...(signed?{MCP_CONTROL_UPGRADE_BACKUP_DIR:join(dir,'checkpoints'),MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:'1',MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
+ if(isolatedRunner){
+  let runnerLog='';
+  runner=spawn(process.execPath,['apps/control-plane/dist/plugin-runner.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_RUNNER_SOCKET:runnerSocket,MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1'}:{}),...(signed?{MCP_CONTROL_UPGRADE_BACKUP_DIR:join(dir,'checkpoints'),MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:'1',MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{})},stdio:['ignore','pipe','pipe']});
+  runner.stdout.on('data',b=>runnerLog+=b);runner.stderr.on('data',b=>runnerLog+=b);
+  for(let i=0;i<100&&!runnerLog.includes('Plugin Runner ready');i++){if(runner.exitCode!==null)break;await sleep(100);}
+  assert.match(runnerLog,/Plugin Runner ready/);
+ }
+ control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:isolatedRunner?'unix:///unavailable/for-control-plane.sock':socket,...(isolatedRunner?{MCP_CONTROL_RUNNER_SOCKET:runnerSocket}:{}),MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...(licenseTest?{MCP_CONTROL_INSTALLATION_ID:fixture,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(makeLicense([pluginId],Date.now()-5000)),MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:licenseKeys.publicKey.export({type:'spki',format:'pem'}).toString()}:{}),...(signed?{MCP_CONTROL_UPGRADE_BACKUP_DIR:join(dir,'checkpoints'),MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:'1',MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
  control.stdout.on('data',b=>log+=b);control.stderr.on('data',b=>log+=b);
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(log);if(m){origin=m[1];break;}if(control.exitCode!==null)break;await sleep(100);}
  assert.ok(origin,log);
@@ -99,6 +110,17 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
  const db=new DatabaseSync(path,{readOnly:true});try{owner=db.prepare('SELECT runtime_owner FROM mcp_plugins WHERE id=?').get(pluginId).runtime_owner;}finally{db.close();}
  await admin('plugins/'+pluginId+'/config','PUT',{values:{LOG_PROOF_TOKEN:logSecret}});
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');console.log('PASS initial Docker plugin ready');
+ if(isolatedRunner){
+  const invoke=(method,args)=>new Promise((resolve,reject)=>{
+    const req=unixRequest({socketPath:runnerSocket,path:'/v1/operation',method:'POST',headers:{'content-type':'application/json'}},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});
+    req.on('error',reject);req.end(JSON.stringify({method,args}));
+  });
+  assert.equal(await invoke('exec',{command:'docker ps'}),400);
+  assert.equal(await invoke('stop',{fence:{id:pluginId,owner,revision:0}}),409);
+  assert.equal(await invoke('stop',{fence:{id:pluginId,owner:'0'.repeat(32),revision:1}}),409);
+  assert.equal((await admin('plugins/'+pluginId)).observedState,'ready');
+  console.log('PASS independent Runner IPC, rejected arbitrary commands and stale/wrong ownership');
+ }
  if(isolated){
   const info=JSON.parse(docker(['inspect','mcp-plugin-'+owner]));
   assert.deepEqual(Object.keys(info[0].NetworkSettings.Networks),['mcp-private-'+owner]);
@@ -212,6 +234,8 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
  }
 }finally{
  await stop();
+ if(runner?.exitCode===null){runner.kill('SIGTERM');await Promise.race([new Promise(r=>runner.once('close',r)),sleep(5000)]);if(runner.exitCode===null)runner.kill('SIGKILL');}
+ if(runnerDir)await rm(runnerDir,{recursive:true,force:true});
  if(owner&&/^[a-f0-9]{32}$/.test(owner)){
   for(const id of docker(['ps','-aq','--filter','label=io.mcp-suite.runtime.owner='+owner]).split(/\s+/).filter(Boolean))docker(['rm','-f',id]);
   for(const name of docker(['volume','ls','-q','--filter','label=io.mcp-suite.runtime.owner='+owner]).split(/\s+/).filter(Boolean))docker(['volume','rm',name]);

@@ -13,14 +13,17 @@ import {ContainerReconciler} from './plugin-container-reconciler.js';
 import {PluginResourcePool,resourcePoolKinds} from './plugin-resource-pool.js';
 import type {ResourceKind} from './plugin-resource-address.js';
 import {PluginDockerDriver} from './plugin-docker.js';
+import {readEgressPolicy,type EgressPolicy} from './plugin-egress.js';
+import {PluginRunnerClient,runnerFence,type DockerBackend} from './plugin-runner-client.js';
 
 export type PluginTarget = {mcpUrl?: string; appUrl?: string; upstreamToken?: string};
 export type PluginRuntimeOptions = {
   masterKey?: Buffer;
   poolKinds?:readonly ResourceKind[];
+  egressPolicy?:EgressPolicy;
   upgradeBackupDir?:string;
   backupEnv?:NodeJS.ProcessEnv;
-  docker?: PluginDockerDriver;
+  docker?: DockerBackend;
   pollMs?: number;
   healthTimeoutMs?: number;
   retryDelaysMs?: readonly number[];
@@ -42,12 +45,14 @@ export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptio
   if(managed==='1'&&enabled!=='1')throw new Error('托管资源需要启用 Docker');
   const upgradeBackupDir=env.MCP_CONTROL_UPGRADE_BACKUP_DIR||undefined;
   if(upgradeBackupDir&&!isAbsolute(upgradeBackupDir))throw Error('升级备份目录须为绝对路径');
+  const runnerSocket=env.MCP_CONTROL_RUNNER_SOCKET||undefined;
+  if(runnerSocket&&enabled!=='1')throw Error('独立 Runner 需要启用容器管理');
   return {
-    upgradeBackupDir,backupEnv:env,
+    upgradeBackupDir,backupEnv:env,egressPolicy:readEgressPolicy(env.MCP_CONTROL_PRIVATE_EGRESS),
     masterKey: pluginMasterKey(env),
     poolKinds: resourcePoolKinds(env.MCP_CONTROL_RESOURCE_POOL_KINDS),
     docker: enabled === '1'
-      ? new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock',undefined,managed==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined,offline==='1')
+      ? runnerSocket?new PluginRunnerClient(runnerSocket,managed==='1'):new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock',undefined,managed==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined,offline==='1')
       : undefined,
   };
 }
@@ -117,7 +122,7 @@ export class PluginRuntimeController {
   constructor(private readonly store: Store, private readonly options: PluginRuntimeOptions = {}) {
     this.config = new PluginConfig(store, options.masterKey);
     this.pool=new PluginResourcePool(store,this.config,options.poolKinds??[]);
-    this.container=new ContainerReconciler(store,this.config,this.pool,options.docker);
+    this.container=new ContainerReconciler(store,this.config,this.pool,options.docker,options.egressPolicy);
     this.pollMs = options.pollMs ?? 5000;
     this.healthTimeoutMs = options.healthTimeoutMs ?? 2000;
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000, 10_000];
@@ -128,6 +133,7 @@ export class PluginRuntimeController {
   private assertRunnable(id:string){
     this.options.assertCanRun?.(id);
     this.options.trustPolicy?.assertRunnable(id);
+    if(this.options.egressPolicy?.has(id)&&this.store.getPlugin(id).manifest.permissions?.network!=='private')throw new Fault(403,'出口白名单要求插件使用 private 网络模式');
   }
 
   start() {
@@ -295,7 +301,7 @@ export class PluginRuntimeController {
     return observed.checked !== undefined && Date.now() - observed.checked <= this.pollMs * 2 + this.healthTimeoutMs;
   }
 
-  private async monitorDocker<T>(id:string,operation:(docker:PluginDockerDriver,record:RuntimeRecord,kinds:('postgres'|'redis')[])=>Promise<T>){
+  private async monitorDocker<T>(id:string,operation:(docker:DockerBackend,record:RuntimeRecord,kinds:('postgres'|'redis')[])=>Promise<T>){
     const record=this.store.getPluginRuntime(id);
     if(record.registration.manifest.runtime.kind!=='container'||!this.options.docker)throw new Fault(409,'该插件不由本平台管理 Docker 容器');
     const docker=this.options.docker,daemon=await docker.daemon();
@@ -394,7 +400,7 @@ export class PluginRuntimeController {
     mkdirSync(root,{recursive:true,mode:0o700});
     const stat=lstatSync(root);
     if(!stat.isDirectory()||(stat.mode&0o077)!==0)throw new Fault(503,'升级备份目录必须是仅所有者可访问的目录');
-    const task=pluginDataBackup('backup',this.store,id,join(root,operationId),this.options.backupEnv??process.env,{operationId,signal:this.shutdown.signal});
+    const task=this.options.docker instanceof PluginRunnerClient?this.options.docker.checkpoint(runnerFence(this.store.getPluginRuntime(id)),operationId,this.shutdown.signal):pluginDataBackup('backup',this.store,id,join(root,operationId),this.options.backupEnv??process.env,{operationId,signal:this.shutdown.signal});
     this.checkpoints.add(task);
     try{return await task;}catch{throw new Fault(503,'升级前冷备份失败，未切换插件版本');}
     finally{this.checkpoints.delete(task);}

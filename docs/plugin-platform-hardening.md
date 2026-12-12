@@ -125,3 +125,58 @@ node --import tsx scripts/smoke-plugin-pool.mts
 node --import tsx scripts/smoke-plugin-resources.mts
 MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin-container.mjs
 ```
+
+## P1 独立 Runner 与固定目标出口
+
+托管离线 Compose 现在包含 control-plane 和 runner 两个服务。仅 Runner 挂载 Docker
+Unix socket；Runner 使用 `network_mode: none`，以受限 IPC 协议在共享私有 Unix socket
+上提供操作。控制面保留 HTTP 入口、注册表、主密钥和许可校验，Runner 不需要管理员 API
+密钥和插件主密钥。两者仍共享控制库卷，Runner 重新读取登记身份、运行代际、期望状态、
+签名清单与资源归属。控制面将本次启动所需的配置值和托管资源凭据通过本机 IPC 传递，
+不提供 Docker argv、shell、任意挂载或任意目标地址执行接口。Runner 与控制面同 UID
+并共享控制库，因此这是 Docker Socket 权限拆分，不是对恶意宿主机管理员或完全失陷
+控制面的绝对隔离。Unix socket 所在目录必须为当前运行用户所有且权限 0700，socket
+权限 0600。维护时先停用相关插件，再停止控制面和 Runner。旧的单进程直接 Docker
+模式仍可显式使用；配置 Runner socket 后不会降级到直接 Docker 模式。
+
+非 Compose 的部署可以分别启动：
+
+```sh
+# 两个进程设置相同的 MCP_CONTROL_SQLITE_PATH 和 MCP_CONTROL_RUNNER_SOCKET。
+# Runner 独占 Docker socket 访问权限并配置可信签名者、资源镜像及备份目录。
+node apps/control-plane/dist/plugin-runner.js
+# Control Plane: MCP_CONTROL_PLUGIN_DOCKER_ENABLED=1，设置 Runner socket。
+node apps/control-plane/dist/main.js
+```
+
+私有容器网络的固定 TCP 出口由部署管理员配置（以下 IP 为示例）：
+
+```sh
+MCP_CONTROL_PRIVATE_EGRESS='{"example.plugin":[{"listenPort":19090,"targetIp":"10.12.3.4","targetPort":443}]}'
+```
+
+插件须声明 `permissions.network=private`；访问 `mcp-egress:19090` 将转发到唯一
+配置目标。每插件最多 16 条规则，监听端口 1024–65535；目标使用精确 IPv4 地址与端口，
+不支持 DNS 动态解析、CIDR、任意 CONNECT 或 SOCKS，不允许回环、链路本地等保留目标。
+代理为非 root、只读、无 Linux capabilities 的容器，只加入当前插件的内部网及专属
+出站网，不发布宿主机端口。未配置出口的 private 模式仍完全禁止直接出站。配置
+白名单但未使用 private 模式的插件会被拒绝运行。更改出口策略前应先停用相关插件，
+更新两个进程的部署配置后再启用；策略哈希发生变化时协调器替换代理，取消旧监听。
+固定 TCP 转发不解析应用协议，允许目标上的 API 权限、TLS 校验、服务器端代理与
+DNS 隧道等威胁仍需部署方负责。当前 private 模式仍不直接挂载托管数据库，需独立
+评估并配置获准服务端点，不将普通 outbound 模式视为网络白名单。
+
+专项真实 Docker 验收：
+
+```sh
+MCP_SMOKE_ISOLATED_RUNNER=1 MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin-container.mjs
+MCP_SMOKE_ISOLATED_RUNNER=1 MCP_SMOKE_MANAGED_RESOURCES=1 node scripts/smoke-plugin-container.mjs
+node --import tsx scripts/smoke-plugin-egress.mts
+```
+
+独立进程验收覆盖控制面不能连接配置的 Docker socket、Runner 生命周期、拒绝任意
+操作与错误代际、真实业务调用、签名升级、冷备份及失败回滚、数据库和缓存凭据轮换。
+出口验收覆盖实际 Docker 内部网络、批准目标、拒绝直接连接与非批准端口、替换策略
+和删除旧代理。托管 Compose 配置验证只给 Runner 挂载 Docker socket；真实客户 Linux
+Compose 安装与宿主机权限部署仍需专项验收。共享账户回收、业务数据迁移及 MCP
+资源模板、Progress、Tasks 仍为后续工作。

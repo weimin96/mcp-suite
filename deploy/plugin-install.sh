@@ -67,7 +67,7 @@ case "${1:-install}" in
     # Readiness is intentionally independent of license validity. Installation is not.
     compose exec -T control-plane node -e 'fetch("http://127.0.0.1:"+process.env.MCP_CONTROL_PORT+"/api/admin/plugin-license",{headers:{Authorization:"Bearer "+process.env.MCP_CONTROL_ADMIN_TOKEN}}).then(async r=>{if(!r.ok||(await r.json()).mode!=="licensed")process.exit(1)}).catch(()=>process.exit(1))' || { echo 'License verification failed; check installation ID and license.' >&2; exit 1; }
     if ! verify_managed_network; then
-      compose stop control-plane
+      compose stop
       echo 'Managed installation requires working Docker host networking and loopback publishing. Control plane stopped; data retained.' >&2
       exit 1
     fi

@@ -1,16 +1,17 @@
 # Linux Docker host networking is required to reach plugin loopback ports.
-# The socket grants host-level administration; never share it with plugins.
+# Only the independent Runner mounts the Docker socket. The control plane uses private Unix IPC.
 services:
   control-plane:
     image: mcp-suite/control-plane:managed-offline
     restart: unless-stopped
     network_mode: host
-    group_add:
-      - "${MCP_CONTROL_DOCKER_GID:?set Docker socket numeric GID}"
     volumes:
       - control-data:/var/lib/mcp-control
       - ./license.json:/run/mcp-license.json:ro
-      - "${MCP_CONTROL_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock"
+      - runner-ipc:/run/mcp-runner
+    depends_on:
+      runner:
+        condition: service_healthy
     environment:
       MCP_CONTROL_ADMIN_TOKEN: ${MCP_CONTROL_ADMIN_TOKEN:?set admin token}
       MCP_CONTROL_PLUGIN_MASTER_KEY: ${MCP_CONTROL_PLUGIN_MASTER_KEY:?set master key}
@@ -30,7 +31,8 @@ services:
       MCP_PLUGIN_OPENLAYERS_MCP_URL: ${MCP_PLUGIN_OPENLAYERS_MCP_URL:-}
       MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS: ${MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:-[]}
       MCP_CONTROL_PLUGIN_DOCKER_ENABLED: "1"
-      MCP_CONTROL_PLUGIN_DOCKER_HOST: unix:///var/run/docker.sock
+      MCP_CONTROL_RUNNER_SOCKET: /run/mcp-runner/runner.sock
+      MCP_CONTROL_PRIVATE_EGRESS: ${MCP_CONTROL_PRIVATE_EGRESS:-}
       MCP_CONTROL_MANAGED_RESOURCES: "1"
       MCP_CONTROL_PLUGIN_OFFLINE: "1"
       MCP_CONTROL_POSTGRES_IMAGE: postgres:16-alpine
@@ -40,5 +42,34 @@ services:
       interval: 2s
       timeout: 2s
       retries: 20
+  runner:
+    image: mcp-suite/control-plane:managed-offline
+    command: ["node","dist/plugin-runner.js"]
+    restart: unless-stopped
+    network_mode: none
+    group_add:
+      - "${MCP_CONTROL_DOCKER_GID:?set Docker socket numeric GID}"
+    volumes:
+      - control-data:/var/lib/mcp-control
+      - runner-ipc:/run/mcp-runner
+      - "${MCP_CONTROL_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock"
+    environment:
+      MCP_CONTROL_SQLITE_PATH: /var/lib/mcp-control/control.sqlite
+      MCP_CONTROL_RUNNER_SOCKET: /run/mcp-runner/runner.sock
+      MCP_CONTROL_PRIVATE_EGRESS: ${MCP_CONTROL_PRIVATE_EGRESS:-}
+      MCP_CONTROL_PLUGIN_DOCKER_HOST: unix:///var/run/docker.sock
+      MCP_CONTROL_MANAGED_RESOURCES: "1"
+      MCP_CONTROL_PLUGIN_OFFLINE: "1"
+      MCP_CONTROL_PLUGIN_REQUIRE_SIGNED: "${MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:-1}"
+      MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS: ${MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:-[]}
+      MCP_CONTROL_POSTGRES_IMAGE: postgres:16-alpine
+      MCP_CONTROL_REDIS_IMAGE: redis:7-alpine
+      MCP_CONTROL_UPGRADE_BACKUP_DIR: ${MCP_CONTROL_UPGRADE_BACKUP_DIR:-/var/lib/mcp-control/checkpoints}
+    healthcheck:
+      test: ["CMD","node","-e","const r=require('http').request({socketPath:process.env.MCP_CONTROL_RUNNER_SOCKET,path:'/v1/operation',method:'POST',headers:{'content-type':'application/json'}},s=>{s.resume();if(s.statusCode!==200)process.exitCode=1});r.on('error',()=>process.exit(1));r.end(JSON.stringify({method:'daemon',args:{}}))"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
 volumes:
   control-data:
+  runner-ipc:

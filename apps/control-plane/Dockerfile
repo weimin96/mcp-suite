@@ -13,7 +13,7 @@ COPY --from=build /suite/apps/control-plane/public ./public
 # non-root node user cannot read. a+rX adds read for all plus traverse for dirs.
 RUN chmod -R a+rX ./public
 COPY --from=build /suite/apps/control-plane/sql ./sql
-RUN install -d -o node -g node -m 0700 /var/lib/mcp-control && find ./dist -type f -exec chmod a+r {} \;
+RUN install -d -o node -g node -m 0700 /var/lib/mcp-control /run/mcp-runner && find ./dist -type f -exec chmod a+r {} \;
 VOLUME ["/var/lib/mcp-control"]
 USER node
 ENV MCP_CONTROL_SQLITE_PATH=/var/lib/mcp-control/control.sqlite

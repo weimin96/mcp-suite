@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PLUGIN_RESOURCE_LIMITS,type PluginResources,type PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
+import {PrivateEgress,type EgressRoute} from './plugin-egress.js';
 import {PrivateNetwork,OutboundNetwork} from './plugin-private-network.js';
 import {PluginManagedResources,type ManagedImages,type ManagedResource} from './plugin-managed-resources.js';
 
@@ -164,7 +165,7 @@ export class PluginDockerDriver {
   async stop(owner: string, assertCurrent: () => void, privateMode=false) {
     const isolation=new PrivateNetwork(this.command.bind(this));
     const outbound=new OutboundNetwork(this.command.bind(this));
-    if(privateMode)await isolation.removeProxy(owner,assertCurrent);
+    if(privateMode){await new PrivateEgress(this.command.bind(this)).stop(owner,assertCurrent);await isolation.removeProxy(owner,assertCurrent);}
     const id = await this.locate(owner);
     if (!id){if(privateMode)await isolation.stop(owner,assertCurrent);else await outbound.remove(owner,assertCurrent);return;}
     const label = await this.command('无法核对停止目标的归属', [
@@ -219,7 +220,7 @@ export class PluginDockerDriver {
 
   async ensure(
     owner: string, revision: number, runtime: ContainerRuntime, resources: PluginResources | undefined,
-    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void, network?:string,privateMode=false,
+    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void, network?:string,privateMode=false,egress:readonly EgressRoute[]=[],
   ) {
     if (!runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
     const {port} = runtime;
@@ -227,7 +228,7 @@ export class PluginDockerDriver {
     const memory=resources?.memoryMiB??PLUGIN_RESOURCE_LIMITS.memoryMiB.default;
     if(!Number.isSafeInteger(cpu)||cpu<1||cpu>PLUGIN_RESOURCE_LIMITS.cpuMillis.max||!Number.isSafeInteger(memory)||memory<1||memory>PLUGIN_RESOURCE_LIMITS.memoryMiB.max)throw new Fault(503,'插件资源配额超出平台限制');
     const isolation=new PrivateNetwork(this.command.bind(this));
-    if(privateMode){assertCurrent();markAttempted();network=await isolation.network(owner,assertCurrent);}
+    if(privateMode){assertCurrent();markAttempted();network=await isolation.network(owner,assertCurrent);await new PrivateEgress(this.command.bind(this)).ensure(owner,revision,egress,assertCurrent);}
     else if(!network){assertCurrent();markAttempted();network=await new OutboundNetwork(this.command.bind(this)).ensure(owner,assertCurrent);}
     const expectedNetwork=network;
     const conforms=async(id:string,running:boolean)=>{
