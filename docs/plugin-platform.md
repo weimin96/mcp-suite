@@ -106,3 +106,5 @@ node --import tsx --test test/plugin-integration-products.test.ts
 沿用 [项目验证地图](../.agents/skills/verify-mcp-suite/SKILL.md) 中的控制面及独立产品门禁。回归按受影响发布单元执行，Docker build context 为仓库根目录，各产品的 Dockerfile、版本和发布互相独立。Docker daemon 不可用时，独立容器构建和启动验证应报告为受阻。远程注册、构建通过和容器通过分别记录。生产发布与路由切换需要独立授权和真实验收。
 
 聚合网关支持 2025 Streamable HTTP 的工具发现和工具调用；Cesium 2026-07-28 的无状态协议通过受信任的单插件入口接入。P1 再处理更广的旧路由切换、聚合协议扩展、插件包发布及资源绑定等能力。
+
+P1 资源治理、签名版本、许可和离线交付见 [P1 操作手册](plugin-platform-p1.md)。

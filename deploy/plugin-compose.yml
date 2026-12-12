@@ -1,0 +1,26 @@
+services:
+  control-plane:
+    image: mcp-suite/control-plane:offline
+    restart: unless-stopped
+    ports:
+      - "${MCP_CONTROL_BIND_HOST:-127.0.0.1}:${MCP_CONTROL_PORT:-9120}:9120"
+    volumes:
+      - control-data:/var/lib/mcp-control
+      - ./license.json:/run/mcp-license.json:ro
+    environment:
+      MCP_CONTROL_ADMIN_TOKEN: ${MCP_CONTROL_ADMIN_TOKEN:?set admin token}
+      MCP_CONTROL_PLUGIN_MASTER_KEY: ${MCP_CONTROL_PLUGIN_MASTER_KEY:?set master key}
+      MCP_CONTROL_SQLITE_PATH: /var/lib/mcp-control/control.sqlite
+      MCP_CONTROL_HOST: 0.0.0.0
+      MCP_CONTROL_PORT: 9120
+      MCP_CONTROL_PLUGIN_LICENSE_FILE: /run/mcp-license.json
+      MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY: ${MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:?set public key}
+      MCP_CONTROL_INSTALLATION_ID: ${MCP_CONTROL_INSTALLATION_ID:?set installation ID}
+      MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS: ${MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:-[]}
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:9120/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+volumes:
+  control-data:

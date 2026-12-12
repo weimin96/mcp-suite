@@ -20,6 +20,9 @@
     <p role="status" data-part="add-status"></p>
   </form>
   <p role="status" data-part="status"></p>
+  <section class="plugin-license"><div class="row"><h3>平台许可</h3><button type="button" data-part="license-refresh">刷新</button></div><div data-part="license" role="status"></div></section>
+  <form data-part="signed-import" autocomplete="off"><label>签名插件包<input type="file" accept=".json,application/json" data-part="signed-file" required></label><button>安装签名插件</button><p data-part="signed-status" role="status"></p></form>
+  <section class="plugin-catalog"><div class="row"><h3>插件仓库</h3><button type="button" data-part="catalog-refresh">刷新</button></div><div data-part="catalog" role="status"></div></section>
   <div data-part="mcp"></div>
   <div class="plugin-layout">
     <ul class="plugin-list" data-part="list" aria-label="插件列表"></ul>

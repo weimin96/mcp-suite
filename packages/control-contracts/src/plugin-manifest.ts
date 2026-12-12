@@ -17,7 +17,12 @@ export type PluginConfigField = {
   max?: number;
   options?: PluginConfigValue[];
 };
-export type PluginResources = {cpuMillis?: number; memoryMiB?: number};
+export type PluginResources = {
+  cpuMillis?: number;
+  memoryMiB?: number;
+  services?: Array<'postgres' | 'redis'>;
+  storage?: {mountPath: string};
+};
 
 export type PluginManifest = {
   schemaVersion: typeof PLUGIN_MANIFEST_SCHEMA_VERSION;
@@ -139,7 +144,7 @@ function readConfig(value: unknown): PluginConfigField[] {
     const field = `config[${index}]`;
     const {key, type, required, label, default: initial, min, max, options} =
       object(entry, field, ['key', 'type', 'required', 'label', 'default', 'min', 'max', 'options']);
-    if (typeof key !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || key === 'constructor' || seen.has(key)) {
+    if (typeof key !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || key === 'constructor' || key.startsWith('MCP_RESOURCE_') || seen.has(key)) {
       invalid(`${field}.key`, '须为唯一且有效的配置键');
     }
     if (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'secret') {
@@ -174,7 +179,7 @@ function readConfig(value: unknown): PluginConfigField[] {
 }
 
 function readResources(value: unknown): PluginResources {
-  const input = object(value, 'resources', ['cpuMillis', 'memoryMiB']);
+  const input = object(value, 'resources', ['cpuMillis', 'memoryMiB', 'services', 'storage']);
   const result: PluginResources = {};
   for (const key of ['cpuMillis', 'memoryMiB'] as const) {
     if (!Object.hasOwn(input, key)) continue;
@@ -183,6 +188,21 @@ function readResources(value: unknown): PluginResources {
       invalid(`resources.${key}`, '须为正整数');
     }
     result[key] = quantity;
+  }
+  if (input.services !== undefined) {
+    if (!Array.isArray(input.services) || input.services.length === 0 || input.services.length > 2 ||
+        input.services.some(service => service !== 'postgres' && service !== 'redis') ||
+        new Set(input.services).size !== input.services.length) invalid('resources.services', '须为去重的 postgres、redis 服务列表');
+    result.services = [...input.services] as Array<'postgres' | 'redis'>;
+  }
+  if (input.storage !== undefined) {
+    const storage = object(input.storage, 'resources.storage', ['mountPath']);
+    const path = storage.mountPath;
+    if (typeof path !== 'string' || !/^\/(?:data|var\/lib\/[A-Za-z0-9_-]+)(?:\/[A-Za-z0-9_.-]+)*$/.test(path) || path.length > 256 ||
+        path.split('/').some(part => part === '.' || part === '..') || path.includes('//') || /[\u0000-\u001f]/.test(path)) {
+      invalid('resources.storage.mountPath', '须为绝对容器路径且不可包含路径回退');
+    }
+    result.storage = {mountPath: path};
   }
   if (Object.keys(result).length === 0) invalid('resources', '须至少声明一项资源需求');
   return result;
@@ -201,11 +221,16 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     [...capabilities].some(item => item !== 'mcp' && item !== 'app') || new Set(capabilities).size !== capabilities.length) {
     invalid('capabilities', '须声明 mcp 或 app，且不可重复');
   }
+  const parsedRuntime = readRuntime(runtime);
+  const parsedResources = resources === undefined ? undefined : readResources(resources);
+  if (parsedRuntime.kind === 'remote' && (parsedResources?.services?.length || parsedResources?.storage)) {
+    invalid('resources', '外部资源仅支持由容器运行时绑定');
+  }
   return {
     schemaVersion, id, version, ...(name !== undefined && {name}), capabilities: [...capabilities],
-    runtime: readRuntime(runtime),
+    runtime: parsedRuntime,
     ...(config !== undefined && {config: readConfig(config)}),
-    ...(resources !== undefined && {resources: readResources(resources)}),
+    ...(parsedResources !== undefined && {resources: parsedResources}),
   };
 }
 

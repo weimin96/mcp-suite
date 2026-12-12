@@ -3,9 +3,31 @@ import {latestRead} from './latest-read.js';
 const pluginPath='/api/admin/plugins';
 const keyPath='/api/admin/plugin-keys';
 const manifestLimit=16*1024;
+const packageJsonLimit=Math.ceil(16*1024*1024*4/3)+16384;
 const observedLabels={
   not_managed:'未托管', ready:'运行中', starting:'启动中', stopping:'停用中', stopped:'已停止', error:'错误',
 };
+function compareVersions(left,right){
+  const parse=value=>{
+    const [core,pre='']=value.split('-',2);
+    return {core:core.split('+',1)[0].split('.').map(Number),pre:pre.split('+',1)[0].split('.')};
+  };
+  const a=parse(left),b=parse(right);
+  for(let i=0;i<3;i++)if(a.core[i]!==b.core[i])return a.core[i]<b.core[i]?-1:1;
+  if(!a.pre[0]&&!b.pre[0])return 0;
+  if(!a.pre[0])return 1;
+  if(!b.pre[0])return -1;
+  for(let i=0;i<Math.max(a.pre.length,b.pre.length);i++){
+    if(a.pre[i]===undefined)return -1;
+    if(b.pre[i]===undefined)return 1;
+    if(a.pre[i]===b.pre[i])continue;
+    const an=/^\d+$/.test(a.pre[i]),bn=/^\d+$/.test(b.pre[i]);
+    if(an&&bn)return Number(a.pre[i])<Number(b.pre[i])?-1:1;
+    if(an!==bn)return an?-1:1;
+    return a.pre[i]<b.pre[i]?-1:1;
+  }
+  return 0;
+}
 
 export function safeApplicationUrl(value,adminOrigin){
   if(typeof value!=='string'||!/^https?:\/\/[^/@?#]+(?:\/|$)/i.test(value)
@@ -98,6 +120,8 @@ export function pluginAdmin(root,text){
     else if(revealDetail&&state.records.length)selectDetail(state,state.records[0]);
     else{
       state.detail?.configRead.read?.abort();
+    state.detail?.resourceRead?.read?.abort();
+    state.detail?.releasesRead?.read?.abort();
       state.detail=undefined;
       detail.hidden=true;
       detail.replaceChildren();
@@ -128,19 +152,35 @@ export function pluginAdmin(root,text){
 
   function selectDetail(state,record){
     state.detail?.configRead.read?.abort();
+    state.detail?.resourceRead?.read?.abort();
+    state.detail?.releasesRead?.read?.abort();
     const panel=state.parts.detail;
     const heading=element('h3',{tabIndex:-1});
     const info=element('div');
     const actions=element('div',{className:'plugin-actions'});
     const output=status();
     const config=element('section');
+    const resources=element('section',{className:'plugin-resources'});
     const links=element('div');
+    const releases=element('section',{className:'plugin-releases'});
+    const releaseHeading=text('h4','版本');
+    const releaseStatus=status();
+    const releaseList=element('div');
+    const releaseRefresh=button('刷新版本',()=>void loadReleases(state,detail,record));
+    const packageForm=element('form',{autocomplete:'off'});
+    const packageFile=element('input',{type:'file',accept:'.json,application/json',required:true});
+    const packageLabel=text('label','签名包 JSON 文件');
+    const packageStatus=status();
+    const packageSubmit=element('button',{textContent:'导入签名包'});
+    packageLabel.append(packageFile);
+    packageForm.append(packageLabel,packageSubmit,packageStatus);
+    releases.append(releaseHeading,releaseRefresh,releaseStatus,releaseList,packageForm);
     const definition=element('details');
     const manifest=text('pre',JSON.stringify(record.manifest,null,2));
     definition.append(text('summary','Manifest'),manifest);
-    const detail={id:record.manifest.id,heading,info,actions,output,config,links,manifest,configRead:{},busy:false};
+    const detail={id:record.manifest.id,heading,info,actions,output,config,resources,links,releases,releaseStatus,releaseList,releaseRefresh,packageForm,packageFile,packageStatus,packageSubmit,manifest,configRead:{},resourceRead:{},releasesRead:{},busy:false};
     state.detail=detail;
-    panel.replaceChildren(heading,info,actions,output,links,config,definition);
+    panel.replaceChildren(heading,info,actions,output,links,config,resources,releases,definition);
     panel.hidden=false;
     renderDetails(state,detail,record);
     if(record.manifest.capabilities.includes('mcp')){
@@ -148,6 +188,182 @@ export function pluginAdmin(root,text){
     }
     if(record.manifest.capabilities.includes('app'))renderApplication(state,detail);
     if(record.manifest.config?.length)void loadConfig(state,detail,record.manifest.config);
+    void loadReleases(state,detail,record);
+    if(record.manifest.resources?.services?.length||record.manifest.resources?.storage)void loadResources(state,detail,record);
+    packageForm.onsubmit=event=>{
+      event.preventDefault();
+      const file=packageFile.files[0];
+      if(!file)return;
+      void run(state,packageSubmit,packageStatus,async()=>{
+        if(file.size>packageJsonLimit)throw new Error('签名包文件超过大小限制');
+        const contents=await file.text();
+        if(current!==state||state.detail!==detail)return;
+        let signedPackage;
+        try{signedPackage=JSON.parse(contents);}catch{throw new Error('签名包文件不是有效 JSON');}
+        if(!signedPackage||typeof signedPackage!=='object'||Array.isArray(signedPackage))throw new Error('签名包必须是 JSON 对象');
+        const imported=await state.request('/api/admin/plugin-packages','POST',{package:signedPackage});
+        if(current!==state||state.detail!==detail)return;
+        packageFile.value='';
+        const result=imported&&typeof imported==='object'?imported:{};
+        message(packageStatus,'签名包已导入'+(typeof result.version==='string'?' · '+result.version:''));
+        if(typeof result.id==='string')state.selectId=result.id;
+        await refreshPlugins(state);
+        const selected=state.records.find(item=>item.manifest.id===state.detail?.id);
+        if(current===state&&selected&&state.detail)await loadReleases(state,state.detail,selected);
+      });
+    };
+  }
+
+  async function loadReleases(state,detail,record){
+    const active=()=>current===state&&state.detail===detail;
+    const read=latestRead(detail.releasesRead,active);
+    message(detail.releaseStatus,'正在加载版本…');
+    detail.releaseList.replaceChildren();
+    try{
+      const [data,versionState]=await Promise.all([state.request(endpoint(detail.id)+'/releases','GET',undefined,read.signal),state.request(endpoint(detail.id)+'/releases/state','GET',undefined,read.signal)]);
+      if(!read.active())return;
+      const releases=Array.isArray(data)?data:data.releases;
+      if(!Array.isArray(releases))throw new Error('接口未返回版本列表');
+      const currentVersion=record.manifest.version;
+      if(!releases.length){message(detail.releaseStatus,'暂无签名版本');return;}
+      const previous=versionState.previousVersion;
+      detail.releaseList.replaceChildren(...releases.map(item=>{
+        if(!item||typeof item.version!=='string')throw new Error('版本记录格式无效');
+        const row=element('div',{className:'plugin-release-row'});
+        const facts=element('div');
+        facts.append(text('strong',item.version+(item.version===currentVersion?' · 当前':'')));
+        const metadata=[item.digest&&'SHA-256 '+item.digest,item.signer&&'签名者 '+item.signer,item.createdAt&&new Date(item.createdAt).toLocaleString()].filter(Boolean);
+        if(metadata.length)facts.append(text('small',metadata.join(' · ')));
+        row.append(facts);
+        const direction=compareVersions(item.version,currentVersion);
+        if(item.version!==currentVersion){
+          const action=item.version===previous?'回滚':direction>0?'升级':'激活';
+          const control=button(action==='回滚'?'回滚到此版本':action,event=>void activateRelease(state,detail,item.version,action,event.currentTarget));
+          row.append(control);
+        }
+        return row;
+      }));
+      message(detail.releaseStatus,'');
+    }catch(error){
+      if(read.active())message(detail.releaseStatus,'版本加载失败：'+error.message);
+    }finally{read.finish();}
+  }
+
+  async function activateRelease(state,detail,version,action,control){
+    if(!control)return;
+    void run(state,control,detail.releaseStatus,async()=>{
+      for(const button of detail.releaseList.querySelectorAll('button'))button.disabled=true;
+      try{
+        const record=state.records.find(item=>item.manifest.id===detail.id);
+        if(record?.desiredState!=='disabled'||!['stopped','not_managed'].includes(record?.observedState))throw new Error('请先停用插件，等待停止后再切换版本');
+        await state.request(endpoint(detail.id)+'/releases/activate','POST',{version});
+        if(current!==state||state.detail!==detail)return;
+        await refreshPlugins(state);
+        const latest=state.records.find(item=>item.manifest.id===detail.id);
+        if(current===state&&state.detail===detail&&latest){
+          selectDetail(state,latest);
+          const updated=state.detail;
+          await loadReleases(state,updated,latest);
+          if(current===state&&state.detail===updated){
+            message(updated.releaseStatus,latest.manifest.version===version?'当前版本已更新为 '+version:'操作完成，当前版本：'+latest.manifest.version);
+          }
+        }
+      }finally{
+        if(current===state&&state.detail===detail){
+          for(const button of detail.releaseList.querySelectorAll('button'))button.disabled=false;
+        }
+      }
+    });
+  }
+
+  async function loadCatalog(state){
+    const output=state.parts.catalog;
+    const read=latestRead(state.catalogRead,()=>current===state);
+    try{
+      const result=await state.request('/api/admin/plugin-catalog','GET',undefined,read.signal);
+      if(!read.active())return;
+      if(!result.configured){message(output,'未配置私有仓库');return;}
+      if(!Array.isArray(result.entries))throw new Error('仓库目录无效');
+      if(!result.entries.length){message(output,'仓库暂无插件');return;}
+      output.replaceChildren(...result.entries.map(entry=>{
+        const row=element('div',{className:'plugin-release-row'});
+        const facts=element('div');
+        facts.append(text('strong',(entry.name??entry.id)+' · '+entry.version),text('small',entry.id+(entry.installedVersion?' · 已安装 '+entry.installedVersion:'')));
+        const outcome=status();
+        const install=button(entry.installedVersion===entry.version?'已安装':entry.installedVersion?'导入版本':'安装',event=>void run(state,event.currentTarget,outcome,async()=>{
+          const result=await state.request('/api/admin/plugin-catalog/install','POST',{id:entry.id,version:entry.version,digest:entry.digest});
+          if(current!==state)return;
+          state.selectId=result.id;
+          await refreshPlugins(state);
+          await loadCatalog(state);
+        }));
+        install.disabled=entry.installedVersion===entry.version;
+        facts.append(outcome);
+        row.append(facts,install);
+        return row;
+      }));
+    }catch(error){if(read.active())message(output,'仓库加载失败：'+error.message);}
+    finally{read.finish();}
+  }
+
+  async function loadLicense(state){
+    const output=state.parts.license;
+    const read=latestRead(state.licenseRead,()=>current===state);
+    try{
+      const result=await state.request('/api/admin/plugin-license','GET',undefined,read.signal);
+      if(!read.active())return;
+      const label={development:'开发模式',licensed:'已授权',invalid:'许可无效'}[result.mode]??'未知';
+      output.replaceChildren(text('strong',label));
+      if(result.customer)output.append(text('p','客户：'+result.customer));
+      if(result.installationId)output.append(text('p','安装 ID：'+result.installationId));
+      if(result.expiresAt)output.append(text('p','有效期：'+new Date(result.expiresAt).toLocaleString()));
+      if(result.reason)output.append(text('p',result.reason));
+    }catch(error){if(read.active())message(output,'许可状态获取失败：'+error.message);}
+    finally{read.finish();}
+  }
+
+  async function loadResources(state,detail,record){
+    const root=detail.resources;
+    const active=()=>current===state&&state.detail===detail;
+    const read=latestRead(detail.resourceRead,active);
+    const output=status();
+    root.replaceChildren(text('h4','资源'),button('刷新资源',()=>void loadResources(state,detail,state.records.find(item=>item.manifest.id===detail.id)??record)),output);
+    try{
+      const [rows,policy]=await Promise.all([state.request(endpoint(detail.id)+'/resources','GET',undefined,read.signal),state.request(endpoint(detail.id)+'/resources/policy','GET',undefined,read.signal)]);
+      if(!read.active())return;
+      if(!Array.isArray(rows))throw new Error('资源列表无效');
+      for(const kind of record.manifest.resources?.services??[]){
+        const resource=rows.find(row=>row.kind===kind);
+        const section=element('div',{className:'plugin-resource-row'});
+        section.append(text('strong',kind==='postgres'?'PostgreSQL':'Redis'));
+        section.append(text('p',resource?resource.mode==='managed'?'平台托管 · 已分配':'外部绑定 · 已分配':policy.autoAllocate?'未分配 · 启用时自动创建':'未分配 · 请绑定外部资源'));
+        if(resource?.endpoint)section.append(text('code',resource.endpoint));
+        if(resource?.mode!=='managed'){
+          const form=element('form',{autocomplete:'off'});
+          const address=element('input',{required:true,autocomplete:'off',value:resource?.endpoint??'',placeholder:kind==='postgres'?'postgresql://plugin@db:5432/database':'redis://plugin@cache:6379/0'});
+          const credential=element('input',{type:'password',required:true,autocomplete:'new-password'});
+          const addressLabel=text('label','资源地址（不含密码）');addressLabel.append(address);
+          const secretLabel=text('label','独立账户密码');secretLabel.append(credential);
+          const save=element('button',{textContent:resource?'更新凭据':'绑定外部资源'});
+          const statusNode=status();
+          form.append(addressLabel,secretLabel,save,statusNode);
+          form.onsubmit=event=>{
+            event.preventDefault();
+            void run(state,save,statusNode,async()=>{
+              const latest=state.records.find(item=>item.manifest.id===detail.id);
+              if(latest?.desiredState!=='disabled'||!['stopped','not_managed'].includes(latest?.observedState))throw new Error('请先停用插件并等待停止');
+              await state.request(endpoint(detail.id)+'/resources/'+kind,'PUT',{endpoint:address.value,credential:credential.value});
+              credential.value='';
+              if(active())await loadResources(state,detail,latest);
+            });
+          };
+          section.append(form);
+        }
+        root.append(section);
+      }
+      if(record.manifest.resources?.storage)root.append(text('p','持久存储 · '+record.manifest.resources.storage.mountPath));
+    }catch(error){if(read.active())message(output,error.message);}
+    finally{read.finish();}
   }
 
   function renderDetails(state,detail,record){
@@ -394,14 +610,34 @@ export function pluginAdmin(root,text){
     const parts=Object.fromEntries([...root.querySelectorAll('[data-part]')].map(node=>[node.dataset.part,node]));
     const controller=new AbortController();
     const state={
-      controller,parts,records:[],pluginRead:{},keyRead:{},creatingKey:false,
+      controller,parts,records:[],pluginRead:{},keyRead:{},licenseRead:{},catalogRead:{},creatingKey:false,
       request:(path,method='GET',payload,signal)=>request(path,method,payload,
         signal?AbortSignal.any([signal,controller.signal]):controller.signal),
     };
     current=state;
     parts.detail.id='plugin-details';
     parts.mcp.append(copyAddress(state,'/mcp','聚合 MCP 地址'));
-    parts.refresh.onclick=()=>void refreshPlugins(state);
+    parts.refresh.onclick=()=>{void refreshPlugins(state);void loadLicense(state);};
+    parts['license-refresh'].onclick=()=>void loadLicense(state);
+    parts['catalog-refresh'].onclick=()=>void loadCatalog(state);
+    void loadCatalog(state);
+    parts['signed-import'].onsubmit=event=>{
+      event.preventDefault();
+      const file=parts['signed-file'].files[0];
+      if(!file)return;
+      void run(state,event.submitter,parts['signed-status'],async()=>{
+        if(file.size>packageJsonLimit)throw new Error('签名包文件超过大小限制');
+        const pkg=JSON.parse(await file.text());
+        if(current!==state)return;
+        const result=await state.request('/api/admin/plugin-packages','POST',{package:pkg});
+        if(current!==state)return;
+        parts['signed-file'].value='';
+        state.selectId=result.id;
+        message(parts['signed-status'],'已导入 '+result.id+' · '+result.version);
+        await refreshPlugins(state);
+      });
+    };
+    void loadLicense(state);
     parts['keys-refresh'].onclick=()=>void refreshKeys(state);
 
     parts.add.onclick=()=>{

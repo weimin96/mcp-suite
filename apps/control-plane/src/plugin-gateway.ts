@@ -1,3 +1,4 @@
+import type {PluginLicense} from './plugin-license.js';
 import express, {type Express, type Request, type Response} from 'express';
 import {controlProducts, isControlProduct, type ControlProduct} from '@mcp-suite/control-contracts';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
@@ -69,7 +70,7 @@ function visibleAppUrl(req: Request, publicOrigin: string | undefined, url: stri
   return app.href;
 }
 
-export function mountPluginGateway(app: Express, store: PluginAccessStore, controller: PluginGatewayController, secrets: GatewaySecrets) {
+export function mountPluginGateway(app: Express, store: PluginAccessStore, controller: PluginGatewayController, secrets: GatewaySecrets, license?:PluginLicense) {
   const sessions = new GatewaySessions();
   const legacy = new Map<ControlProduct, URL>();
   for (const product of controlProducts) {
@@ -104,6 +105,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
   });
 
   function available(id: string, capability: 'mcp' | 'app') {
+    license?.assertAllowed(id);
     return store.pluginAccessRead(db => {
       const registration = store.getPlugin(id);
       if (!registration.manifest.capabilities.includes(capability)) throw new Fault(404, '插件未声明此能力');
@@ -182,6 +184,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
           credential.kind === 'plugin' && (registration.desiredState !== 'enabled' || !credential.grants.has(id)) ||
           credential.kind === 'legacy' && !legacyProduct(registration)) continue;
       try {
+        license?.assertAllowed(id);
         await authorize(credential, registration);
         if (registration.desiredState === 'enabled') ids.push(id);
       } catch (failure) {

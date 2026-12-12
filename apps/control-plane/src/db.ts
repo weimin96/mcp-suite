@@ -44,9 +44,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10)) {
           this.checkState();
-          if(version===8)return;
+          if(version===10)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -61,7 +61,9 @@ export class Store {
         if(version<6)db.exec(readFileSync(new URL('../sql/006-plugins.sql',import.meta.url),'utf8'));
         if(version<7)db.exec(readFileSync(new URL('../sql/007-plugin-runtime.sql',import.meta.url),'utf8'));
         if(version<8)db.exec(readFileSync(new URL('../sql/008-plugin-access.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=8');
+        if(version<9)db.exec(readFileSync(new URL('../sql/009-plugin-resources.sql',import.meta.url),'utf8'));
+        if(version<10)db.exec(readFileSync(new URL('../sql/010-plugin-releases.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=10');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}

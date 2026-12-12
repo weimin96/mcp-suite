@@ -1,0 +1,110 @@
+// Real, isolated Docker acceptance. Only removes fixture-owned resources.
+import assert from 'node:assert/strict';
+import {randomBytes} from 'node:crypto';
+import {execFileSync, spawn} from 'node:child_process';
+import {mkdtemp, writeFile, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {DatabaseSync} from 'node:sqlite';
+const fixture=randomBytes(8).toString('hex');
+const image='mcp-suite-fixture:'+fixture;
+const dir=await mkdtemp(join(tmpdir(),'mcp-suite-container-'));
+const path=join(dir,'control.sqlite');
+const token=randomBytes(32).toString('base64url');
+const pluginId='fixture.container';
+const managed=process.env.MCP_SMOKE_MANAGED_RESOURCES==='1';
+const docker=(args,opts={})=>execFileSync('docker',args,{encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe'],...opts}).trim();
+const socket=docker(['context','inspect','--format','{{.Endpoints.docker.Host}}']);
+let control,owner,origin;
+async function request(url,method='GET',payload,key=token,session){
+ const response=await fetch(origin+url,{method,headers:{authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(payload===undefined?{}:{'content-type':'application/json'}),...(session?{'mcp-session-id':session}: {})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(method==='POST'&&url.endsWith('/restart')?60000:10000),redirect:'error'});
+ const text=await response.text();
+ let data;try{data=JSON.parse(text)}catch{}
+ return {status:response.status,data,session:response.headers.get('mcp-session-id')};
+}
+async function admin(path,method='GET',payload,status=200){
+ const result=await request('/api/admin/'+path,method,payload);assert.equal(result.status,status,JSON.stringify(result.data));return result.data;
+}
+async function wait(state){
+ let last;
+ for(let i=0;i<160;i++){
+  const r=await admin('plugins/'+pluginId);
+  if(r.observedState===state)return r;
+  last=r;
+  await sleep(250);
+ }
+ throw Error('timeout '+state+' '+JSON.stringify(last));
+}
+async function stop(){
+ if(control?.exitCode===null){control.kill('SIGTERM');await Promise.race([new Promise(r=>control.once('close',r)),sleep(5000)]);if(control.exitCode===null)control.kill('SIGKILL');}
+}
+try{
+ docker(['image','inspect','node:22-bookworm']);
+ await writeFile(join(dir,'Dockerfile'), 'FROM node:22-bookworm\nCOPY server.mjs /server.mjs\nRUN mkdir /data && chown node:node /data\nVOLUME ["/data"]\nUSER node\nEXPOSE 8080\nCMD ["node","/server.mjs"]\n');
+ await writeFile(join(dir,'server.mjs'), `import {createServer} from 'node:http';
+import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {connect} from 'node:net';
+async function checkResources(){
+ for(const variable of ['MCP_RESOURCE_POSTGRES_URL','MCP_RESOURCE_REDIS_URL']){
+  if(!process.env[variable])continue;
+  const url=new URL(process.env[variable]);
+  await new Promise((resolve,reject)=>{const socket=connect({host:url.hostname,port:Number(url.port)});socket.setTimeout(1500);socket.once('connect',()=>{socket.destroy();resolve()});socket.once('error',reject);socket.once('timeout',()=>{socket.destroy();reject(Error('resource timeout'))})});
+ }
+}
+const f='/data/counter';const count=Number(existsSync(f)?readFileSync(f,'utf8'):0)+1;writeFileSync(f,String(count));
+const server=createServer(async(req,res)=>{
+ if(req.url==='/health'){try{await checkResources();res.end('ok')}catch{res.writeHead(503);res.end('resource unavailable')}return;}
+ if(req.url!=='/mcp'){res.writeHead(404);res.end();return;}
+ if(req.method==='GET'){res.writeHead(405);res.end();return;}
+ let body='';for await(const c of req)body+=c;const q=JSON.parse(body);
+ if(q.id===undefined){res.writeHead(202);res.end();return;}
+ const result=q.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}}:q.method==='tools/list'?{tools:[{name:'counter',inputSchema:{type:'object'}}]}:{content:[{type:'text',text:String(count)}]};
+ res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({jsonrpc:'2.0',id:q.id,result}));
+}).listen(8080,'0.0.0.0');
+process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>process.exit(0));});`);
+ docker(['build','--pull=false','-t',image,dir]);
+ let log='';
+ control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
+ control.stdout.on('data',b=>log+=b);control.stderr.on('data',b=>log+=b);
+ for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(log);if(m){origin=m[1];break;}if(control.exitCode!==null)break;await sleep(100);}
+ assert.ok(origin,log);
+ await admin('plugins','POST',{schemaVersion:1,id:pluginId,name:'Docker fixture',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image,port:8080,healthPath:'/health'},...(managed?{resources:{services:['postgres','redis']}}:{})},201);
+ const db=new DatabaseSync(path,{readOnly:true});try{owner=db.prepare('SELECT runtime_owner FROM mcp_plugins WHERE id=?').get(pluginId).runtime_owner;}finally{db.close();}
+ await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');console.log('PASS initial Docker plugin ready');
+ const {key}=await admin('plugin-keys','POST',{name:'fixture',grants:[pluginId]},201);
+ async function count(){
+  const endpoint='/mcp/'+pluginId;
+  const init=await request(endpoint,'POST',{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'fixture',version:'1'}}},key);
+  assert.equal(init.status,200);assert.ok(init.session);
+  const notified=await request(endpoint,'POST',{jsonrpc:'2.0',method:'notifications/initialized'},key,init.session);assert.equal(notified.status,202);
+  const call=await request(endpoint,'POST',{jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'counter',arguments:{}}},key,init.session);
+  assert.equal(call.status,200);return call.data.result.content[0].text;
+ }
+ assert.equal(await count(),'1');console.log('PASS MCP tool call');
+ await admin('plugins/'+pluginId+'/restart','POST');await wait('ready');assert.equal(await count(),'2');console.log('PASS restart persisted volume');
+ await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');console.log('PASS stopped container');
+ assert.equal(docker(['ps','-aq','--filter','label=io.mcp-suite.runtime.owner='+owner]),'');
+ await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');assert.equal(await count(),'3');
+ await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');
+ if(managed){
+  const resources=await admin('plugins/'+pluginId+'/resources');
+  assert.equal(resources.filter(row=>row.mode==='managed').length,2);
+  for(const kind of ['postgres','redis'])assert.equal(docker(['inspect','--format','{{.State.Running}}','mcp-resource-'+owner+'-'+kind]),'false');
+  console.log('PASS automatic resource provisioning, plugin network connectivity and coordinated stop');
+ }
+ console.log('PASS real Docker create/health/MCP/restart/stop and persistent volume');
+}finally{
+ await stop();
+ if(owner&&/^[a-f0-9]{32}$/.test(owner)){
+  for(const id of docker(['ps','-aq','--filter','label=io.mcp-suite.runtime.owner='+owner]).split(/\s+/).filter(Boolean))docker(['rm','-f',id]);
+  for(const name of docker(['volume','ls','-q','--filter','label=io.mcp-suite.runtime.owner='+owner]).split(/\s+/).filter(Boolean))docker(['volume','rm',name]);
+  if(managed){
+   for(const id of docker(['ps','-aq','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['rm','-f',id]);
+   for(const name of docker(['volume','ls','-q','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['volume','rm',name]);
+   for(const id of docker(['network','ls','-q','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['network','rm',id]);
+  }
+ }
+ try{docker(['image','rm',image])}catch{}
+ await rm(dir,{recursive:true,force:true});
+}

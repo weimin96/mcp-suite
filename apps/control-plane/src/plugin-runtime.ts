@@ -1,3 +1,4 @@
+import {setTimeout as sleep} from 'node:timers/promises';
 import type {
   PluginDesiredState, PluginManifest, PluginObservedState, PluginRegistration,
 } from '@mcp-suite/control-contracts/plugin-manifest';
@@ -14,6 +15,7 @@ export type PluginRuntimeOptions = {
   healthTimeoutMs?: number;
   retryDelaysMs?: readonly number[];
   healthProbe?: typeof probe;
+  assertCanRun?: (id:string)=>void;
 };
 
 export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptions {
@@ -21,10 +23,13 @@ export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptio
   if (enabled !== undefined && enabled !== '0' && enabled !== '1') {
     throw new Error('MCP_CONTROL_PLUGIN_DOCKER_ENABLED 须为 0 或 1');
   }
+  const managed=env.MCP_CONTROL_MANAGED_RESOURCES;
+  if(managed!==undefined&&managed!=='0'&&managed!=='1')throw new Error('MCP_CONTROL_MANAGED_RESOURCES 须为 0 或 1');
+  if(managed==='1'&&enabled!=='1')throw new Error('托管资源需要启用 Docker');
   return {
     masterKey: pluginMasterKey(env),
     docker: enabled === '1'
-      ? new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock')
+      ? new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock',undefined,managed==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined)
       : undefined,
   };
 }
@@ -124,9 +129,11 @@ export class PluginRuntimeController {
     }
   }
 
+  get managesResources(){return this.options.docker?.managesResources===true;}
+
   private needsStopCheck(record: RuntimeRecord) {
     return record.registration.manifest.runtime.kind === 'container' &&
-      (Boolean(record.containerDaemon) || Boolean(this.options.docker));
+      (Boolean(record.containerDaemon) || Boolean(this.options.docker)||this.config.hasManaged(record.owner));
   }
 
   private schedule(id: string, force = false) {
@@ -176,7 +183,8 @@ export class PluginRuntimeController {
         if (desiredState === 'enabled' && !manifest.runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
         if (!docker) throw new Fault(503, '未启用容器管理（MCP_CONTROL_PLUGIN_DOCKER_ENABLED）');
       }
-      const configuration = desiredState === 'enabled' ? this.config.runtime(id) : undefined;
+      if(desiredState==='enabled')this.options.assertCanRun?.(id);
+      let configuration:ReturnType<PluginConfig['runtime']>|undefined;
       if (manifest.runtime.kind === 'container' && docker) {
         const daemon = await docker.daemon();
         current();
@@ -187,15 +195,26 @@ export class PluginRuntimeController {
         };
         if (desiredState === 'disabled') {
           await docker.stop(owner, current);
+          const resources=this.config.managed(id,daemon,false,false);
+          if(resources.length)await docker.stopResources(owner,resources,current);
           current();
           if (containerDaemon) mark(null);
           Object.assign(observed, {state: 'stopped', checked: Date.now(), error: undefined});
           return;
         }
-        hostPort = await docker.ensure(owner, revision, manifest.runtime, manifest.resources, configuration!.env,
-          current, () => {if (!containerDaemon) mark(daemon);});
+        // Bind the daemon before the first managed side effect; the stop path must
+        // confirm both the application and resources before clearing this fence.
+        const resources=this.config.managed(id,daemon,docker.managesResources===true);
+        if(resources.length&&!containerDaemon)mark(daemon);
+        current();
+        configuration=this.config.runtime(id);
+        const network=resources.length?await docker.ensureResources(owner,resources,current):undefined;
+        current();
+        hostPort = await docker.ensure(owner, revision, manifest.runtime, manifest.resources, configuration.env,
+          current, () => {if (!containerDaemon) mark(daemon);},network);
         current();
       }
+      if(manifest.runtime.kind==='remote'&&desiredState==='enabled')configuration=this.config.runtime(id);
       const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort);
       await (this.options.healthProbe ?? probe)(healthUrl, target, AbortSignal.any([signal, AbortSignal.timeout(this.healthTimeoutMs)]));
       current();
@@ -253,6 +272,7 @@ export class PluginRuntimeController {
   }
 
   setDesiredState(id: string, state: PluginDesiredState) {
+    if(state==='enabled')this.options.assertCanRun?.(id);
     this.store.setPluginDesiredState(id, state);
     this.schedule(id, true);
     return this.get(id);
@@ -272,12 +292,23 @@ export class PluginRuntimeController {
   }
 
   async restart(id: string) {
+    this.options.assertCanRun?.(id);
     if (!this.shutdown || this.shutdown.signal.aborted) throw new Fault(503, '插件运行控制器未启动');
     const record = this.store.restartPlugin(id);
-    const result = await this.recover(id);
-    if (!same(record, this.store.getPluginRuntime(id))) throw new Fault(409, '插件运行期望已变更');
-    if (result.observedState !== 'ready') throw new Fault(503, result.lastError ?? '插件尚未就绪');
-    return result;
+    const signal=this.shutdown.signal;
+    const deadline=Date.now()+45_000;
+    let result=await this.recover(id);
+    // Container start confirms process creation, not application readiness.
+    // Observe the existing retry schedule without resetting its failure budget.
+    while(true){
+      if(signal.aborted||!same(record,this.store.getPluginRuntime(id)))throw new Fault(409,'插件运行期望已变更');
+      if(result.observedState==='ready')return result;
+      const observation=this.observations.get(id);
+      if(Date.now()>=deadline||observation?.due===Infinity)throw new Fault(503,result.lastError??'插件尚未就绪');
+      try{await sleep(200,undefined,{signal});}catch{throw new Fault(409,'插件运行控制器已停止');}
+      this.schedule(id);
+      result=this.get(id);
+    }
   }
 
   unregister(id: string) {

@@ -83,7 +83,7 @@ test('configuration is transactional, frozen writes are rejected, and secrets re
   assert.throws(() => new PluginConfig(restored,randomBytes(32)).runtime(manifest.id), /无法解密/);
 });
 
-test('v6 and v7 SQLite snapshots preserve manifests and migrate to v8', async t => {
+test('v6 and v7 SQLite snapshots preserve manifests and migrate to v10', async t => {
   const dir = await mkdtemp(join(tmpdir(),'mcp-plugin-upgrade-'));
   t.after(() => rm(dir,{recursive:true,force:true}));
   for (const version of [6,7]) {
@@ -109,7 +109,7 @@ test('v6 and v7 SQLite snapshots preserve manifests and migrate to v8', async t 
       assert.equal(store.getPlugin('legacy').desiredState,'enabled');
       assert.deepEqual(store.getPlugin('legacy').manifest.runtime,{kind:'container',image:'sample:1'});
       assert.match(store.getPluginRuntime('legacy').owner,/^[a-f0-9]{32}$/);
-      assert.equal(store.pluginAccessRead(db=>db.prepare('PRAGMA user_version').get()?.user_version),8);
+      assert.equal(store.pluginAccessRead(db=>db.prepare('PRAGMA user_version').get()?.user_version),10);
       assert.equal(store.pluginAccessRead(db=>db.prepare('SELECT count(*) AS count FROM mcp_plugin_keys').get()?.count),0);
     } finally {await store.close();}
   }

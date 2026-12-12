@@ -1,0 +1,52 @@
+import express, {type Express} from 'express';
+import {randomUUID} from 'node:crypto';
+import type {Store} from './db.js';
+import {Fault} from './model.js';
+import type {PluginRuntimeController} from './plugin-runtime.js';
+import {PluginRepository,nextPluginUpdate} from './plugins.js';
+import {resourceAddress,type ResourceKind} from './plugin-resource-address.js';
+
+export function mountPluginResources(app:Express,store:Store,controller:PluginRuntimeController){
+  const base='/api/admin/plugins/:pluginId/resources';
+  app.get(base+'/policy',(req,res)=>{
+    store.getPlugin(String(req.params.pluginId));
+    res.json({autoAllocate:controller.managesResources});
+  });
+  app.get(base,(req,res)=>{
+    const id=String(req.params.pluginId);
+    res.json(store.pluginAccessRead(db=>{
+      const {owner,registration:{manifest}}=new PluginRepository(db).runtime(id);
+      const rows=db.prepare('SELECT kind,resource_id AS resourceId,endpoint,mode,created_at AS createdAt FROM mcp_plugin_resources WHERE runtime_owner=? ORDER BY kind').all(owner);
+      return [...rows,...(manifest.resources?.storage?[{kind:'storage',mountPath:manifest.resources.storage.mountPath,managed:true}]:[])];
+    }));
+  });
+  app.put(base+'/:kind',express.json({limit:'8kb',strict:true}),(req,res)=>{
+    const kind=String(req.params.kind) as ResourceKind;
+    if(kind!=='postgres'&&kind!=='redis')throw new Fault(400,'无效的资源类型');
+    const id=String(req.params.pluginId);
+    const body=req.body as {endpoint?:unknown;credential?:unknown};
+    const {address,identity}=resourceAddress(kind,body?.endpoint);
+    const credential=body?.credential;
+    if(typeof credential!=='string'||!credential.length||credential.length>4096||/[\u0000\r\n]/.test(credential))throw new Fault(400,'请输入有效的资源密码');
+    if(!['stopped','not_managed'].includes(controller.get(id).observedState))throw new Fault(409,'请等待插件停止后再绑定资源');
+    const result=store.pluginAccessWrite(db=>{
+      const {owner,containerDaemon,registration:{manifest,desiredState,updatedAt}}=new PluginRepository(db).runtime(id);
+      if(!manifest.resources?.services?.includes(kind))throw new Fault(400,'插件未声明此资源类型');
+      if(desiredState!=='disabled'||containerDaemon)throw new Fault(409,'请先停用插件并等待停止后再绑定资源');
+      const existing=db.prepare('SELECT resource_id,account_identity,mode FROM mcp_plugin_resources WHERE runtime_owner=? AND kind=?').get(owner,kind);
+      if(existing?.mode==='managed')throw new Fault(409,'托管资源凭据由平台管理，不能手工覆盖');
+      // Binding may rotate a credential but cannot silently discard an allocation.
+      if(existing&&existing.account_identity!==identity)throw new Fault(409,'资源账户已绑定；不允许覆盖为其他账户');
+      const assigned=db.prepare('SELECT runtime_owner FROM mcp_plugin_resources WHERE account_identity=?').get(identity);
+      if(assigned&&assigned.runtime_owner!==owner)throw new Fault(409,'此资源账户已分配给其他插件实例');
+      const secret=controller.config.sealResource(owner,kind,credential);
+      const resourceId=existing?.resource_id as string|undefined??randomUUID();
+      db.prepare(`INSERT INTO mcp_plugin_resources(plugin_id,runtime_owner,kind,resource_id,endpoint,account_identity,secret,created_at)
+        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(runtime_owner,kind) DO UPDATE SET endpoint=excluded.endpoint,secret=excluded.secret`)
+        .run(id,owner,kind,resourceId,address,identity,secret,new Date().toISOString());
+      db.prepare('UPDATE mcp_plugins SET runtime_revision=runtime_revision+1,updated_at=? WHERE id=?').run(nextPluginUpdate(updatedAt),id);
+      return {kind,resourceId,endpoint:address,configured:true};
+    });
+    res.json(result);
+  });
+}

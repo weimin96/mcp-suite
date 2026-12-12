@@ -7,6 +7,9 @@ import {mountCatalogs} from './default-layer-routes.js';
 import {mountPluginGateway} from './plugin-gateway.js';
 import {PluginRuntimeController} from './plugin-runtime.js';
 import {mountPlugins} from './plugin-routes.js';
+import {mountPluginResources} from './plugin-resource-routes.js';
+import {mountPluginLicense,type PluginLicense} from './plugin-license.js';
+import {mountPluginReleases} from './plugin-release-routes.js';
 import {mountShares} from './share-routes.js';
 import {adapterAccess,authenticated} from './adapter-access.js';
 import type {Store} from './db.js';
@@ -27,7 +30,7 @@ export function config(env:NodeJS.ProcessEnv){
   }
   return {admin:admin!,tokens,sharePublicBase};
 }
-export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller=new PluginRuntimeController(store)){
+export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller=new PluginRuntimeController(store),license?:PluginLicense){
   const app=express();app.disable('x-powered-by');
   const adapters=adapterAccess(secrets.tokens);
   app.use((_req,res,next)=>{
@@ -39,8 +42,11 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   app.use('/api/control/v1',(req,_res,next)=>req.get('origin')?next(new Fault(403,'仅支持服务端调用')):next());
   app.get('/api/admin/products',(_req,res)=>res.json({products:adapters.products}));
   mountCatalogs(app,store,adapters);
-  mountPlugins(app,store,controller);
-  mountPluginGateway(app,store,controller,secrets);
+  if(license)mountPluginLicense(app,license);
+  mountPlugins(app,store,controller,license);
+  mountPluginResources(app,store,controller);
+  mountPluginReleases(app,store,controller);
+  mountPluginGateway(app,store,controller,secrets,license);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountShares(app,store,adapters,secrets.sharePublicBase);
   const adapter:RequestHandler=(req,res,next)=>{
@@ -50,11 +56,13 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
     res.locals.product=p;next();
   };
   app.post('/api/control/v1/authorize',adapter,async(req,res)=>{
+    license?.assertAllowed('product.'+res.locals.product);
     const key=await store.authorize(res.locals.product,req.body.apiKey);if(!key)throw new Fault(403,'授权未通过');res.json(key);
   });
   app.post('/api/control/v1/introspect',adapter,async(req,res)=>{
     const {keyId,spaceId}=req.body;
     if(!isControlUuid(keyId)||!isControlUuid(spaceId))throw new Fault(400,'无效的 Key 或 Space ID');
+    license?.assertAllowed('product.'+res.locals.product);
     if(!await store.active(res.locals.product,keyId,spaceId))throw new Fault(403,'授权未通过');res.json({active:true} satisfies ControlIntrospection);
   });
   app.post('/api/control/v1/heartbeat',adapter,async(req,res)=>{

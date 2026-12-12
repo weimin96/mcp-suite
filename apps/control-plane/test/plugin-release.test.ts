@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {generateKeyPairSync,createHash,sign} from 'node:crypto';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {once} from 'node:events';
+import {gzipSync} from 'node:zlib';
+import {join} from 'node:path';
+import {parsePluginReleasePackage,unpackPluginArchive} from '../src/plugin-release-routes.js';
+
+const manifest={schemaVersion:1,id:'demo.plugin',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:'https://plugin.example/mcp'}};
+const canonical=(v:unknown):string=>Array.isArray(v)?`[${v.map(canonical).join(',')}]`:v&&typeof v==='object'?`{${Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical((v as Record<string,unknown>)[k])).join(',')}}`:JSON.stringify(v);
+
+test('plugin package requires trusted Ed25519 signer and validates complete tar archive',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'plugin-release-test-'));
+  try{
+    mkdirSync(join(dir,'package'));writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(manifest));writeFileSync(join(dir,'package','payload.txt'),'payload');
+    const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);const pair=generateKeyPairSync('ed25519');const digest=createHash('sha256').update(archive).digest('hex');
+    const signature=sign(null,Buffer.from(canonical({manifest,digest})),pair.privateKey).toString('base64');const publicDer=pair.publicKey.export({type:'spki',format:'der'}).toString('base64');
+    const pkg={package:archive.toString('base64'),signature,publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()};
+    const saved=process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;
+    try{process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS='[]';assert.throws(()=>parsePluginReleasePackage(pkg),/不在受信任公钥列表中/);
+      process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=JSON.stringify([publicDer]);assert.equal(parsePluginReleasePackage(pkg).manifest.id,'demo.plugin');
+      const files=unpackPluginArchive(archive);assert.equal(files.get('package/payload.txt')?.toString(),'payload');const bad=Buffer.from(archive);bad[bad.length-1]^=1;assert.throws(()=>parsePluginReleasePackage({...pkg,package:bad.toString('base64')}));assert.throws(()=>unpackPluginArchive(gzipSync(Buffer.alloc(512))));
+    }finally{if(saved===undefined)delete process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;else process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=saved;}
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('real HTTP signed installation, immutable versions, stopped upgrade and rollback preserve owner and keys',async()=>{
+  const {Store}=await import('../src/db.js');
+  const {makeApp,config}=await import('../src/app.js');
+  const {PluginRuntimeController}=await import('../src/plugin-runtime.js');
+  const dir=mkdtempSync(join(tmpdir(),'plugin-release-api-'));
+  const store=new Store(join(dir,'control.sqlite'));await store.init();
+  const controller=new PluginRuntimeController(store);
+  const admin='fixture-release-admin-token-123456';
+  const server=makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller).listen(0,'127.0.0.1');await once(server,'listening');
+  const addr=server.address();assert.ok(addr&&typeof addr==='object');
+  const base='http://127.0.0.1:'+addr.port;
+  const pair=generateKeyPairSync('ed25519'), saved=process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;
+  process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')]);
+  mkdirSync(join(dir,'package'));
+  function envelope(version:string, url='https://plugin.example/mcp'){
+    const current={...manifest,version,runtime:{kind:'remote',url}};
+    writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(current));
+    const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
+    const digest=createHash('sha256').update(archive).digest('hex');
+    return {package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest:current,digest})),pair.privateKey).toString('base64'),publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()};
+  }
+  async function request(path:string,method='GET',body?:unknown){
+    return fetch(base+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
+  }
+  const path='plugins/'+manifest.id;
+  try{
+    const first=envelope('1.0.0');
+    assert.equal((await request('plugin-packages','POST',{package:first})).status,201);
+    const owner=store.getPluginRuntime(manifest.id).owner;
+    assert.equal((await request('plugin-packages','POST',{package:first})).status,200);
+    assert.equal((await request('plugin-packages','POST',{package:envelope('1.0.0','https://other.example/mcp')})).status,409);
+    assert.equal((await request('plugin-keys','POST',{name:'release key',grants:[manifest.id]})).status,201);
+    assert.equal((await request('plugin-packages','POST',{package:envelope('1.1.0')})).status,201);
+    store.setPluginDesiredState(manifest.id,'enabled');
+    assert.equal((await request(path+'/releases/activate','POST',{version:'1.1.0'})).status,409);
+    store.setPluginDesiredState(manifest.id,'disabled');
+    const upgrade=await request(path+'/releases/activate','POST',{version:'1.1.0'});
+    assert.equal(upgrade.status,200,await upgrade.text());
+    assert.equal(store.getPlugin(manifest.id).manifest.version,'1.1.0');
+    assert.equal(store.getPluginRuntime(manifest.id).owner,owner);
+    assert.equal((await request(path+'/releases/rollback','POST')).status,200);
+    assert.equal(store.getPlugin(manifest.id).manifest.version,'1.0.0');
+    assert.equal(store.getPluginRuntime(manifest.id).owner,owner);
+    const keys=await (await request('plugin-keys')).json();assert.equal(keys.length,1);
+    await store.freezeAndExport();
+    assert.equal((await request(path+'/releases/activate','POST',{version:'1.1.0'})).status,409);
+    assert.equal(store.getPlugin(manifest.id).manifest.version,'1.0.0');
+  }finally{
+    if(saved===undefined)delete process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;else process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=saved;
+    await controller.close();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await store.close();rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('private registry catalog installs a trusted package and rejects mismatches and redirects',async()=>{
+  const {Store}=await import('../src/db.js');
+  const {makeApp,config}=await import('../src/app.js');
+  const {PluginRuntimeController}=await import('../src/plugin-runtime.js');
+  const {createServer}=await import('node:http');
+  const dir=mkdtempSync(join(tmpdir(),'plugin-registry-api-'));
+  const store=new Store(join(dir,'control.sqlite'));await store.init();
+  const controller=new PluginRuntimeController(store);
+  const admin='registry-test-admin-fixture-1234567890';
+  const pair=generateKeyPairSync('ed25519');
+  mkdirSync(join(dir,'package'));writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(manifest));
+  const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
+  const digest=createHash('sha256').update(archive).digest('hex');
+  const envelope={package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest,digest})),pair.privateKey).toString('base64'),publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()};
+  const entry={id:manifest.id,version:manifest.version,capabilities:manifest.capabilities,digest};
+  let redirects=false,wrongCatalog=false;
+  const registry=createServer((req,res)=>{
+    res.setHeader('Content-Type','application/json');
+    if(req.url==='/index.json'){res.end(JSON.stringify({schemaVersion:1,entries:wrongCatalog?[entry,entry]:[entry]}));return;}
+    if(redirects){res.writeHead(302,{location:'http://127.0.0.1:9/redirected'});res.end();return;}
+    if(req.url==='/'+manifest.id+'/'+manifest.version){res.end(JSON.stringify(envelope));return;}
+    res.writeHead(404);res.end();
+  }).listen(0,'127.0.0.1');await once(registry,'listening');
+  const regAddr=registry.address();assert.ok(regAddr&&typeof regAddr==='object');
+  const env=['MCP_CONTROL_PLUGIN_REGISTRY_URL','MCP_CONTROL_PLUGIN_REGISTRY_TOKEN','MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS'] as const;
+  const saved=env.map(key=>process.env[key]);
+  process.env.MCP_CONTROL_PLUGIN_REGISTRY_URL='http://127.0.0.1:'+regAddr.port;
+  delete process.env.MCP_CONTROL_PLUGIN_REGISTRY_TOKEN;
+  process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')]);
+  const server=makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller).listen(0,'127.0.0.1');await once(server,'listening');
+  const addr=server.address();assert.ok(addr&&typeof addr==='object');
+  const base='http://127.0.0.1:'+addr.port+'/api/admin/plugin-catalog';
+  const req=(path='',method='GET',body?:unknown)=>fetch(base+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+  try{
+    const initial=await req();assert.equal(initial.status,200);assert.equal((await initial.json()).entries[0].installedVersion,null);
+    assert.equal((await req('/install','POST',{...entry,digest:'0'.repeat(64)})).status,409);
+    assert.equal(store.listPlugins().length,0);
+    redirects=true;assert.equal((await req('/install','POST',entry)).status,503);redirects=false;
+    const installed=await req('/install','POST',entry);assert.equal(installed.status,201);
+    assert.equal(store.getPlugin(manifest.id).manifest.version,manifest.version);
+    assert.equal((await req('/install','POST',entry)).status,200);
+    assert.equal((await (await req()).json()).entries[0].installedVersion,manifest.version);
+    wrongCatalog=true;assert.equal((await req()).status,502);
+    process.env.MCP_CONTROL_PLUGIN_REGISTRY_TOKEN='fixture-only';
+    assert.equal((await req()).status,503,'reject plaintext token');
+  }finally{
+    env.forEach((key,i)=>saved[i]===undefined?delete process.env[key]:process.env[key]=saved[i]);
+    await controller.close();
+    server.closeAllConnections();registry.closeAllConnections();
+    await Promise.all([new Promise<void>(r=>server.close(()=>r())),new Promise<void>(r=>registry.close(()=>r()))]);
+    await store.close();rmSync(dir,{recursive:true,force:true});
+  }
+});

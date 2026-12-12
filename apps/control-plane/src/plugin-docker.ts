@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {PluginResources,PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
+import {PluginManagedResources,type ManagedImages,type ManagedResource} from './plugin-managed-resources.js';
 
 const OWNER = 'io.mcp-suite.runtime.owner';
 const REVISION = 'io.mcp-suite.runtime.revision';
@@ -35,7 +36,7 @@ export const runDocker: DockerCommand = (args, input, timeout = 5000) => new Pro
 export class PluginDockerDriver {
   private cliConfig?: string;
 
-  constructor(private readonly socket: string, private readonly run: DockerCommand = runDocker) {
+  constructor(private readonly socket: string, private readonly run: DockerCommand = runDocker, private readonly managedImages?:ManagedImages) {
     if (!/^unix:\/\/\/[^\s?#]+$/.test(socket)) {
       throw new Error('MCP_CONTROL_PLUGIN_DOCKER_HOST 须为本机 unix:/// 形式的 Docker 地址');
     }
@@ -55,6 +56,18 @@ export class PluginDockerDriver {
       // Docker error output can contain configuration values. Only expose a fixed operation message.
       throw new Fault(503, message);
     }
+  }
+
+  get managesResources(){return this.managedImages!==undefined;}
+  private resourceDriver(){
+    if(!this.managedImages)throw new Fault(503,'未启用 Docker 托管资源');
+    return new PluginManagedResources(this.command.bind(this),this.managedImages);
+  }
+  async ensureResources(owner:string,resources:ManagedResource[],check:()=>void){
+    return resources.length?this.resourceDriver().ensure(owner,resources,check):undefined;
+  }
+  async stopResources(owner:string,resources:ManagedResource[],check:()=>void){
+    if(resources.length)await new PluginManagedResources(this.command.bind(this),this.managedImages??{postgres:'',redis:''}).stop(owner,resources,check);
   }
 
   async daemon() {
@@ -147,7 +160,7 @@ export class PluginDockerDriver {
 
   async ensure(
     owner: string, revision: number, runtime: ContainerRuntime, resources: PluginResources | undefined,
-    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void,
+    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void, network = 'bridge',
   ) {
     if (!runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
     const {port} = runtime;
@@ -168,13 +181,13 @@ export class PluginDockerDriver {
       const image = await this.image(runtime.image);
       const args = [
         'container','create','--name','mcp-plugin-'+owner,'--label',OWNER+'='+owner,'--label',REVISION+'='+revision,
-        '--publish','127.0.0.1::'+port+'/tcp','--network','bridge','--restart','no','--pull','never',
+        '--publish','127.0.0.1::'+port+'/tcp','--network',network,'--restart','no','--pull','never',
         '--cap-drop','ALL','--security-opt','no-new-privileges=true','--read-only','--no-healthcheck',
         '--log-driver','none','--pids-limit','256',
       ];
       if (resources?.cpuMillis) args.push('--cpus', String(resources.cpuMillis / 1000));
       if (resources?.memoryMiB) args.push('--memory', resources.memoryMiB + 'm');
-      for (const path of image.paths) {
+      for (const path of new Set([...image.paths, ...(resources?.storage ? [resources.storage.mountPath] : [])])) {
         assertCurrent();
         args.push('--mount', await this.volume(owner, path));
       }

@@ -2,6 +2,7 @@ import express, {type Express, type Request} from 'express';
 import {
   isPluginId, MAX_PLUGIN_MANIFEST_BYTES, PluginManifestError, readPluginDesiredState, validatePluginManifest,
 } from '@mcp-suite/control-contracts/plugin-manifest';
+import type {PluginLicense} from './plugin-license.js';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
 import type {PluginRuntimeController} from './plugin-runtime.js';
@@ -15,7 +16,7 @@ function parse<T>(run: () => T): T {
   }
 }
 
-export function mountPlugins(app: Express, store: Store, controller: PluginRuntimeController) {
+export function mountPlugins(app: Express, store: Store, controller: PluginRuntimeController, license?:PluginLicense) {
   const base = '/api/admin/plugins';
   const idOf = (req: Request) => {
     const id = req.params.pluginId;
@@ -32,9 +33,10 @@ export function mountPlugins(app: Express, store: Store, controller: PluginRunti
   app.get(base + '/:pluginId', (req, res) => res.json(controller.get(idOf(req))));
   app.put(base + '/:pluginId/desired-state', express.json({limit: '2kb', strict: true}), (req, res) => {
     const state = parse(() => readPluginDesiredState(req.body));
+    if(state==='enabled')license?.assertCanEnable(idOf(req));
     res.json(controller.setDesiredState(idOf(req), state));
   });
-  app.post(base + '/:pluginId/restart', async (req, res) => res.json(await controller.restart(idOf(req))));
+  app.post(base + '/:pluginId/restart', async (req, res) => {license?.assertCanEnable(idOf(req));res.json(await controller.restart(idOf(req)));});
   app.get(base + '/:pluginId/config', (req, res) => res.json(controller.config.get(idOf(req))));
   app.put(base + '/:pluginId/config', express.json({limit: '512kb', strict: true}), (req, res) => {
     res.json(controller.updateConfig(idOf(req), req.body));

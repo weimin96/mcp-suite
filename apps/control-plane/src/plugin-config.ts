@@ -1,4 +1,5 @@
-import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
+import {resourceAddress,resourceConnection,type ResourceKind} from './plugin-resource-address.js';
+import {createCipheriv,createDecipheriv,randomBytes,randomUUID} from 'node:crypto';
 import {
   isPluginConfigValue, PLUGIN_UPSTREAM_TOKEN_KEY,
   type PluginConfigField, type PluginConfigValue,
@@ -46,6 +47,9 @@ export class PluginConfig {
     if (!this.key) throw new Fault(503, '未配置 MCP_CONTROL_PLUGIN_MASTER_KEY');
     return this.key;
   }
+
+  sealResource(owner: string, kind: string, value: string) { return this.seal(owner, 'resource:' + kind, value); }
+  openResource(owner: string, kind: string, value: string) { return this.open(owner, 'resource:' + kind, value); }
 
   private seal(owner: string, field: string, value: string) {
     const nonce = randomBytes(12);
@@ -123,6 +127,44 @@ export class PluginConfig {
     });
   }
 
+  hasManaged(owner:string){
+    return this.store.pluginAccessRead(db=>Boolean(db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed' LIMIT 1").get(owner)));
+  }
+
+  managed(id:string,daemon:string,create:boolean,readSecrets=true) {
+    const read=(db:DatabaseSync)=>{
+      const {owner,registration:{manifest}}=new PluginRepository(db).runtime(id);
+      const records=db.prepare("SELECT kind,secret,daemon FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed'").all(owner);
+      return records.map(record=>{
+        if(record.daemon!==daemon)throw new Fault(503,'托管资源属于其他 Docker 守护进程');
+        const kind=record.kind as ResourceKind;
+        return {kind,password:readSecrets?this.openResource(owner,kind,String(record.secret)):''};
+      });
+    };
+    const missing=this.store.pluginAccessRead(db=>{
+      const {owner,registration:{manifest}}=new PluginRepository(db).runtime(id);
+      const bound=db.prepare('SELECT kind FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner);
+      return (manifest.resources?.services??[]).some(kind=>!bound.some(row=>row.kind===kind));
+    });
+    if(create&&missing){
+      return this.store.pluginAccessWrite(db=>{
+        const {owner,registration:{manifest,desiredState}}=new PluginRepository(db).runtime(id);
+        if(desiredState!=='enabled'||manifest.runtime.kind!=='container')throw new Fault(409,'插件运行期望已变更');
+        for(const kind of manifest.resources?.services??[]){
+          if(db.prepare('SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND kind=?').get(owner,kind))continue;
+          const host='mcp-resource-'+owner+'-'+kind;
+          const raw=kind==='postgres'?'postgresql://plugin@'+host+':5432/plugin':'redis://plugin@'+host+':6379/0';
+          const {address,identity}=resourceAddress(kind,raw);
+          const password=randomBytes(32).toString('hex');
+          db.prepare("INSERT INTO mcp_plugin_resources(plugin_id,runtime_owner,kind,resource_id,endpoint,account_identity,secret,created_at,mode,daemon) VALUES(?,?,?,?,?,?,?,?,'managed',?)")
+            .run(id,owner,kind,randomUUID(),address,identity,this.sealResource(owner,kind,password),new Date().toISOString(),daemon);
+        }
+        return read(db);
+      });
+    }
+    return this.store.pluginAccessRead(read);
+  }
+
   runtime(id: string) {
     return this.store.pluginAccessRead(db => {
       const {registration: {manifest}, owner} = new PluginRepository(db).runtime(id);
@@ -144,6 +186,21 @@ export class PluginConfig {
           env[field.key] = String(value);
         }
       }
+      const resources = db.prepare('SELECT kind,endpoint,secret FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner);
+      const declared = manifest.resources;
+      for (const required of declared?.services ?? []) {
+        if (!resources.some(resource => resource.kind === required)) throw new Fault(503, '插件缺少已绑定的 ' + required + ' 资源');
+      }
+      for (const resource of resources) {
+        const kind = String(resource.kind);
+        if (kind !== 'postgres' && kind !== 'redis') continue;
+        if (typeof resource.endpoint !== 'string' || typeof resource.secret !== 'string') throw new Fault(503, '插件资源登记无效');
+        const credential = this.openResource(owner, kind, resource.secret);
+        const variable = kind === 'postgres' ? 'MCP_RESOURCE_POSTGRES_URL' : 'MCP_RESOURCE_REDIS_URL';
+        if(!declared?.services?.includes(kind))throw new Fault(503,'插件资源声明不匹配');
+        env[variable] = resourceConnection(kind,resource.endpoint,credential);
+      }
+      if (declared?.storage) env.MCP_RESOURCE_DATA_DIR = declared.storage.mountPath;
       return {env, upstreamToken: tokenField && env[tokenField.key]};
     });
   }
