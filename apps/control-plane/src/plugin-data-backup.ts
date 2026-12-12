@@ -5,7 +5,7 @@ import {join,resolve,isAbsolute} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
-import {Store} from './db.js';
+import type {Store} from './db.js';
 
 const runtimeLabel='io.mcp-suite.runtime.owner',resourceLabel='io.mcp-suite.resource.owner',kindLabel='io.mcp-suite.resource.kind';
 type Volume={name:string;label:string;kind?:string;serviceImage?:string;file:string;sha256:string;bytes:number};
@@ -15,13 +15,19 @@ const hashPattern=/^[a-f0-9]{64}$/;
 const sha=async(path:string)=>{const h=createHash('sha256');for await(const c of createReadStream(path))h.update(c);return h.digest('hex');};
 const fail=(message:string):never=>{throw Error(message);};
 
-export async function pluginDataBackup(action:'backup'|'restore'|'restore-portable',database:string|Store,id:string,directory:string,env:NodeJS.ProcessEnv=process.env,upgrade?:{operationId:string;signal:AbortSignal}){
+type BackupRegistry=Pick<Store,'getPluginRuntime'|'pluginUpgrade'> & (
+  Pick<Store,'pluginAccessRead'> | {resources(owner:string):Array<{kind:'postgres'|'redis';mode:'external'|'managed';daemon:string|null}>}
+);
+export async function pluginDataBackup(action:'backup'|'restore'|'restore-portable',database:string|BackupRegistry,id:string,directory:string,env:NodeJS.ProcessEnv=process.env,upgrade?:{operationId:string;signal:AbortSignal}){
   const internal=typeof database!=='string';
   if((!internal&&!isAbsolute(database))||!isAbsolute(directory)||!isPluginId(id)||internal!==Boolean(upgrade)||(internal&&action!=='backup'))throw Error('必须提供绝对数据库路径、插件 ID 和绝对备份目录');
   const socket=env.MCP_CONTROL_PLUGIN_DOCKER_HOST??'unix:///var/run/docker.sock';
   if(!/^unix:\/\/\/[^\s?#]+$/.test(socket))throw Error('必须使用本机 Docker Unix socket');
-  const store=typeof database==='string'?new Store(database,{mustExist:true}):database;
-  if(!internal)await store.init();
+  // Only an explicit CLI restore/backup can own a writable Store. A Runner
+  // checkpoint never initializes, migrates or writes the control database.
+  const owned=typeof database==='string'?new (await import('./db.js')).Store(database,{mustExist:true}):undefined;
+  const store:BackupRegistry=typeof database==='string'?owned!:database;
+  await owned?.init();
   let release:(()=>void)|undefined;
   const configDir=mkdtempSync(join(tmpdir(),'mcp-backup-docker-'));
   const args=['--config',configDir,'--host',socket];
@@ -46,17 +52,18 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
     // This prevents the normal controller from restarting a volume during backup.
     if(internal){
       if(upgrade!.signal.aborted||store.pluginUpgrade(id)?.status!=='running'||store.pluginUpgrade(id)?.operationId!==upgrade!.operationId)fail('升级备份上下文已失效');
-    }else release=store.acquirePluginRuntime();
+    }else release=owned!.acquirePluginRuntime();
     const record=store.getPluginRuntime(id);
     if(record.registration.manifest.runtime.kind!=='container'||record.registration.desiredState!=='disabled'||record.containerDaemon)fail('请先停用容器插件并确认停止，再停止控制面');
-    if(!internal)store.assertNoPluginUpgrade(id);
+    owned?.assertNoPluginUpgrade(id);
     const owner=record.owner;
     if(!ownerPattern.test(owner))fail('插件归属无效');
     const daemon=docker(['info','--format','{{.ID}}']);
     const portable=action==='restore-portable';
-    const external=store.pluginAccessRead(db=>db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='external' LIMIT 1").get(owner));
-    if((portable||internal)&&external)fail('外部或共享资源需要独立备份与恢复，拒绝物理迁移');
-    const allocations=store.pluginAccessRead(db=>db.prepare("SELECT kind,daemon FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed'").all(owner));
+    const resources='resources' in store ? store.resources(owner) : store.pluginAccessRead(db=>
+      db.prepare("SELECT kind,mode,daemon FROM mcp_plugin_resources WHERE runtime_owner=?").all(owner));
+    if((portable||internal)&&resources.some(r=>r.mode==='external'))fail('外部或共享资源需要独立备份与恢复，拒绝物理迁移');
+    const allocations=resources.filter(r=>r.mode==='managed');
     if(!portable&&allocations.some(row=>row.daemon!==daemon))fail('当前 Docker 守护进程与资源记录不一致');
     if(docker(['container','ls','--quiet','--filter','label='+runtimeLabel+'='+owner])||
        docker(['container','ls','--quiet','--filter','label='+resourceLabel+'='+owner]))fail('插件或业务资源仍在运行');
@@ -143,7 +150,7 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
         created.push(v);proof(v,owner);
         await archive(v,join(directory,v.file),true);
       }
-      if(portable)store.pluginAccessWrite(db=>{
+      if(portable)owned!.pluginAccessWrite(db=>{
         const current=db.prepare("SELECT runtime_owner,runtime_revision,desired_state,container_daemon FROM mcp_plugins WHERE id=?").get(id);
         if(!current||current.runtime_owner!==owner||current.runtime_revision!==record.revision||current.desired_state!=='disabled'||current.container_daemon)fail('恢复过程中插件登记发生变化');
         const updated=db.prepare("UPDATE mcp_plugin_resources SET daemon=? WHERE runtime_owner=? AND mode='managed' AND daemon=?").run(daemon,owner,manifest.daemon);
@@ -158,7 +165,7 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
       throw error;
     }
     return {volumes:manifest.volumes.length,directory};
-  }finally{release?.();if(!internal)await store.close();rmSync(configDir,{recursive:true,force:true});}
+  }finally{release?.();await owned?.close();rmSync(configDir,{recursive:true,force:true});}
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){

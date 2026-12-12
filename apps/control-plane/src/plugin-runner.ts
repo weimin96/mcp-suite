@@ -5,11 +5,11 @@ import {dirname,isAbsolute,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {once} from 'node:events';
 import {createConnection} from 'node:net';
-import {validatePluginManifest,isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
+import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
 import {readEgressPolicy} from './plugin-egress.js';
 import {PluginDockerDriver} from './plugin-docker.js';
 import {PluginTrustPolicy} from './plugin-trust.js';
-import {Store,sqlitePath} from './db.js';
+import {RunnerRegistry} from './plugin-runner-registry.js';
 import {Fault} from './model.js';
 import {pluginDataBackup} from './plugin-data-backup.js';
 import type {ManagedResource} from './plugin-managed-resources.js';
@@ -28,6 +28,18 @@ const fenceOf=(value:unknown):RunnerFence=>{
   return {id:f.id,owner:ownerOf(f.owner),revision:Number(f.revision)};
 };
 
+/** The bearer is minted by the control plane. The Runner has no signing key;
+ * it checks that the transmitted workload is scoped to this exact incarnation. */
+export function assertRunnerWorkload(values:Record<string,unknown>,canCall:boolean,owner:string,revision:number){
+  const token=values.MCP_WORKLOAD_IDENTITY;
+  if(token===undefined)return; // no master key configured: no workload credential
+  if(!canCall){
+    throw new Fault(400,'未声明调用能力，不得分发工作负载身份');
+  }
+  const match=typeof token==='string'&&/^mcpwork_([a-f0-9]{32})\.(0|[1-9]\d{0,15})\.[A-Za-z0-9_-]{43}$/.exec(token);
+  if(!match||match[1]!==owner||match[2]!==String(revision))throw new Fault(409,'Runner 工作负载身份与运行代际不一致');
+}
+
 export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
   const socket=env.MCP_CONTROL_RUNNER_SOCKET;
   if(!socket||!isAbsolute(socket)||Buffer.byteLength(socket)>100||/[\x00-\x1f]/.test(socket))throw Error('Runner socket 路径无效');
@@ -42,14 +54,11 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
   chmodSync(socket+'.lock',0o600);
   try{lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');}catch(e){lock.close();throw Error('Runner 已在运行');}
   let listening=false;
-  let store:Store|undefined;
+  let store:RunnerRegistry|undefined;
   const driver=new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST??'unix:///var/run/docker.sock',undefined,env.MCP_CONTROL_MANAGED_RESOURCES==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined,env.MCP_CONTROL_PLUGIN_OFFLINE==='1');
-  const registry=async()=>{
-    if(store)return store;
-    const fresh=new Store(sqlitePath(env),{mustExist:true});await fresh.init();
-    // Two async requests may initialize concurrently.
-    if(store){await fresh.close();return store;}
-    store=fresh;return fresh;
+  const registry=()=>{
+    if(!env.MCP_CONTROL_SQLITE_PATH||env.MCP_CONTROL_DATABASE_URL)throw new Fault(503,'未配置 Runner 只读登记文件');
+    return store??=new RunnerRegistry(env.MCP_CONTROL_SQLITE_PATH);
   };
   let importing=false;
   const active=new Set<string>(),jobs=new Set<Promise<void>>(),shutdown=new AbortController();
@@ -69,11 +78,11 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       }finally{try{await file?.close();}finally{importing=false;}}
     }
     if(!['apply','stop','checkpoint','sample','volumes','logs'].includes(String(method)))throw new Fault(400,'Runner 操作不受支持');
-    const db=await registry();
+    const db=registry();
     const fenced=method==='apply'||method==='stop'||method==='checkpoint';
     const fence=fenced?fenceOf(args.fence):undefined;
     const owner=fence?.owner??ownerOf(args.owner);
-    const id=fence?.id??db.pluginAccessRead(sql=>sql.prepare('SELECT id FROM mcp_plugins WHERE runtime_owner=?').get(owner)?.id);
+    const id=fence?.id??db.idFor(owner);
     if(!isPluginId(id))throw new Fault(404,'Runner 实例未登记');
     const initial=db.getPluginRuntime(id);
     const revision=fence?.revision??initial.revision;
@@ -84,18 +93,19 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       if(method==='apply'&&r.registration.desiredState!=='enabled')throw new Fault(409,'Runner 启动意图已变更');
       return r;
     };
-    const r=current(),manifest=validatePluginManifest(r.registration.manifest);
+    const r=current(),manifest=r.registration.manifest;
     if(manifest.runtime.kind!=='container')throw new Fault(409,'Runner 仅管理容器');
     const daemon=await driver.daemon();current();
     if(r.containerDaemon&&r.containerDaemon!==daemon)throw new Fault(503,'Runner 守护进程身份不一致');
-    const kinds=db.pluginAccessRead(sql=>sql.prepare("SELECT kind,daemon FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed'").all(owner));
+    const kinds=db.resources(owner).filter(row=>row.mode==='managed');
     if(kinds.some(k=>k.daemon!==daemon))throw new Fault(503,'Runner 资源守护进程身份不一致');
-    const managed=kinds.map(k=>k.kind as 'postgres'|'redis');
-    if(method==='sample')return driver.sample(owner,managed);
-    if(method==='volumes')return driver.volumeUsage(owner);
+    const managed=kinds.map(k=>k.kind);
+    const checked=async<T>(task:Promise<T>)=>{const result=await task;current();return result;};
+    if(method==='sample')return checked(driver.sample(owner,managed));
+    if(method==='volumes')return checked(driver.volumeUsage(owner));
     if(method==='logs'){
       if(!Number.isInteger(args.tail)||Number(args.tail)<1||Number(args.tail)>200)throw new Fault(400,'Runner 日志范围无效');
-      return driver.logs(owner,Number(args.tail));
+      return checked(driver.logs(owner,Number(args.tail)));
     }
     if(active.has(owner)||active.size>=8)throw new Fault(503,'Runner 操作正在进行或并发已满');
     active.add(owner);
@@ -111,7 +121,10 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
         if(typeof operationId!=='string'||!operationPattern.test(operationId)||!backupRoot||!isAbsolute(backupRoot))throw new Fault(400,'Runner 恢复点配置无效');
         mkdirSync(backupRoot,{recursive:true,mode:0o700});
         const proof=lstatSync(backupRoot);if(!proof.isDirectory()||(proof.mode&0o077)!==0)throw new Fault(503,'Runner 恢复点目录权限无效');
-        return await pluginDataBackup('backup',db,id,join(backupRoot,operationId),env,{operationId,signal});
+        const operation=db.pluginUpgrade(id);
+        if(operation?.operationId!==operationId||operation.phase!=='checkpointing'||operation.status!=='running')
+          throw new Fault(409,'Runner 恢复点操作已变化');
+        return await checked(pluginDataBackup('backup',db,id,join(backupRoot,operationId),env,{operationId,signal}));
       }
       if(r.containerDaemon!==daemon)throw new Fault(409,'Runner 启动前须持久化守护进程归属');
       // A configured allowlist must never be silently ignored by an outbound plugin.
@@ -122,6 +135,9 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       }
       new PluginTrustPolicy(db,env).assertRunnable(id);
       const values=object(args.env),allowed=new Set([...(manifest.config??[]).map(f=>f.key),'MCP_RESOURCE_POSTGRES_URL','MCP_RESOURCE_REDIS_URL','MCP_RESOURCE_REDIS_PREFIX','MCP_RESOURCE_DATA_DIR']);
+      const canCall=Boolean(manifest.permissions?.calls?.length);
+      assertRunnerWorkload(values,canCall,owner,revision);
+      if(canCall)allowed.add('MCP_WORKLOAD_IDENTITY');
       if(Object.keys(values).length>40||Object.entries(values).some(([key,value])=>!allowed.has(key)||typeof value!=='string'||value.length>8192||/[\x00\r\n]/.test(value)))throw new Fault(400,'Runner 环境变量不符合插件声明');
       if(!Array.isArray(args.resources)||args.resources.length!==managed.length)throw new Fault(400,'Runner 托管资源不匹配');
       const resources:ManagedResource[]=args.resources.map(value=>{
@@ -132,7 +148,7 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       if(new Set(resources.map(x=>x.kind)).size!==managed.length)throw new Fault(400,'Runner 资源重复');
       const network=await driver.ensureResources(owner,resources,current);
       current();
-      return await driver.ensure(owner,revision,manifest.runtime,manifest.resources,values as Record<string,string>,current,()=>{current();},network,manifest.permissions?.network==='private',egressPolicy.get(id)??[]);
+      return await checked(driver.ensure(owner,revision,manifest.runtime,manifest.resources,values as Record<string,string>,current,()=>{current();},network,manifest.permissions?.network==='private',egressPolicy.get(id)??[]));
     }finally{active.delete(owner);}
   };
   const server=createServer({requestTimeout:10000,headersTimeout:5000},(req,res)=>{
@@ -156,7 +172,7 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
     shutdown.abort();server.closeAllConnections();
     if(listening)await new Promise<void>(resolve=>server.close(()=>resolve()));
     await Promise.allSettled([...jobs]);
-    await store?.close();driver.close();
+    store?.close();driver.close();
     if(listening&&existsSync(socket))unlinkSync(socket);
     lock.close();
   };

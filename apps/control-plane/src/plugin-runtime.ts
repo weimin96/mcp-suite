@@ -1,6 +1,9 @@
-import {isAbsolute,join} from 'node:path';
+import {isAbsolute} from 'node:path';
 import {mkdirSync,lstatSync} from 'node:fs';
-import {pluginDataBackup} from './plugin-data-backup.js';
+import {runtimeExecutor,type RuntimeExecutor} from './plugin-runtime-executor.js';
+import {PluginRepository} from './plugins.js';
+import {verifyPluginReadiness,type ReadinessProof} from './plugin-upgrade-readiness.js';
+import {UpgradeOperation} from './plugin-upgrade-operation.js';
 import {setTimeout as sleep} from 'node:timers/promises';
 import type {
   PluginDesiredState, PluginManifest, PluginObservedState, PluginRegistration,
@@ -15,7 +18,7 @@ import {PluginResourcePool,resourcePoolKinds} from './plugin-resource-pool.js';
 import type {ResourceKind} from './plugin-resource-address.js';
 import {PluginDockerDriver} from './plugin-docker.js';
 import {readEgressPolicy,type EgressPolicy} from './plugin-egress.js';
-import {PluginRunnerClient,runnerFence,type DockerBackend} from './plugin-runner-client.js';
+import {PluginRunnerClient,type DockerBackend} from './plugin-runner-client.js';
 
 export type PluginTarget = {mcpUrl?: string; appUrl?: string; upstreamToken?: string};
 export type PluginRuntimeOptions = {
@@ -25,8 +28,12 @@ export type PluginRuntimeOptions = {
   upgradeBackupDir?:string;
   backupEnv?:NodeJS.ProcessEnv;
   docker?: DockerBackend;
+  executor?: RuntimeExecutor;
   pollMs?: number;
+  reconciliationMs?: number;
   healthTimeoutMs?: number;
+  readinessTimeoutMs?: number;
+  readinessIntervalMs?: number;
   retryDelaysMs?: readonly number[];
   recoveryPollMs?:number;
   healthProbe?: typeof probe;
@@ -69,6 +76,9 @@ type Observation = {
   checked?: number;
   error?: string;
   target?: PluginTarget;
+  proof?:ReadinessProof;
+  verifiedAt?:number;
+  requiresProof?:boolean;
 };
 
 function same(a: {owner: string; revision: number}, b: RuntimeRecord) {
@@ -84,7 +94,7 @@ function targets(manifest: PluginManifest, upstreamToken?: string, hostPort?: nu
   const appUrl = hasApp ? runtime.kind === 'remote' ? runtime.appUrl : relative(runtime.appPath ?? '/') : undefined;
   if (!mcpUrl && !appUrl) throw new Fault(503, '插件未声明可用的服务地址');
   const healthUrl = runtime.kind === 'remote' ? runtime.healthUrl : runtime.healthPath && relative(runtime.healthPath);
-  return {target: {mcpUrl, appUrl, upstreamToken}, healthUrl: healthUrl ?? mcpUrl ?? appUrl!};
+  return {target: {mcpUrl, appUrl, upstreamToken}, healthUrl};
 }
 
 async function probe(url: string, target: PluginTarget, signal: AbortSignal) {
@@ -108,11 +118,15 @@ export class PluginRuntimeController {
   readonly config: PluginConfig;
   readonly pool:PluginResourcePool;
   private readonly container:ContainerReconciler;
+  private readonly executor?:RuntimeExecutor;
   private readonly observations = new Map<string, Observation>();
   private readonly jobs = new Map<string, Promise<void>>();
   private readonly checkpoints=new Set<Promise<unknown>>();
+  private applicationOrigin?:(id:string)=>string;
   private readonly maxJobs=8;
-  private schedulingCursor=0;
+  private readonly pending = new Set<string>();
+  private nextReconciliation = 0;
+  private lastSequence = 0;
   private readonly pollMs: number;
   private readonly healthTimeoutMs: number;
   private readonly retryDelaysMs: readonly number[];
@@ -123,13 +137,15 @@ export class PluginRuntimeController {
   constructor(private readonly store: Store, private readonly options: PluginRuntimeOptions = {}) {
     this.config = new PluginConfig(store, options.masterKey);
     this.pool=new PluginResourcePool(store,this.config,options.poolKinds??[]);
-    this.container=new ContainerReconciler(store,this.config,this.pool,options.docker,options.egressPolicy);
+    this.executor=options.executor??runtimeExecutor(options.docker,store,options.egressPolicy,options.backupEnv);
+    this.container=new ContainerReconciler(store,this.config,this.pool,this.executor);
     this.pollMs = options.pollMs ?? 5000;
     this.healthTimeoutMs = options.healthTimeoutMs ?? 2000;
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000, 10_000];
   }
 
   get requiresSigned(){return this.options.trustPolicy?.requireSigned===true;}
+  bindApplicationOrigin(resolve:(id:string)=>string){this.applicationOrigin=resolve;}
   assertManualRegistration(manifest:PluginManifest){this.options.trustPolicy?.assertManualRegistration(manifest);}
   private assertRunnable(id:string,manifest?:PluginManifest){
     this.options.assertCanRun?.(id);
@@ -153,42 +169,88 @@ export class PluginRuntimeController {
     this.shutdown.abort();
     try {
       await Promise.allSettled([...this.jobs.values(),...this.checkpoints]);
-      this.options.docker?.close();
+      this.executor?.close();
     } finally {
       this.release?.();
       this.release = undefined;
       this.shutdown = undefined;
       this.observations.clear();
+      this.pending.clear();
+      this.nextReconciliation=0;
+      this.lastSequence=0;
     }
   }
 
   private tick() {
     try {
-      const ids=this.store.listPlugins().map(row=>row.manifest.id);
-      if(!ids.length)return;
-      // Rotate the start position so retrying plugins cannot starve later IDs.
-      const start=this.schedulingCursor%ids.length;
-      this.schedulingCursor=(start+1)%ids.length;
-      for(let i=0;i<ids.length;i++)this.schedule(ids[(start+i)%ids.length]!);
+      const now=Date.now();
+      if(now>=this.nextReconciliation){
+        // Registration snapshot and event watermark must refer to the same read.
+        const {records,seq}=this.store.pluginAccessRead(db=>({
+          records:new PluginRepository(db).runtimes(),
+          seq:Number(db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM mcp_plugin_events').get()?.seq),
+        }));
+        const ids=new Set(records.map(record=>record.registration.manifest.id));
+        for(const id of this.observations.keys())if(!ids.has(id))this.forget(id);
+        for(const record of records)this.schedule(record.registration.manifest.id,false,record);
+        this.lastSequence=seq;
+        this.nextReconciliation=now+(this.options.reconciliationMs??30_000);
+      }else{
+        // One indexed tail read on idle ticks, irrespective of registry size.
+        // A retention gap is repaired by an immediate full snapshot.
+        const events=this.store.pluginAccessRead(db=>db.prepare(
+          'SELECT seq,plugin_id,event FROM mcp_plugin_events WHERE seq>? ORDER BY seq LIMIT 1024'
+        ).all(this.lastSequence));
+        if(events.length&&Number(events[0].seq)>this.lastSequence+1){this.nextReconciliation=0;return;}
+        for(const row of events){
+          if(row.event==='release_imported'){
+            const observed=this.observations.get(String(row.plugin_id));
+            if(observed&&observed.requiresProof===false){observed.requiresProof=undefined;observed.due=0;}
+          }
+          if(row.event==='unregistered'||row.event==='registered'||row.event==='intent_changed'||row.event==='release_imported')
+            this.pending.add(String(row.plugin_id));
+          this.lastSequence=Number(row.seq);
+        }
+        for(const [id,observed] of this.observations)if(observed.due<=now&&!this.jobs.has(id))this.pending.add(id);
+      }
+      this.drain();
     } catch {
-      // A database failure denies routing. The next tick can resume when storage is available.
+      // A failed read cannot grant traffic. Retry from a complete snapshot.
+      this.nextReconciliation=0;
+    }
+  }
+
+  private forget(id:string){this.observations.delete(id);this.pending.delete(id);}
+  reconcileIntent(id:string){this.schedule(id,true);}
+
+  private drain(){
+    for(const id of this.pending){
+      if(this.jobs.size>=this.maxJobs||this.shutdown?.signal.aborted)return;
+      if(this.jobs.has(id))continue;
+      this.pending.delete(id);
+      try{this.schedule(id);}
+      catch(error){
+        if(error instanceof Fault&&error.status===404)this.forget(id);
+        else {this.nextReconciliation=0;return;}
+      }
     }
   }
 
   refreshLicense(){
-    for(const {manifest,desiredState} of this.store.listPlugins())if(desiredState==='enabled')this.schedule(manifest.id,true);
+    for(const record of this.store.listPluginRuntimes())if(record.registration.desiredState==='enabled')
+      this.schedule(record.registration.manifest.id,true,record);
   }
 
-  get managesResources(){return this.options.docker?.managesResources===true;}
+  get managesResources(){return this.executor?.managesResources===true;}
 
   private needsStopCheck(record: RuntimeRecord) {
     return record.registration.manifest.runtime.kind === 'container' &&
-      (Boolean(record.containerDaemon) || Boolean(this.options.docker)||(record.hasManaged??this.config.hasManaged(record.owner)));
+      (Boolean(record.containerDaemon) || Boolean(this.executor)||(record.hasManaged??this.config.hasManaged(record.owner)));
   }
 
-  private schedule(id: string, force = false) {
+  private schedule(id: string, force = false, snapshot?:RuntimeRecord) {
     if (!this.shutdown || this.shutdown.signal.aborted) return;
-    const record = this.store.getPluginRuntime(id);
+    const record = snapshot??this.store.getPluginRuntime(id);
     const previous = this.observations.get(id);
     let observation = previous && same(previous, record) ? previous : undefined;
     if (!observation) {
@@ -207,18 +269,19 @@ export class PluginRuntimeController {
       observation.exhausted = false;
       observation.due = 0;
     }
-    if (this.jobs.has(id) || this.jobs.size>=this.maxJobs || observation.due > Date.now()) return;
     if (record.registration.desiredState === 'disabled' &&
-        (!this.needsStopCheck(record) || observation.state === 'stopped')) return;
+        (!this.needsStopCheck(record) || observation.state === 'stopped')) {
+      observation.due=Infinity;this.pending.delete(id);return;
+    }
+    if (observation.due>Date.now())return;
+    if (this.jobs.has(id)||this.jobs.size>=this.maxJobs){this.pending.add(id);return;}
+    this.pending.delete(id);
     const signal = this.shutdown.signal;
     const job = this.reconcile(id, record, observation, signal).finally(() => {
       this.jobs.delete(id);
       if (signal.aborted) return;
-      try {
-        if (!same(record, this.store.getPluginRuntime(id))) this.schedule(id);
-      } catch {
-        // The registration may have been deleted while its previous probe was in flight.
-      }
+      if(this.observations.get(id)!==observation)this.pending.add(id);
+      this.drain();
     });
     this.jobs.set(id, job);
   }
@@ -228,7 +291,7 @@ export class PluginRuntimeController {
       if (signal.aborted || !same(record, this.store.getPluginRuntime(id))) throw new Fault(409, '插件运行期望已变更');
     };
     const {registration: {manifest, desiredState}, owner, revision} = record;
-    const docker = this.options.docker;
+    const docker = this.executor;
     try {
       let hostPort: number | undefined;
       if (manifest.runtime.kind === 'container') {
@@ -236,7 +299,7 @@ export class PluginRuntimeController {
         if (!docker) throw new Fault(503, '未启用容器管理（MCP_CONTROL_PLUGIN_DOCKER_ENABLED）');
       }
       let blocked:unknown;
-      if(desiredState==='enabled')try{this.assertRunnable(id);}catch(error){blocked=error;}
+      if(desiredState==='enabled')try{this.assertRunnable(id,manifest);}catch(error){blocked=error;}
       if(blocked&&manifest.runtime.kind==='remote')throw blocked;
       // Persist intent before any external side effect. The revision fence
       // prevents a late completion from replacing a newer observation.
@@ -250,15 +313,36 @@ export class PluginRuntimeController {
         if(outcome.state==='stopped'){
           if(blocked)throw blocked;
           if(!this.store.notePluginObservation(id,owner,revision,'stopped',0))throw new Fault(409,'插件运行期望已变更');
-          Object.assign(observed,{state:'stopped',checked:Date.now(),error:undefined});
+          Object.assign(observed,{state:'stopped',due:Infinity,checked:Date.now(),error:undefined});
           return;
         }
         hostPort=outcome.hostPort;configuration=outcome.configuration;
       }
       if(manifest.runtime.kind==='remote'&&desiredState==='enabled')configuration=this.config.runtime(id);
       const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort);
-      await (this.options.healthProbe ?? probe)(healthUrl, target, AbortSignal.any([signal, AbortSignal.timeout(this.healthTimeoutMs)]));
+      // A signed release (including a manually activated one), or any explicit
+      // readiness contract, must pass a protocol gate *before* becoming ready.
+      // Unpackaged legacy registrations can have user-bound authentication only.
+      observed.requiresProof??=Boolean(manifest.readiness)||this.store.pluginAccessRead(db=>Boolean(
+        db.prepare('SELECT 1 FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,manifest.version)));
+      const fallback=observed.requiresProof?undefined:target.mcpUrl??target.appUrl;
+      const endpoint=healthUrl??fallback;
+      if(endpoint){
+        const healthTarget=manifest.runtime.kind==='container'&&manifest.runtime.identity==='scoped-v2'
+          ? {...target,upstreamToken:undefined}:target;
+        await (this.options.healthProbe ?? probe)(endpoint,healthTarget,AbortSignal.any([signal,AbortSignal.timeout(this.healthTimeoutMs)]));
+      }
       current();
+      if(observed.requiresProof&&(!observed.proof||!healthUrl||target.mcpUrl!==observed.target?.mcpUrl||
+        target.appUrl!==observed.target?.appUrl||Date.now()-(observed.verifiedAt??0)>=(this.options.readinessIntervalMs??60_000))){
+        if(!this.store.notePluginObservation(id,owner,revision,'checking',observed.failures))throw new Fault(409,'插件运行期望已变更');
+        UpgradeOperation.verifying(this.store,id,owner,revision);
+        const verified=await this.verify(manifest,target,record,signal,current);
+        if(healthUrl)verified.summary.checks.unshift('health');
+        observed.proof=verified;observed.verifiedAt=Date.now();
+      }
+      current();
+      this.assertRunnable(id,manifest);
       if(!this.store.notePluginObservation(id,owner,revision,'ready',0))throw new Fault(409,'插件运行期望已变更');
       Object.assign(observed, {
         state: 'ready', target, checked: Date.now(), failures: 0, exhausted:false, due: Date.now() + this.pollMs, error: undefined,
@@ -272,7 +356,7 @@ export class PluginRuntimeController {
       const retry=delay??Math.round(slow*(1+Math.random()*0.2));
       const message=error instanceof Fault && (error.status===503||error.status===403) ? error.message : '无法核对插件运行状态';
       Object.assign(observed, {
-        state: 'error', target: undefined, checked: Date.now(),
+        state: 'error', target: undefined,proof:undefined,verifiedAt:undefined,checked: Date.now(),
         due: Date.now() + retry, exhausted:delay===undefined,
         error: message,
       });
@@ -298,14 +382,51 @@ export class PluginRuntimeController {
     };
   }
 
+  private verify(manifest:PluginManifest,target:PluginTarget,record:RuntimeRecord,signal:AbortSignal,current:()=>void){
+    const scope={owner:record.owner,revision:record.revision,appOrigin:this.applicationOrigin?.(manifest.id)};
+    return verifyPluginReadiness(manifest,target,scope,
+      AbortSignal.any([signal,AbortSignal.timeout(this.options.readinessTimeoutMs??15_000)]),current);
+  }
+
+  /** Live, generation-bound protocol evidence. A stored status, completed
+   * operation or old health check never authorizes a candidate or rollback. */
+  readiness(id:string){
+    const record=this.store.getPluginRuntime(id),observed=this.observations.get(id);
+    if(!this.shutdown||this.shutdown.signal.aborted||!observed?.proof||!same(observed,record)||
+      record.registration.desiredState!=='enabled'||observed.state!=='ready'||!this.isFresh(observed))
+      throw new Fault(503,'插件缺少当前运行代际的就绪验证');
+    this.assertRunnable(id,record.registration.manifest);
+    return observed.proof;
+  }
+
+  async shadow(id:string,manifest:PluginManifest){
+    const record=this.store.getPluginRuntime(id),runtime=record.registration.manifest.runtime;
+    if(!this.shutdown||runtime.kind!=='remote'||manifest.runtime.kind!=='remote'||manifest.id!==id||
+      new URL(runtime.url).origin!==new URL(manifest.runtime.url).origin)throw new Fault(409,'不支持该影子目标');
+    const {upstreamToken}=this.resolveCurrent(id,record);
+    const {target,healthUrl}=targets(manifest,upstreamToken);
+    const current=()=>{this.resolveCurrent(id,record);};
+    const signal=this.shutdown.signal;
+    if(healthUrl){
+      if(new URL(healthUrl).origin!==new URL(runtime.url).origin)throw new Fault(409,'影子验证拒绝跨来源健康探测');
+      await (this.options.healthProbe??probe)(healthUrl,target,AbortSignal.any([signal,AbortSignal.timeout(this.healthTimeoutMs)]));
+    }
+    if(target.appUrl&&new URL(target.appUrl).origin!==new URL(runtime.appUrl??runtime.url).origin)
+      throw new Fault(409,'影子验证拒绝跨来源应用探测');
+    const result=await this.verify(manifest,target,record,signal,current);
+    if(healthUrl)result.summary.checks.unshift('health');
+    current();
+    return result;
+  }
+
   private isFresh(observed: Observation) {
     return observed.checked !== undefined && Date.now() - observed.checked <= this.pollMs * 2 + this.healthTimeoutMs;
   }
 
-  private async monitorDocker<T>(id:string,operation:(docker:DockerBackend,record:RuntimeRecord,kinds:('postgres'|'redis')[])=>Promise<T>){
+  private async monitorDocker<T>(id:string,operation:(docker:RuntimeExecutor,record:RuntimeRecord,kinds:('postgres'|'redis')[])=>Promise<T>){
     const record=this.store.getPluginRuntime(id);
-    if(record.registration.manifest.runtime.kind!=='container'||!this.options.docker)throw new Fault(409,'该插件不由本平台管理 Docker 容器');
-    const docker=this.options.docker,daemon=await docker.daemon();
+    if(record.registration.manifest.runtime.kind!=='container'||!this.executor)throw new Fault(409,'该插件不由本平台管理 Docker 容器');
+    const docker=this.executor,daemon=await docker.inspect();
     if(record.containerDaemon&&record.containerDaemon!==daemon)throw new Fault(503,'当前 Docker 守护进程与登记记录不一致');
     const kinds=this.config.managed(id,daemon,false,false).map(r=>r.kind);
     const result=await operation(docker,record,kinds);
@@ -321,7 +442,7 @@ export class PluginRuntimeController {
     if(metrics.containers.some(item=>item.state==='running'))throw new Fault(409,'插件或资源仍在运行');
     return this.config.rotateManaged(id,kind,record.owner,record.revision,expected);
   }
-  metrics(id:string){return this.monitorDocker(id,(docker,record,kinds)=>docker.sample(record.owner,kinds));}
+  metrics(id:string){return this.monitorDocker(id,(docker,record,kinds)=>docker.metrics(record.owner,kinds));}
   volumeUsage(id:string){return this.monitorDocker(id,(docker,record)=>docker.volumeUsage(record.owner));}
   async logs(id:string,tail:number){
     const result=await this.monitorDocker(id,(docker,record)=>docker.logs(record.owner,tail));
@@ -355,9 +476,15 @@ export class PluginRuntimeController {
 
   setDesiredState(id: string, state: PluginDesiredState,operationId?:string,expected?:PluginPrecondition) {
     if(operationId===undefined)this.store.assertNoPluginUpgrade(id);
-    else if(this.store.pluginUpgrade(id)?.operationId!==operationId||this.store.pluginUpgrade(id)?.status!=='running')throw new Fault(409,'升级操作已变更');
     if(state==='enabled')this.assertRunnable(id);
-    this.store.setPluginDesiredState(id, state,expected);
+    if(operationId===undefined)this.store.setPluginDesiredState(id,state,expected);
+    else this.store.pluginAccessWrite(db=>{
+      const repo=new PluginRepository(db),record=repo.runtime(id);
+      const active=new UpgradeOperation(id,record.owner,operationId).ensure(db);
+      if(state==='enabled'?(active.phase!=='starting'&&active.phase!=='rolling_back'):
+        (active.phase!=='stopping'&&active.phase!=='rolling_back'))throw new Fault(409,'升级操作阶段不允许切换运行意图');
+      repo.setDesiredState(id,state);
+    });
     this.schedule(id, true);
     return this.get(id);
   }
@@ -398,13 +525,13 @@ export class PluginRuntimeController {
     }
   }
 
-  get offlineImportConfigured(){return this.options.docker instanceof PluginRunnerClient;}
+  get offlineImportConfigured(){return Boolean(this.executor?.importOffline);}
   async importOfflineBundle(slot:string,signal:AbortSignal){
-    if(!(this.options.docker instanceof PluginRunnerClient))throw new Fault(503,'离线插件导入需要独立 Runner');
-    return this.options.docker.importOffline(slot,signal);
+    if(!this.executor?.importOffline)throw new Fault(503,'离线插件导入需要独立 Runner');
+    return this.executor.importOffline(slot,signal);
   }
 
-  get upgradeCheckpointConfigured(){return Boolean(this.options.upgradeBackupDir&&this.options.docker);}
+  get upgradeCheckpointConfigured(){return Boolean(this.options.upgradeBackupDir&&this.executor);}
 
   async checkpointUpgrade(id:string,operationId:string){
     const root=this.options.upgradeBackupDir;
@@ -414,7 +541,8 @@ export class PluginRuntimeController {
     mkdirSync(root,{recursive:true,mode:0o700});
     const stat=lstatSync(root);
     if(!stat.isDirectory()||(stat.mode&0o077)!==0)throw new Fault(503,'升级备份目录必须是仅所有者可访问的目录');
-    const task=this.options.docker instanceof PluginRunnerClient?this.options.docker.checkpoint(runnerFence(this.store.getPluginRuntime(id)),operationId,this.shutdown.signal):pluginDataBackup('backup',this.store,id,join(root,operationId),this.options.backupEnv??process.env,{operationId,signal:this.shutdown.signal});
+    if(!this.executor)throw new Fault(503,'未配置插件执行器');
+    const task=this.executor.checkpoint(this.store.getPluginRuntime(id),root,operationId,this.shutdown.signal);
     this.checkpoints.add(task);
     try{return await task;}catch{throw new Fault(503,'升级前冷备份失败，未切换插件版本');}
     finally{this.checkpoints.delete(task);}
@@ -437,6 +565,6 @@ export class PluginRuntimeController {
       throw new Fault(409, '请等待插件容器确认停止');
     }
     this.store.unregisterPlugin(id, record.owner, record.revision,expected);
-    this.observations.delete(id);
+    this.forget(id);
   }
 }

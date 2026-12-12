@@ -10,6 +10,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {request as unixRequest} from 'node:http';
 import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
 import {packOfflinePlugin} from '../packages/plugin-sdk/src/offline.mjs';
+import {pluginManagementTag} from '../packages/plugin-sdk/src/index.mjs';
 const token=randomBytes(32).toString('hex'),fixture=randomBytes(8).toString('hex'),id='fixture.offline';
 const dir=await mkdtemp('/tmp/mcp-offline-test-'),runnerDir=await mkdtemp('/tmp/mcp-offline-r-');
 const socket=join(runnerDir,'r.sock'),dbPath=join(dir,'control.sqlite'),staging=join(dir,'staging');
@@ -27,7 +28,8 @@ function launch(entry,env,pattern){
  return (async()=>{for(let i=0;i<150;i++){const match=pattern.exec(log);if(match)return match;if(child.exitCode!==null)break;await sleep(100);}throw Error('Fixture startup failed: '+log);})();
 }
 const admin=async(path,method='GET',body,status=200)=>{
- const r=await fetch(base+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+token,...(body===undefined?{}:{'content-type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(180000)});
+ const snapshot=method!=='GET'&&path.startsWith('plugins/'+id)?await admin('plugins/'+id):undefined;
+ const r=await fetch(base+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+token,...(snapshot&&{'If-Match':pluginManagementTag(snapshot)}),...(body===undefined?{}:{'content-type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(180000)});
  const data=await r.json();assert.equal(r.status,status,JSON.stringify(data));return data;
 };
 async function upload(path,credential=token){

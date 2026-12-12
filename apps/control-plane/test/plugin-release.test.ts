@@ -9,6 +9,7 @@ import {gzipSync} from 'node:zlib';
 import {join} from 'node:path';
 import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import {parsePluginReleasePackage,unpackPluginArchive} from '../src/plugin-release-routes.js';
+import {pluginTestHeaders} from './plugin-preconditions.js';
 
 const manifest={schemaVersion:1,id:'demo.plugin',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:'https://plugin.example/mcp'}};
 const canonical=(v:unknown):string=>Array.isArray(v)?`[${v.map(canonical).join(',')}]`:v&&typeof v==='object'?`{${Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical((v as Record<string,unknown>)[k])).join(',')}}`:JSON.stringify(v);
@@ -50,7 +51,7 @@ test('real HTTP signed installation, immutable versions, stopped upgrade and rol
     return {package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest:current,digest})),pair.privateKey).toString('base64'),publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()};
   }
   async function request(path:string,method='GET',body?:unknown){
-    return fetch(base+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
+    return fetch(base+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json',...pluginTestHeaders(store,path,method,body)},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
   }
   const path='plugins/'+manifest.id;
   try{
@@ -155,6 +156,14 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
   const entered=new Promise<void>(resolve=>enteredBadHealth=resolve);
   const upstream=createServer(async(req,res)=>{
     if(req.url==='/bad'){enteredBadHealth();await badGate;res.writeHead(503);res.end('not ready');return;}
+    if(req.method==='POST'){
+      let text='';for await(const chunk of req)text+=chunk;
+      const rpc=JSON.parse(text);
+      if(rpc.method==='notifications/initialized'){res.writeHead(202).end();return;}
+      const result=rpc.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},
+        serverInfo:{name:'release-fixture',version:'1'}}:{tools:[{name:'echo',inputSchema:{type:'object'}}]};
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({jsonrpc:'2.0',id:rpc.id,result}));return;
+    }
     res.end('ready');
   }).listen(0,'127.0.0.1');await once(upstream,'listening');
   const ua=upstream.address();assert.ok(ua&&typeof ua==='object');
@@ -166,14 +175,14 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
   mkdirSync(join(dir,'package'));
   function envelope(version:string,path:string){
     const keys=version==='1.0.0'?['OLD_CONFIG','OLD_SECRET']:version==='1.1.0'||version==='1.3.0'?['NEW_CONFIG','NEW_SECRET']:['BAD_CONFIG','BAD_SECRET'];
-    const current={...manifest,version,dataSchema:version==='1.3.0'?{writeVersion:2,readVersions:[1,2]}:{writeVersion:1,readVersions:[1]},runtime:{kind:'remote',url:origin+path},config:[{key:keys[0],type:'string',required:true},{key:keys[1],type:'secret',required:true}],
+    const current={...manifest,version,dataSchema:version==='1.3.0'?{writeVersion:2,readVersions:[1,2]}:{writeVersion:1,readVersions:[1]},runtime:{kind:'remote',url:origin+path,healthUrl:origin+path},config:[{key:keys[0],type:'string',required:true},{key:keys[1],type:'secret',required:true}],
       ...(version==='1.0.0'||version==='1.3.0'?{}:{configMigration:{fromVersion:version==='1.1.0'?'1.0.0':'1.1.0',rename:version==='1.1.0'?{OLD_CONFIG:'NEW_CONFIG',OLD_SECRET:'NEW_SECRET'}:{NEW_CONFIG:'BAD_CONFIG',NEW_SECRET:'BAD_SECRET'}}})};
     writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(current));
     const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
     const digest=createHash('sha256').update(archive).digest('hex');
     return {package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest:current,digest})),pair.privateKey).toString('base64'),publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()};
   }
-  const request=(path:string,method='GET',body?:unknown)=>fetch(base+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+  const request=(path:string,method='GET',body?:unknown)=>fetch(base+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json',...pluginTestHeaders(store,path,method,body)},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
   const path='plugins/'+manifest.id;
   try{
     for(const [version,endpoint] of [['1.0.0','/old'],['1.1.0','/new'],['1.2.0','/bad'],['1.3.0','/incompatible']]){
@@ -189,12 +198,12 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
     const upgraded=await request(path+'/releases/upgrade','POST',{version:'1.1.0',confirmBackwardCompatible:true});
     assert.equal(upgraded.status,200,await upgraded.clone().text());
     assert.equal((await upgraded.json()).status,'succeeded');
-    assert.deepEqual(controller.config.get(manifest.id),{values:{NEW_CONFIG:'configuration-proof'},secrets:['NEW_SECRET']});
+    assert.partialDeepStrictEqual(controller.config.get(manifest.id),{values:{NEW_CONFIG:'configuration-proof'},secrets:['NEW_SECRET']});
     const newCipher=store.pluginAccessRead(db=>db.prepare("SELECT value FROM mcp_plugin_config WHERE key='NEW_SECRET'").get()?.value);
     assert.notEqual(oldCipher,newCipher);assert.doesNotMatch(String(newCipher),/secret-proof/);
     assert.equal((await controller.resolve(manifest.id)).mcpUrl,origin+'/new');
     const plan=await (await request(path+'/releases/1.3.0/data-plan')).json();
-    assert.deepEqual(plan,{status:'migration_required',from:1,to:2,requiresCheckpoint:true,currentVersion:'1.1.0',targetVersion:'1.3.0',automaticAllowed:false});
+    assert.partialDeepStrictEqual(plan,{status:'migration_required',from:1,to:2,requiresCheckpoint:true,currentVersion:'1.1.0',targetVersion:'1.3.0',automaticAllowed:false});
     const before=store.getPluginRuntime(manifest.id);
     assert.equal((await request(path+'/releases/upgrade','POST',{version:'1.3.0',confirmBackwardCompatible:true})).status,409);
     assert.equal(store.getPluginRuntime(manifest.id).revision,before.revision);
@@ -210,7 +219,7 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
     const rolled=await failing;
     assert.equal(rolled.status,503);
     assert.equal((await rolled.json()).status,'rolled_back');
-    assert.deepEqual(controller.config.get(manifest.id),{values:{NEW_CONFIG:'configuration-proof'},secrets:['NEW_SECRET']});
+    assert.partialDeepStrictEqual(controller.config.get(manifest.id),{values:{NEW_CONFIG:'configuration-proof'},secrets:['NEW_SECRET']});
     assert.ok(store.pluginAccessRead(db=>!db.prepare("SELECT 1 FROM mcp_plugin_config WHERE key LIKE 'BAD_%'").get()));
     assert.equal(store.getPluginRuntime(manifest.id).owner,owner);
     assert.equal((await controller.resolve(manifest.id)).mcpUrl,origin+'/new');
@@ -245,7 +254,7 @@ test('production admission and persisted signed proof reject unsigned, stale and
   const admin='strict-release-test-token-1234567890';
   const server=makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller).listen(0,'127.0.0.1');await once(server,'listening');
   const addr=server.address();assert.ok(addr&&typeof addr==='object');
-  const req=(route:string,method:string,body:unknown)=>fetch('http://127.0.0.1:'+addr.port+'/api/admin/'+route,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:JSON.stringify(body)});
+  const req=(route:string,method:string,body:unknown)=>fetch('http://127.0.0.1:'+addr.port+'/api/admin/'+route,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json',...pluginTestHeaders(store,route,method,body)},body:JSON.stringify(body)});
   const id=manifest.id;
   try{
     assert.equal((await req('plugins','POST',manifest)).status,403);

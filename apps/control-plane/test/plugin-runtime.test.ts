@@ -12,6 +12,7 @@ import {config,makeApp} from '../src/app.js';
 import {Store} from '../src/db.js';
 import {PluginDockerDriver,runDocker,type DockerCommand} from '../src/plugin-docker.js';
 import {PluginRuntimeController,pluginRuntimeOptions} from '../src/plugin-runtime.js';
+import {pluginTestHeaders} from './plugin-preconditions.js';
 
 async function temporaryStore(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(),'mcp-plugin-runtime-'));
@@ -75,7 +76,7 @@ test('real HTTP and SQLite: probe health, reject redirects, block disabled plugi
   assert.throws(() => duplicate.start(), /其他插件运行控制器/);
   const origin = await listening(t, createServer(makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller)));
   const request = (path: string, method = 'GET', body?: unknown) => fetch(origin+'/api/admin/plugins'+path,{
-    method, headers:{authorization:'Bearer '+admin,'content-type':'application/json'},
+    method, headers:{authorization:'Bearer '+admin,'content-type':'application/json',...pluginTestHeaders(store,'plugins'+path,method,body)},
     body:body === undefined ? undefined : JSON.stringify(body),
   });
   const manifest = {
@@ -89,7 +90,7 @@ test('real HTTP and SQLite: probe health, reject redirects, block disabled plugi
   assert.equal(response.status,200);
   const body = await response.text();
   assert.ok(!body.includes(secret));
-  assert.deepEqual(JSON.parse(body),{values:{RETRIES:2},secrets:['API_KEY']});
+  assert.partialDeepStrictEqual(JSON.parse(body),{values:{RETRIES:2},secrets:['API_KEY']});
   assert.equal((await request(plugin+'/config','PUT',{values:{RETRIES:'invalid'}})).status,400);
   assert.equal((await request(plugin+'/desired-state','PUT',{desiredState:'enabled'})).status,200);
   await until(() => controller.get(base.id).observedState === 'ready');

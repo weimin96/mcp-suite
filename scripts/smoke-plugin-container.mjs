@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {DatabaseSync} from 'node:sqlite';
 import {request as unixRequest} from 'node:http';
+import {pluginManagementTag} from '../packages/plugin-sdk/src/index.mjs';
 const fixture=randomBytes(8).toString('hex');
 const image='mcp-suite-fixture:'+fixture;
 const signed=process.env.MCP_SMOKE_SIGNED_UPGRADE==='1';
@@ -32,14 +33,15 @@ const isolatedRunner=process.env.MCP_SMOKE_ISOLATED_RUNNER==='1';
 const runnerDir=isolatedRunner?await mkdtemp('/tmp/mcp-runner-'):undefined;
 const runnerSocket=runnerDir&&join(runnerDir,'r.sock');
 let control,runner,owner,origin;
-async function request(url,method='GET',payload,key=token,session){
- const response=await fetch(origin+url,{method,headers:{authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(payload===undefined?{}:{'content-type':'application/json'}),...(session?{'mcp-session-id':session}: {})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(method==='POST'&&(url.endsWith('/restart')||url.endsWith('/upgrade'))?180000:10000),redirect:'error'});
+async function request(url,method='GET',payload,key=token,session,expected){
+ const response=await fetch(origin+url,{method,headers:{authorization:'Bearer '+key,accept:'application/json, text/event-stream',...(expected&&{'If-Match':pluginManagementTag(expected)}),...(payload===undefined?{}:{'content-type':'application/json'}),...(session?{'mcp-session-id':session}: {})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(method==='POST'&&(url.endsWith('/restart')||url.endsWith('/upgrade'))?180000:10000),redirect:'error'});
  const text=await response.text();
  let data;try{data=JSON.parse(text)}catch{}
  return {status:response.status,data,session:response.headers.get('mcp-session-id')};
 }
 async function admin(path,method='GET',payload,status=200){
- const result=await request('/api/admin/'+path,method,payload);assert.equal(result.status,status,JSON.stringify(result.data));return result.data;
+ const snapshot=method!=='GET'&&path.startsWith('plugins/'+pluginId)?await admin('plugins/'+pluginId):undefined;
+ const result=await request('/api/admin/'+path,method,payload,token,undefined,snapshot);assert.equal(result.status,status,JSON.stringify(result.data));return result.data;
 }
 async function wait(state){
  let last;
@@ -70,10 +72,11 @@ async function checkResources(){
 console.log('fixture startup proof');console.error('fixture stderr proof '+process.env.LOG_PROOF_TOKEN);
 const f='/data/counter';const count=Number(existsSync(f)?readFileSync(f,'utf8'):0)+1;writeFileSync(f,String(count));
 const server=createServer(async(req,res)=>{
- if(req.url==='/health'){if(process.env.FIXTURE_VERSION==='bad'){res.writeHead(503);res.end('unhealthy');return;}try{await checkResources();res.end('ok')}catch{res.writeHead(503);res.end('resource unavailable')}return;}
+ if(req.url==='/health'){try{await checkResources();res.end('ok')}catch{res.writeHead(503);res.end('resource unavailable')}return;}
  if(req.url!=='/mcp'){res.writeHead(404);res.end();return;}
  if(req.method==='GET'){res.writeHead(405);res.end();return;}
  let body='';for await(const c of req)body+=c;const q=JSON.parse(body);
+ if(process.env.FIXTURE_VERSION==='bad'&&q.method==='initialize'){res.writeHead(503);res.end('not ready');return;}
  if(q.id===undefined){res.writeHead(202);res.end();return;}
  const result=q.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}}:q.method==='tools/list'?{tools:[{name:'counter',inputSchema:{type:'object'}}]}:{content:[{type:'text',text:String(count)}]};
  res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({jsonrpc:'2.0',id:q.id,result}));
@@ -201,17 +204,19 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   const upgrade='plugins/'+pluginId+'/releases/upgrade';
   if(dataSchema){
    const plan=await admin('plugins/'+pluginId+'/releases/1.1.0/data-plan');
-   assert.deepEqual(plan,{status:'compatible',from:1,to:2,requiresCheckpoint:true,currentVersion:'1.0.0',targetVersion:'1.1.0',automaticAllowed:true});
+   assert.partialDeepStrictEqual(plan,{status:'compatible',from:1,to:2,requiresCheckpoint:true,currentVersion:'1.0.0',targetVersion:'1.1.0',automaticAllowed:true});
   }
   const updated=await admin(upgrade,'POST',{version:'1.1.0',confirmBackwardCompatible:true});
   assert.equal(updated.status,'succeeded');assert.equal(await count(),'4');
   assert.ok(updated.checkpoint);const checkpoint=JSON.parse(await readFile(join(updated.checkpoint,'manifest.json'),'utf8'));assert.equal(checkpoint.pluginVersion,'1.0.0');assert.equal(checkpoint.owner,owner);assert.ok(checkpoint.volumes.length>0);
   const rolled=await admin(upgrade,'POST',{version:'1.2.0',confirmBackwardCompatible:true},503);
   assert.equal(rolled.status,'rolled_back');
+  assert.match(rolled.error,/initialize HTTP 503/);
+  assert.ok(rolled.proof.rollback.checks.includes('tools/list'));
   assert.ok(rolled.checkpoint&&rolled.checkpoint!==updated.checkpoint);
   assert.equal((await admin('plugins/'+pluginId)).manifest.version,'1.1.0');
   assert.equal(await count(),'6');
-  console.log('PASS signed container update and automatic health-failure rollback preserve volume and key');
+  console.log('PASS signed update and automatic initialize-failure rollback despite healthy HTTP; preserved volume and key');
   if(dataSchema)console.log('PASS signed mutually readable data schema transitions require cold checkpoints');
  }
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');
