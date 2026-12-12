@@ -25,7 +25,7 @@ test('application gateway uses independent virtual hosts, single-use tickets, re
   if(req.url==='/redirect'){res.writeHead(302,{Location:'/start'});res.end();return;}
   if(req.url==='/external'){res.writeHead(302,{Location:'https://external.invalid/'});res.end();return;}
   const chunks=[];for await(const chunk of req)chunks.push(chunk);
-  res.setHeader('content-type','application/json');res.end(JSON.stringify({path:req.url,body:Buffer.concat(chunks).toString(),cookie:req.headers.cookie,authorization:req.headers.authorization,origin:req.headers.origin}));
+  res.setHeader('etag','"7"');res.setHeader('content-type','application/json');res.end(JSON.stringify({path:req.url,body:Buffer.concat(chunks).toString(),cookie:req.headers.cookie,authorization:req.headers.authorization,origin:req.headers.origin,ifMatch:req.headers['if-match']}));
  });
  const peers=new Set<Duplex>();
  upstream.on('upgrade',(req,socket)=>{
@@ -72,9 +72,10 @@ test('application gateway uses independent virtual hosts, single-use tickets, re
   const page=await get('/start',a.host,session);
   assert.equal(page.status,200);assert.match(await page.text(),/Application fixture/);
   assert.doesNotMatch(page.headers.get('set-cookie')!,/Domain=/i);
-  const api=await get('/api/echo?x=1',a.host,session+'; appCookie=fixture',{method:'POST',headers:{origin:a.origin,'content-type':'text/plain'},body:'proof'});
+  const api=await get('/api/echo?x=1',a.host,session+'; appCookie=fixture',{method:'POST',headers:{origin:a.origin,'content-type':'text/plain','if-match':'"6"'},body:'proof'});
   assert.equal(api.status,200,await api.clone().text());
-  assert.deepEqual(await api.json(),{path:'/api/echo?x=1',body:'proof',cookie:'appCookie=fixture',origin:'http://127.0.0.1:'+up.port});
+  assert.equal(api.headers.get('etag'),'"7"');
+  assert.deepEqual(await api.json(),{path:'/api/echo?x=1',body:'proof',cookie:'appCookie=fixture',origin:'http://127.0.0.1:'+up.port,ifMatch:'"6"'});
   assert.equal((await get('/api/echo',a.host,session,{method:'POST',headers:{origin:b.origin},body:'deny'})).status,403);
   assert.equal((await get('/api/echo',a.host,session,{headers:{authorization:'Bearer '+token}})).status,403);
   assert.equal((await get('/redirect',a.host,session)).headers.get('location'),a.origin+'/start');

@@ -34,7 +34,7 @@ const requestPath=(raw:string|undefined,origin:URL)=>{
   if(url.origin!==origin.origin||url.pathname.startsWith('/__suite__/'))throw new Fault(404,'应用路径不可用');
   return url;
 };
-const allowedRequest=['accept','accept-language','content-type','content-length','range','if-none-match','if-modified-since','if-range','authorization','x-cesium-session-id','sec-websocket-key','sec-websocket-version','sec-websocket-protocol','sec-websocket-extensions'] as const;
+const allowedRequest=['accept','accept-language','content-type','content-length','range','if-match','if-none-match','if-modified-since','if-range','authorization','x-cesium-session-id','sec-websocket-key','sec-websocket-version','sec-websocket-protocol','sec-websocket-extensions'] as const;
 const allowedResponse=['content-type','content-length','content-encoding','content-disposition','content-range','accept-ranges','etag','last-modified','vary','content-security-policy','cross-origin-resource-policy','cross-origin-opener-policy','cross-origin-embedder-policy'] as const;
 const frameHeaders={'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'};
 const cleanError=(error:unknown)=>error instanceof Fault?error:new Fault(502,'应用网关请求失败');
