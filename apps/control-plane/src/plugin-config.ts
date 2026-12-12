@@ -7,6 +7,7 @@ import {
 import type {DatabaseSync} from 'node:sqlite';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
+import {assertPluginEdit,type PluginPrecondition} from './plugin-preconditions.js';
 import {nextPluginUpdate,PluginRepository} from './plugins.js';
 
 export function pluginMasterKey(env: NodeJS.ProcessEnv) {
@@ -74,7 +75,8 @@ export class PluginConfig {
 
   private view(db: DatabaseSync, id: string) {
     const stored = rows(db, id);
-    const fields = new PluginRepository(db).get(id).manifest.config ?? [];
+    const {manifest,owner,configRevision} = new PluginRepository(db).get(id);
+    const fields = manifest.config ?? [];
     const values: Record<string, PluginConfigValue> = {};
     const secrets: string[] = [];
     for (const field of fields) {
@@ -86,27 +88,31 @@ export class PluginConfig {
         if (value !== undefined) values[field.key] = value;
       }
     }
-    return {values, secrets};
+    return {owner,configRevision,values,secrets};
   }
 
   get(id: string) {
     return this.store.pluginAccessRead(db => this.view(db, id));
   }
 
-  update(id: string, body: unknown) {
+  update(id: string, body: unknown, expected?:PluginPrecondition) {
     const patch = configPatch(body);
     return this.store.pluginAccessWrite(db => {
+      if(expected)assertPluginEdit(db,id,expected);
       const {registration: {manifest, updatedAt}, owner} = new PluginRepository(db).runtime(id);
       const fields = new Map(manifest.config?.map(field => [field.key, field]));
       const stored = rows(db, id);
-      let changed = false;
+      let changed = false, upstreamChanged=false;
       for (const [key, value] of Object.entries(patch)) {
         const field = fields.get(key);
         if (!field) throw new Fault(400, '提交包含未声明的配置键');
         const previous = stored.get(key);
         if (value === null) {
           if (field.required) throw new Fault(400, '必填配置不可清除');
-          changed = db.prepare('DELETE FROM mcp_plugin_config WHERE plugin_id=? AND key=?').run(id,key).changes !== 0 || changed;
+          if(db.prepare('DELETE FROM mcp_plugin_config WHERE plugin_id=? AND key=?').run(id,key).changes !== 0){
+            changed=true;
+            upstreamChanged ||= key===PLUGIN_UPSTREAM_TOKEN_KEY;
+          }
           continue;
         }
         if (!isPluginConfigValue(field, value)) throw new Fault(400, '配置值不符合声明');
@@ -118,9 +124,13 @@ export class PluginConfig {
           ON CONFLICT(plugin_id,key) DO UPDATE SET value=excluded.value,is_secret=excluded.is_secret
         `).run(id, key, encoded, Number(secret));
         changed = true;
+        upstreamChanged ||= key===PLUGIN_UPSTREAM_TOKEN_KEY;
       }
-      if (changed && (manifest.runtime.kind === 'container' || Object.hasOwn(patch, PLUGIN_UPSTREAM_TOKEN_KEY))) {
-        db.prepare('UPDATE mcp_plugins SET runtime_revision=runtime_revision+1,updated_at=? WHERE id=?')
+      if (changed) {
+        // Remote business fields invalidate editors without recycling sessions.
+        // Runtime mutations already advance the management revision by trigger.
+        const column = manifest.runtime.kind==='container'||upstreamChanged?'runtime_revision':'config_revision';
+        db.prepare('UPDATE mcp_plugins SET '+column+'='+column+'+1,updated_at=? WHERE id=?')
           .run(nextPluginUpdate(updatedAt), id);
       }
       return this.view(db, id);
@@ -160,8 +170,9 @@ export class PluginConfig {
     return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'');
   }
 
-  rotateManaged(id:string,kind:ResourceKind,owner:string,revision:number){
+  rotateManaged(id:string,kind:ResourceKind,owner:string,revision:number,expected?:PluginPrecondition){
     return this.store.pluginAccessWrite(db=>{
+      if(expected)assertPluginEdit(db,id,expected);
       const record=new PluginRepository(db).runtime(id);
       if(record.owner!==owner||record.revision!==revision||record.registration.desiredState!=='disabled'||record.containerDaemon)throw new Fault(409,'插件运行状态已变更');
       if(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id))throw new Fault(409,'插件正在升级');

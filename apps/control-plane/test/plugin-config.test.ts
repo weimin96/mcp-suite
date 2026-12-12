@@ -59,13 +59,14 @@ test('configuration is transactional, frozen writes are rejected, and secrets re
   assert.deepEqual(pluginMasterKey({MCP_CONTROL_PLUGIN_MASTER_KEY:masterKey.toString('hex')}), masterKey);
   assert.throws(() => pluginMasterKey({MCP_CONTROL_PLUGIN_MASTER_KEY:'invalid'}), /MCP_CONTROL_PLUGIN_MASTER_KEY/);
   const config = new PluginConfig(store,masterKey);
-  assert.deepEqual(config.get(manifest.id), {values:{RETRIES:2},secrets:[]});
+  const {owner}=store.getPlugin(manifest.id);
+  assert.deepEqual(config.get(manifest.id), {owner,configRevision:1,values:{RETRIES:2},secrets:[]});
   assert.throws(() => config.runtime(manifest.id), /必填/);
   assert.throws(() => new PluginConfig(store).update(manifest.id,{values:{PASSWORD:secret}}), /主密钥|MASTER_KEY/);
   assert.throws(() => config.update(manifest.id,{values:{FEATURE:true,RETRIES:0}}), /声明/);
-  assert.deepEqual(config.get(manifest.id), {values:{RETRIES:2},secrets:[]});
+  assert.deepEqual(config.get(manifest.id), {owner,configRevision:1,values:{RETRIES:2},secrets:[]});
   assert.deepEqual(config.update(manifest.id,{values:{PASSWORD:secret,RETRIES:3,FEATURE:false}}),
-    {values:{RETRIES:3,FEATURE:false},secrets:['PASSWORD']});
+    {owner,configRevision:2,values:{RETRIES:3,FEATURE:false},secrets:['PASSWORD']});
   assert.equal(config.runtime(manifest.id).env.PASSWORD,secret);
   const revision = store.getPluginRuntime(manifest.id).revision;
   config.update(manifest.id,{values:{RETRIES:3}});
@@ -74,13 +75,13 @@ test('configuration is transactional, frozen writes are rejected, and secrets re
   assert.throws(() => config.update(manifest.id,{values:{PASSWORD:'fake\nADDED=value'}}), /声明/);
   assert.throws(() => config.update(manifest.id,JSON.parse('{"values":{"__proto__":{"leaked":true}}}')), /配置键/);
   config.update(manifest.id,{values:{FEATURE:null,RETRIES:null}});
-  assert.deepEqual(config.get(manifest.id), {values:{RETRIES:2},secrets:['PASSWORD']});
+  assert.deepEqual(config.get(manifest.id), {owner,configRevision:3,values:{RETRIES:2},secrets:['PASSWORD']});
   await store.freezeAndExport();
   assert.throws(() => config.update(manifest.id,{values:{FEATURE:true}}), /冻结/);
   await snapshot(path,join(dir,'backup.sqlite'));
   assert.equal((await readFile(join(dir,'backup.sqlite'))).includes(secret),false);
   await restored.init();
-  assert.deepEqual(new PluginConfig(restored).get(manifest.id), {values:{RETRIES:2},secrets:['PASSWORD']});
+  assert.deepEqual(new PluginConfig(restored).get(manifest.id), {owner,configRevision:3,values:{RETRIES:2},secrets:['PASSWORD']});
   assert.equal(new PluginConfig(restored,masterKey).runtime(manifest.id).env.PASSWORD,secret);
   assert.throws(() => new PluginConfig(restored,randomBytes(32)).runtime(manifest.id), /无法解密/);
 });
@@ -126,4 +127,34 @@ test('readiness is a bounded MCP contract or an explicit plugin-local read-only 
     assert.throws(()=>validatePluginManifest({...input,readiness:candidate}),/readiness/);
   }
   assert.throws(()=>validatePluginManifest({...input,config:[{key:'MCP_WORKLOAD_IDENTITY',type:'secret'}]}),/config/);
+});
+
+test('SQLite write fences protect concurrent administrators, including unchanged runtime generations',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'mcp-config-fence-'));
+  const db=join(dir,'control.sqlite'),left=new Store(db),right=new Store(db);
+  t.after(async()=>{await left.close();await right.close();await rm(dir,{recursive:true,force:true});});
+  await left.init();await right.init();
+  const id='sample.remote',remote=validatePluginManifest({...input,id,runtime:{kind:'remote',url:'http://localhost:65000/mcp'}});
+  left.registerPlugin(remote);
+  const first=new PluginConfig(left),second=new PluginConfig(right);
+  const original=first.get(id),other=second.get(id);
+  assert.deepEqual(original,other);
+  const modified=first.update(id,{values:{RETRIES:3}},original);
+  assert.equal(modified.configRevision,2);
+  assert.equal(left.getPluginRuntime(id).revision,0);
+  assert.throws(()=>second.update(id,{values:{RETRIES:1}},other),{status:412});
+  assert.throws(()=>right.setPluginDesiredState(id,'enabled',other),{status:412});
+  assert.deepEqual(second.update(id,{values:{RETRIES:3}},modified),modified);
+  const running=left.setPluginDesiredState(id,'enabled',modified);
+  assert.equal(running.configRevision,3);
+  assert.throws(()=>right.restartPlugin(id,modified),{status:412});
+  const stopped=right.setPluginDesiredState(id,'disabled',running);
+  assert.throws(()=>left.unregisterPlugin(id,undefined,undefined,running),{status:412});
+  left.unregisterPlugin(id,undefined,undefined,stopped);
+  const replacement=right.registerPlugin({...remote,version:'1.0.1'});
+  assert.equal(replacement.configRevision,original.configRevision);
+  assert.notEqual(replacement.owner,original.owner);
+  assert.throws(()=>first.update(id,{values:{RETRIES:1}},original),{status:412});
+  assert.throws(()=>first.rotateManaged(id,'postgres',replacement.owner,0,original),{status:412});
+  assert.deepEqual(second.get(id).values,{RETRIES:2});
 });

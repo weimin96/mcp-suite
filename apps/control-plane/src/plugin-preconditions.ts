@@ -29,3 +29,12 @@ export function assertPluginPrecondition(db:DatabaseSync,id:string,expected:Plug
     throw new Fault(412,'插件已被修改或重新登记，请重新加载后再提交');
   }
 }
+
+/** Ordinary admin edits must not race an upgrade that acquired the plugin
+ * after route-level validation (especially around asynchronous Docker I/O). */
+export function assertPluginEdit(db:DatabaseSync,id:string,expected:PluginPrecondition) {
+  assertPluginPrecondition(db,id,expected);
+  if(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id)){
+    throw new Fault(409,'插件正在升级');
+  }
+}
