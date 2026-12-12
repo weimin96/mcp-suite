@@ -32,6 +32,11 @@ function runtimeRecord(row:Record<string, SQLOutputValue>) {
   };
 }
 
+type PluginEdit=
+  | {kind:'intent_changed';desiredState:PluginDesiredState}
+  | {kind:'config_changed';upstreamChanged:boolean}
+  | {kind:'resource_bound'|'resource_rotated'|'restart_requested'};
+
 export class PluginRepository {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -76,22 +81,44 @@ export class PluginRepository {
     return registration(result);
   }
 
+  /** Single generation policy for ordinary management operations. The
+   * snapshot is read and advanced in the caller's write transaction; release
+   * changes and recovery additionally have their own operation fences. */
+  applyEdit(current:PluginRegistration,change:PluginEdit) {
+    const desired=change.kind==='intent_changed'?change.desiredState:current.desiredState;
+    const rotate=change.kind!=='config_changed'||change.upstreamChanged||current.manifest.runtime.kind==='container';
+    if(change.kind==='restart_requested'){
+      if(current.desiredState!=='enabled')throw new Fault(409,'请先启用插件');
+      if(current.manifest.runtime.kind!=='container')throw new Fault(409,'远程插件进程由部署方管理');
+    }
+    if((change.kind==='resource_bound'||change.kind==='resource_rotated')&&current.desiredState!=='disabled'){
+      throw new Fault(409,'资源修改需要先停用插件');
+    }
+    // A runtime change advances config_revision via the v19 DB trigger.
+    // Editing a remote, non-runtime value advances just the editor snapshot.
+    const updated=this.db.prepare(`UPDATE mcp_plugins
+      SET desired_state=?, updated_at=?, runtime_revision=runtime_revision+?, config_revision=config_revision+?
+      WHERE id=? AND runtime_owner=? AND config_revision=? RETURNING runtime_revision`)
+      .get(desired,nextPluginUpdate(current.updatedAt),Number(rotate),Number(!rotate),
+        current.manifest.id,current.owner,current.configRevision);
+    if(!updated)throw new Fault(412,'插件已被修改或重新登记，请重新加载后再提交');
+    if(change.kind!=='intent_changed'){
+      this.db.prepare('INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,runtime_revision,event) VALUES(?,?,?,?)')
+        .run(current.manifest.id,current.owner,updated.runtime_revision,change.kind);
+    }
+  }
+
   setDesiredState(id: string, desiredState: PluginDesiredState, expected?:PluginPrecondition) {
     if(expected)assertPluginEdit(this.db,id,expected);
     const current = this.get(id);
     if (current.desiredState === desiredState) return current;
-    const updatedAt = nextPluginUpdate(current.updatedAt);
-    this.db.prepare('UPDATE mcp_plugins SET desired_state=?,updated_at=?,runtime_revision=runtime_revision+1 WHERE id=?').run(desiredState, updatedAt, id);
+    this.applyEdit(current,{kind:'intent_changed',desiredState});
     return this.get(id);
   }
 
   restart(id: string, expected?:PluginPrecondition) {
     if(expected)assertPluginEdit(this.db,id,expected);
-    const {manifest, desiredState, updatedAt} = this.get(id);
-    if (desiredState !== 'enabled') throw new Fault(409, '请先启用插件');
-    if (manifest.runtime.kind !== 'container') throw new Fault(409, '远程插件进程由部署方管理');
-    this.db.prepare('UPDATE mcp_plugins SET runtime_revision=runtime_revision+1, updated_at=? WHERE id=?')
-      .run(nextPluginUpdate(updatedAt), id);
+    this.applyEdit(this.get(id),{kind:'restart_requested'});
     return this.runtime(id);
   }
 

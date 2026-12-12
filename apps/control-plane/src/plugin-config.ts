@@ -1,5 +1,6 @@
-import {resourceAddress,resourceConnection,type ResourceKind} from './plugin-resource-address.js';
-import {createCipheriv,createDecipheriv,randomBytes,randomUUID} from 'node:crypto';
+import {PluginResourceRepository} from './resources/plugin-resource-repository.js';
+import {resourceConnection,type ResourceKind} from './plugin-resource-address.js';
+import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
 import {
   isPluginConfigValue, PLUGIN_UPSTREAM_TOKEN_KEY,
   type PluginConfigField, type PluginConfigValue,
@@ -9,7 +10,7 @@ import type {Store} from './db.js';
 import {Fault} from './model.js';
 import {redactCallCredentials,WorkloadIdentities} from './identity/workload.js';
 import {assertPluginEdit,type PluginPrecondition} from './plugin-preconditions.js';
-import {nextPluginUpdate,PluginRepository} from './plugins.js';
+import {PluginRepository} from './plugins.js';
 
 export function pluginMasterKey(env: NodeJS.ProcessEnv) {
   const value = env.MCP_CONTROL_PLUGIN_MASTER_KEY;
@@ -44,8 +45,10 @@ function storedValue(field: PluginConfigField, value: string) {
 
 export class PluginConfig {
   readonly workload:WorkloadIdentities;
+  readonly resources:PluginResourceRepository;
   constructor(private readonly store: Store, private readonly key?: Buffer) {
     this.workload=new WorkloadIdentities(key);
+    this.resources=new PluginResourceRepository(store,this);
   }
 
   private masterKey() {
@@ -103,7 +106,9 @@ export class PluginConfig {
     const patch = configPatch(body);
     return this.store.pluginAccessWrite(db => {
       if(expected)assertPluginEdit(db,id,expected);
-      const {registration: {manifest, updatedAt}, owner} = new PluginRepository(db).runtime(id);
+      const plugins=new PluginRepository(db);
+      const {registration,owner}=plugins.runtime(id);
+      const {manifest}=registration;
       const fields = new Map(manifest.config?.map(field => [field.key, field]));
       const stored = rows(db, id);
       let changed = false, upstreamChanged=false;
@@ -134,13 +139,7 @@ export class PluginConfig {
         changed = true;
         upstreamChanged ||= key===PLUGIN_UPSTREAM_TOKEN_KEY;
       }
-      if (changed) {
-        // Remote business fields invalidate editors without recycling sessions.
-        // Runtime mutations already advance the management revision by trigger.
-        const column = manifest.runtime.kind==='container'||upstreamChanged?'runtime_revision':'config_revision';
-        db.prepare('UPDATE mcp_plugins SET '+column+'='+column+'+1,updated_at=? WHERE id=?')
-          .run(nextPluginUpdate(updatedAt), id);
-      }
+      if(changed)plugins.applyEdit(registration,{kind:'config_changed',upstreamChanged});
       return this.view(db, id);
     });
   }
@@ -167,7 +166,7 @@ export class PluginConfig {
       const {owner}=new PluginRepository(db).runtime(id);
       const values:string[]=[];
       for(const [key,row] of rows(db,id))if(row.secret)values.push(this.open(owner,key,row.value));
-      for(const row of db.prepare('SELECT kind,secret FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner))values.push(this.openResource(owner,String(row.kind),String(row.secret)));
+      for(const row of this.resources.runtimeRows(db,owner))values.push(this.openResource(owner,String(row.kind),String(row.secret)));
       return values;
     });
     // Redact exact known secrets and URL-encoded forms. Arbitrary application
@@ -179,56 +178,13 @@ export class PluginConfig {
   }
 
   rotateManaged(id:string,kind:ResourceKind,owner:string,revision:number,expected?:PluginPrecondition){
-    return this.store.pluginAccessWrite(db=>{
-      if(expected)assertPluginEdit(db,id,expected);
-      const record=new PluginRepository(db).runtime(id);
-      if(record.owner!==owner||record.revision!==revision||record.registration.desiredState!=='disabled'||record.containerDaemon)throw new Fault(409,'插件运行状态已变更');
-      if(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id))throw new Fault(409,'插件正在升级');
-      const row=db.prepare("SELECT resource_id FROM mcp_plugin_resources WHERE runtime_owner=? AND kind=? AND mode='managed'").get(owner,kind);
-      if(!row)throw new Fault(404,'托管资源不存在');
-      const secret=this.sealResource(owner,kind,randomBytes(32).toString('hex'));
-      db.prepare("UPDATE mcp_plugin_resources SET secret=? WHERE runtime_owner=? AND kind=?").run(secret,owner,kind);
-      db.prepare('UPDATE mcp_plugins SET runtime_revision=runtime_revision+1,updated_at=? WHERE id=?').run(nextPluginUpdate(record.registration.updatedAt),id);
-      return {kind,resourceId:row.resource_id,applyOnNextEnable:true};
-    });
+    return this.resources.rotateManaged(id,kind,owner,revision,expected);
   }
 
-  hasManaged(owner:string){
-    return this.store.pluginAccessRead(db=>Boolean(db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed' LIMIT 1").get(owner)));
-  }
+  hasManaged(owner:string){return this.resources.hasManaged(owner);}
 
-  managed(id:string,daemon:string,create:boolean,readSecrets=true) {
-    const read=(db:DatabaseSync)=>{
-      const {owner,registration:{manifest}}=new PluginRepository(db).runtime(id);
-      const records=db.prepare("SELECT kind,secret,daemon FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed'").all(owner);
-      return records.map(record=>{
-        if(record.daemon!==daemon)throw new Fault(503,'托管资源属于其他 Docker 守护进程');
-        const kind=record.kind as ResourceKind;
-        return {kind,password:readSecrets?this.openResource(owner,kind,String(record.secret)):''};
-      });
-    };
-    const missing=this.store.pluginAccessRead(db=>{
-      const {owner,registration:{manifest}}=new PluginRepository(db).runtime(id);
-      const bound=db.prepare('SELECT kind FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner);
-      return (manifest.resources?.services??[]).some(kind=>!bound.some(row=>row.kind===kind));
-    });
-    if(create&&missing){
-      return this.store.pluginAccessWrite(db=>{
-        const {owner,registration:{manifest,desiredState}}=new PluginRepository(db).runtime(id);
-        if(desiredState!=='enabled'||manifest.runtime.kind!=='container')throw new Fault(409,'插件运行期望已变更');
-        for(const kind of manifest.resources?.services??[]){
-          if(db.prepare('SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND kind=?').get(owner,kind))continue;
-          const host='mcp-resource-'+owner+'-'+kind;
-          const raw=kind==='postgres'?'postgresql://plugin@'+host+':5432/plugin':'redis://plugin@'+host+':6379/0';
-          const {address,identity}=resourceAddress(kind,raw);
-          const password=randomBytes(32).toString('hex');
-          db.prepare("INSERT INTO mcp_plugin_resources(plugin_id,runtime_owner,kind,resource_id,endpoint,account_identity,secret,created_at,mode,daemon) VALUES(?,?,?,?,?,?,?,?,'managed',?)")
-            .run(id,owner,kind,randomUUID(),address,identity,this.sealResource(owner,kind,password),new Date().toISOString(),daemon);
-        }
-        return read(db);
-      });
-    }
-    return this.store.pluginAccessRead(read);
+  managed(id:string,daemon:string,create:boolean,readSecrets=true){
+    return this.resources.managed(id,daemon,create,readSecrets);
   }
 
   runtime(id: string) {
@@ -253,7 +209,7 @@ export class PluginConfig {
           env[field.key] = String(value);
         }
       }
-      const resources = db.prepare('SELECT r.kind,r.endpoint,r.secret,p.namespace FROM mcp_plugin_resources r LEFT JOIN mcp_plugin_resource_pool p ON p.slot_id=r.resource_id AND p.assigned_owner=r.runtime_owner WHERE r.runtime_owner=?').all(owner);
+      const resources=this.resources.runtimeRows(db,owner);
       const declared = manifest.resources;
       for (const required of declared?.services ?? []) {
         if (!resources.some(resource => resource.kind === required)) throw new Fault(503, '插件缺少已绑定的 ' + required + ' 资源');
