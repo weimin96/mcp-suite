@@ -26,6 +26,7 @@ export const CONTROL_MIGRATIONS = [
   '018-plugin-key-space.sql',
   '019-plugin-management.sql',
   '020-plugin-upgrade-proof.sql',
+  '021-workspace.sql',
 ] as const;
 
 export const CONTROL_SCHEMA_VERSION = CONTROL_MIGRATIONS.length;
