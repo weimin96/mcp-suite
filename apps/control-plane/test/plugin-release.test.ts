@@ -160,9 +160,9 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
   process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')]);
   mkdirSync(join(dir,'package'));
   function envelope(version:string,path:string){
-    const keys=version==='1.0.0'?['OLD_CONFIG','OLD_SECRET']:version==='1.1.0'?['NEW_CONFIG','NEW_SECRET']:['BAD_CONFIG','BAD_SECRET'];
-    const current={...manifest,version,runtime:{kind:'remote',url:origin+path},config:[{key:keys[0],type:'string',required:true},{key:keys[1],type:'secret',required:true}],
-      ...(version==='1.0.0'?{}:{configMigration:{fromVersion:version==='1.1.0'?'1.0.0':'1.1.0',rename:version==='1.1.0'?{OLD_CONFIG:'NEW_CONFIG',OLD_SECRET:'NEW_SECRET'}:{NEW_CONFIG:'BAD_CONFIG',NEW_SECRET:'BAD_SECRET'}}})};
+    const keys=version==='1.0.0'?['OLD_CONFIG','OLD_SECRET']:version==='1.1.0'||version==='1.3.0'?['NEW_CONFIG','NEW_SECRET']:['BAD_CONFIG','BAD_SECRET'];
+    const current={...manifest,version,dataSchema:version==='1.3.0'?{writeVersion:2,readVersions:[1,2]}:{writeVersion:1,readVersions:[1]},runtime:{kind:'remote',url:origin+path},config:[{key:keys[0],type:'string',required:true},{key:keys[1],type:'secret',required:true}],
+      ...(version==='1.0.0'||version==='1.3.0'?{}:{configMigration:{fromVersion:version==='1.1.0'?'1.0.0':'1.1.0',rename:version==='1.1.0'?{OLD_CONFIG:'NEW_CONFIG',OLD_SECRET:'NEW_SECRET'}:{NEW_CONFIG:'BAD_CONFIG',NEW_SECRET:'BAD_SECRET'}}})};
     writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(current));
     const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
     const digest=createHash('sha256').update(archive).digest('hex');
@@ -171,7 +171,7 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
   const request=(path:string,method='GET',body?:unknown)=>fetch(base+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
   const path='plugins/'+manifest.id;
   try{
-    for(const [version,endpoint] of [['1.0.0','/old'],['1.1.0','/new'],['1.2.0','/bad']]){
+    for(const [version,endpoint] of [['1.0.0','/old'],['1.1.0','/new'],['1.2.0','/bad'],['1.3.0','/incompatible']]){
       assert.equal((await request('plugin-packages','POST',{package:envelope(version,endpoint)})).status,201);
     }
     assert.equal((await request(path+'/config','PUT',{values:{OLD_CONFIG:'configuration-proof',OLD_SECRET:'secret-proof'}})).status,200);
@@ -188,6 +188,12 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
     const newCipher=store.pluginAccessRead(db=>db.prepare("SELECT value FROM mcp_plugin_config WHERE key='NEW_SECRET'").get()?.value);
     assert.notEqual(oldCipher,newCipher);assert.doesNotMatch(String(newCipher),/secret-proof/);
     assert.equal((await controller.resolve(manifest.id)).mcpUrl,origin+'/new');
+    const plan=await (await request(path+'/releases/1.3.0/data-plan')).json();
+    assert.deepEqual(plan,{status:'migration_required',from:1,to:2,requiresCheckpoint:true,currentVersion:'1.1.0',targetVersion:'1.3.0',automaticAllowed:false});
+    const before=store.getPluginRuntime(manifest.id);
+    assert.equal((await request(path+'/releases/upgrade','POST',{version:'1.3.0',confirmBackwardCompatible:true})).status,409);
+    assert.equal(store.getPluginRuntime(manifest.id).revision,before.revision);
+    assert.equal(controller.get(manifest.id).observedState,'ready');
     const failing=request(path+'/releases/upgrade','POST',{version:'1.2.0',confirmBackwardCompatible:true});
     await Promise.race([entered,sleep(4000).then(()=>{throw Error('upgrade did not probe target');})]);
     assert.equal((await (await request(path+'/releases/upgrade')).json()).status,'running');

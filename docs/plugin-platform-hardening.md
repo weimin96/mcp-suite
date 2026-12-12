@@ -199,3 +199,56 @@ Compose 安装与宿主机权限部署仍需专项验收。共享账户回收、
   不提供任务持久化、重启续接、跨会话查询、自动取消或任务状态通知。
   真实 HTTP fixture 覆盖相同上游任务 ID 的隔离、调用与结果映射、拒绝跨会话读取、
   进度 token 过滤与模板参数校验；不是第三方生产任务服务兼容性验收。
+
+## P1 短期调用租约、数据版本合同与归档凭证（schema 16）
+
+### 运行代际登记凭据
+
+跨插件授权接口 `POST /api/admin/plugin-call-grants` 新增可选 mode：
+`direct`（默认，兼容原有调用密钥）或 `lease`。lease 必须明确 tools，源插件
+已启用，管理员取得一次性展示的 mcpenroll_ 登记凭据。登记凭据本身不接受 MCP
+调用，绑定源登记 owner/revision；旧代际凭据失效后须重新登记，不自动延续权限。
+
+服务端调用 `POST /api/plugin-call-leases`，以登记凭据作为 Authorization Bearer，
+请求 JSON `{"ttlSeconds":60}`。可签发 30–300 秒的 mcpcall_ 租约，不能超过
+父授权期限。使用返回的 key 调用原有明确目标 MCP 路径。租约继承工具范围，
+绑定源及目标 owner/revision，并要求两者可用；停用、升级、注销、撤销和代际变化
+后拒绝使用。目标重新启用后可重新兑换；源代际变化必须由管理员重新登记。
+每登记凭据最多 8 个同时有效的租约，全局最多 4096 个。到期及失效租约在兑换时
+清理；仅保存散列，响应不缓存。旧 direct 密钥保留原行为。登记凭据仍是需要安全
+分发的 Bearer 密钥，不是容器证明、mTLS 或 SPIFFE 身份，尚无自动注入和更新机制。
+
+### 数据结构升级门禁
+
+可选签名清单字段：
+
+```json
+{"dataSchema":{"writeVersion":2,"readVersions":[1,2]}}
+```
+
+writeVersion 和 readVersions 使用正整数，读取集合必须包含自身写入版本。
+`GET /api/admin/plugins/:id/releases/:version/data-plan` 返回数据合同评估。
+新旧版本都没有合同则保留旧升级兼容行为；一方缺失合同或双方不能读取对方
+写入版本时拒绝普通切换与自动升级。双方互相兼容但写入版本不同，必须通过
+托管容器自动升级流程，并在切换前建立真实冷备份恢复点。远程、外部/共享资源
+及无可用备份配置的场景拒绝此类自动升级。切换及补偿回滚均重验签名与合同。
+声明反映发布者承诺，不能证明实际应用读写逻辑。破坏性数据迁移、业务迁移脚本
+执行、现有无合同版本的可信基线建立仍需专用流程。回滚不会自动覆盖业务数据卷。
+
+### 保留资源归档凭证
+
+`POST /api/admin/plugin-resources/:resourceId/archive-receipt` 接收 owner、
+archiveRef（外部归档编号，不含 URL）、sha256（小写十六进制）、bytes（正整数）。
+仅已注销且归属匹配的资源可登记。相同请求幂等，冲突凭证拒绝覆盖。保留资源
+库存接口返回登记信息与归档时间；凭证标记 verified:false，表示管理员提供的
+外部证据，不代表平台已读取、验证或恢复归档。不会删除资源、改变原归属、
+自动重用账户或释放数据卷。此接口不是数据删除/回收授权。
+
+专项验证命令：
+
+```sh
+MCP_SMOKE_ISOLATED_RUNNER=1 MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_DATA_SCHEMA=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin-container.mjs
+```
+
+数据结构版本切换专项使用签名 fixture、真实数据卷冷备份和故障回滚，
+不模拟通用业务数据库结构迁移。

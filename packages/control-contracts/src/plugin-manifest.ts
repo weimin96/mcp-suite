@@ -37,6 +37,7 @@ export type PluginManifest = {
   permissions?: {calls?: string[]; network?: 'private' | 'outbound'};
   artifacts?: {path:string;keyHeader?:string};
   configMigration?: {fromVersion:string;rename:Record<string,string>};
+  dataSchema?: {writeVersion:number;readVersions:number[]};
 };
 export type PluginDesiredState = 'disabled' | 'enabled';
 export type PluginObservedState = 'not_managed' | 'stopped' | 'starting' | 'ready' | 'stopping' | 'error';
@@ -214,8 +215,8 @@ function readResources(value: unknown): PluginResources {
 }
 
 export function validatePluginManifest(value: unknown): PluginManifest {
-  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions','artifacts','configMigration']);
-  const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions,artifacts,configMigration} = input;
+  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions','artifacts','configMigration','dataSchema']);
+  const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions,artifacts,configMigration,dataSchema} = input;
   if (schemaVersion !== PLUGIN_MANIFEST_SCHEMA_VERSION) invalid('schemaVersion', '当前仅支持 1');
   if (!isPluginId(id)) invalid('id', '须为 1–96 位小写字母和数字，可用点、连字符或下划线分段');
   if (typeof version !== 'string' || version.length > 128 || !semver.test(version)) invalid('version', '须为语义化版本');
@@ -262,11 +263,19 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     if(!entries.length||entries.length>32||entries.some(([from,to])=>!validKey(from)||!validKey(to)||from===to||!parsedConfig?.some(f=>f.key===to))||new Set(entries.map(([,to])=>to)).size!==entries.length)invalid('configMigration.rename','须为一对一的有效配置键映射');
     parsedMigration={fromVersion,rename:Object.fromEntries(entries) as Record<string,string>};
   }
+  let parsedDataSchema:PluginManifest['dataSchema'];
+  if(dataSchema!==undefined){
+    const {writeVersion,readVersions}=object(dataSchema,'dataSchema',['writeVersion','readVersions']);
+    const validVersion=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=1&&v<=2147483647;
+    if(!validVersion(writeVersion)||!Array.isArray(readVersions)||readVersions.length<1||readVersions.length>16||!readVersions.every(validVersion)||!readVersions.includes(writeVersion)||new Set(readVersions).size!==readVersions.length)invalid('dataSchema','写入版本必须是正整数，读取版本必须包含写入版本且不重复（最多 16 个）');
+    parsedDataSchema={writeVersion,readVersions:[...readVersions]};
+  }
   return {
     schemaVersion, id, version, ...(name !== undefined && {name}), capabilities: [...capabilities],
     runtime: parsedRuntime,
     ...(parsedConfig!==undefined&&{config:parsedConfig}),
     ...(parsedMigration!==undefined&&{configMigration:parsedMigration}),
+    ...(parsedDataSchema!==undefined&&{dataSchema:parsedDataSchema}),
     ...(parsedResources !== undefined && {resources: parsedResources}),
     ...(parsedPermissions!==undefined&&{permissions:parsedPermissions}),
     ...(parsedArtifacts!==undefined&&{artifacts:parsedArtifacts}),

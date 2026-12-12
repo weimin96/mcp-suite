@@ -48,7 +48,7 @@ test('existing v1 through v4 control databases upgrade and gain the share tables
     }finally{await store.close();}
     const proof=new DatabaseSync(file,{readOnly:true});
     try{
-      assert.equal(proof.prepare('PRAGMA user_version').get()?.user_version,15);
+      assert.equal(proof.prepare('PRAGMA user_version').get()?.user_version,16);
       assert.equal(proof.prepare('SELECT writes_frozen AS frozen FROM mcp_control_state WHERE singleton=1').get()?.frozen,1);
       const tables=proof.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('mcp_work_refs','mcp_share_links') ORDER BY name").all().map(row=>row.name);
       assert.deepEqual(tables,['mcp_share_links','mcp_work_refs']);

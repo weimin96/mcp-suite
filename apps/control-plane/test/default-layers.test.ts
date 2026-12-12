@@ -168,7 +168,7 @@ test('SQLite v2 upgrade is atomic, keeps grants and disabled Keys, and enforces 
     assert.deepEqual(store.catalogState('openlayers').draft.tree,catalog);
     const sql=new DatabaseSync(candidate,{enableForeignKeyConstraints:true});
     try{
-      assert.equal(sql.prepare('PRAGMA user_version').get()?.user_version,15);
+      assert.equal(sql.prepare('PRAGMA user_version').get()?.user_version,16);
       assert.equal(sql.prepare('SELECT count(*) AS rows FROM mcp_catalog_epoch').get()?.rows,1);
       assert.deepEqual(sql.prepare('SELECT * FROM mcp_control_keys ORDER BY id').all(),before);
       assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);

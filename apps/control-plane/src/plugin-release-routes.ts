@@ -1,3 +1,4 @@
+import {dataCompatibility} from './plugin-data-compatibility.js';
 import express, {type Express, type Request} from 'express';
 import {createHash,createPublicKey,verify,randomUUID} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
@@ -171,6 +172,28 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
   function verifyCurrent(db:DatabaseSync,current:PluginManifest){
     if(canonical(loadRelease(db,current.id,current.version))!==canonical(current))throw new Fault(409,'当前版本与签名包不一致，不能安全回滚');
   }
+  function checkpointPossible(db:DatabaseSync,current:PluginManifest){
+    if(current.runtime.kind!=='container'||!controller.upgradeCheckpointConfigured||(!current.resources?.storage&&!current.resources?.services?.length))return false;
+    const owner=new PluginRepository(db).runtime(current.id).owner;
+    return !db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='external'").get(owner);
+  }
+  function assertDataSwitch(db:DatabaseSync,current:PluginManifest,target:PluginManifest){
+    const plan=dataCompatibility(current,target);
+    if(plan.status==='unknown')throw new Fault(409,'数据结构版本合同不完整，须先建立可信基线');
+    if(plan.status==='migration_required')throw new Fault(409,'数据结构不兼容，须使用插件专用迁移与恢复流程');
+    if(plan.requiresCheckpoint&&!checkpointPossible(db,current))throw new Fault(409,'数据结构变更需要可备份的托管数据卷及恢复点配置；外部资源须使用专用迁移流程');
+    return plan;
+  }
+  app.get(base+'/:version/data-plan',(req,res)=>{
+    const id=plugin(req),version=param(req,'version');
+    if(!registryVersion(version))throw new Fault(400,'版本无效');
+    res.json(store.pluginAccessRead(db=>{
+      const current=new PluginRepository(db).runtime(id).registration.manifest,target=loadRelease(db,id,version);
+      verifyCurrent(db,current);
+      const plan=dataCompatibility(current,target);
+      return {...plan,currentVersion:current.version,targetVersion:target.version,automaticAllowed:(plan.status==='legacy'||plan.status==='compatible')&&(!plan.requiresCheckpoint||checkpointPossible(db,current))};
+    }));
+  });
   function activate(id:string,requested?:string,operationId?:string){
     const before=store.getPluginRuntime(id);
     const status=controller.get(id);
@@ -186,6 +209,11 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
       if(typeof version!=='string')throw new Fault(409,'没有可回滚的插件版本');
       const manifest=loadRelease(db,id,version);
       const rename=compatible(current,manifest);
+      const dataPlan=assertDataSwitch(db,current,manifest);
+      if(dataPlan.requiresCheckpoint){
+        const proof=db.prepare("SELECT checkpoint FROM mcp_plugin_upgrades WHERE plugin_id=? AND operation_id=? AND status='running'").get(id,operationId??'');
+        if(!proof?.checkpoint)throw new Fault(409,'变更数据写入版本需要自动升级的冷备份恢复点');
+      }
       if(current.version===version){if(canonical(current)!==canonical(manifest))throw new Fault(409,'当前版本内容不同');return {id,version,desiredState:'disabled'};}
       verifyCurrent(db,current);
       controller.config.migrateKeys(db,id,fresh.owner,rename);
@@ -213,7 +241,9 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
       if(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id))throw new Fault(409,'插件正在升级');
       if(registration.desiredState!=='enabled'||registration.manifest.version===version)throw new Fault(409,'目标版本或运行状态无效');
       verifyCurrent(db,registration.manifest);
-      compatible(registration.manifest,loadRelease(db,id,version));
+      const target=loadRelease(db,id,version);
+      compatible(registration.manifest,target);
+      assertDataSwitch(db,registration.manifest,target);
       db.prepare(`INSERT INTO mcp_plugin_upgrades(plugin_id,operation_id,runtime_owner,from_version,to_version,status,phase,error,updated_at)
         VALUES(?,?,?,?,?,'running','stopping',NULL,?) ON CONFLICT(plugin_id) DO UPDATE SET operation_id=excluded.operation_id,runtime_owner=excluded.runtime_owner,from_version=excluded.from_version,to_version=excluded.to_version,status='running',phase='stopping',error=NULL,checkpoint=NULL,updated_at=excluded.updated_at`)
         .run(id,operationId,owner,registration.manifest.version,version,new Date().toISOString());

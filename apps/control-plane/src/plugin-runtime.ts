@@ -392,6 +392,8 @@ export class PluginRuntimeController {
     }
   }
 
+  get upgradeCheckpointConfigured(){return Boolean(this.options.upgradeBackupDir&&this.options.docker);}
+
   async checkpointUpgrade(id:string,operationId:string){
     const root=this.options.upgradeBackupDir;
     if(!root||this.store.getPlugin(id).manifest.runtime.kind!=='container')return null;

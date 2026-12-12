@@ -270,7 +270,10 @@ export function pluginAdmin(root,text){
       for(const button of detail.releaseList.querySelectorAll('button'))button.disabled=true;
       try{
         const latestRecord=await state.request(endpoint(detail.id),'GET');
+        const dataPlan=await state.request(endpoint(detail.id)+'/releases/'+encodeURIComponent(version)+'/data-plan');
         if(current!==state||state.detail!==detail)return;
+        if(!dataPlan.automaticAllowed)throw new Error(dataPlan.status==='unknown'?'新旧版本数据结构合同不完整，需建立可信基线':dataPlan.status==='migration_required'?'数据结构不兼容，请先制定专用迁移及恢复流程':'缺少可用的升级恢复点配置');
+        if(dataPlan.requiresCheckpoint&&latestRecord.desiredState!=='enabled')throw new Error('数据写入版本变更必须通过带冷备份的自动升级流程');
         if(latestRecord.desiredState==='enabled'&&latestRecord.observedState==='ready'){
           if(!confirm('切换到 '+version+' 将短暂停止服务。确认新旧版本业务数据向后兼容，可安全回滚？'))return;
           message(detail.releaseStatus,'正在停止、切换及检查新版本…');
@@ -372,6 +375,9 @@ export function pluginAdmin(root,text){
     const select=element('select',{ariaLabel:'调用目标'});
     for(const target of targets)select.append(element('option',{value:target,textContent:target}));
     const toolInput=element('input',{placeholder:'工具名称，逗号分隔；留空为全部',ariaLabel:'工具范围'});
+    const mode=element('select',{ariaLabel:'凭据模式'});
+    mode.append(element('option',{value:'direct',textContent:'直接调用密钥（兼容）'}),element('option',{value:'lease',textContent:'运行代际登记凭据（短期租约）'}));
+    mode.onchange=()=>{toolInput.placeholder=mode.value==='lease'?'必填工具名称，逗号分隔':'工具名称，逗号分隔；留空为全部';};
     const ttl=element('select',{ariaLabel:'授权有效期'});
     for(const [value,label] of [[3600,'1 小时'],[86400,'24 小时'],[604800,'7 天'],[2592000,'30 天']])ttl.append(element('option',{value:String(value),textContent:label}));
     ttl.value='86400';
@@ -390,7 +396,7 @@ export function pluginAdmin(root,text){
             await state.request('/api/admin/plugin-call-grants/'+g.id,'DELETE');
             hide();if(active())await load();
           }));
-          const facts=element('div');facts.append(text('strong',g.targetId),text('small',g.keyHint),text('small',(g.tools?.join('、')??'全部工具')+' · '+(g.expiresAt?new Date(g.expiresAt).toLocaleString():'旧版长期授权')),output);
+          const facts=element('div');facts.append(text('strong',g.targetId),text('small',g.keyHint),text('small',(g.mode==='lease'?'短期租约':'直接调用')+(g.stale?' · 运行代际已失效':'')+' · '+(g.tools?.join('、')??'全部工具')+' · '+(g.expiresAt?new Date(g.expiresAt).toLocaleString():'旧版长期授权')),output);
           row.append(facts,revoke);return row;
         }));
         if(!rows.length)list.append(text('p','暂无调用授权'));
@@ -400,14 +406,15 @@ export function pluginAdmin(root,text){
       hide();
       const targetId=select.value;
       const tools=toolInput.value.split(',').map(v=>v.trim()).filter(Boolean);
-      const result=await state.request('/api/admin/plugin-call-grants','POST',{sourceId:detail.id,targetId,ttlSeconds:Number(ttl.value),...(tools.length?{tools}:{})});
+      if(mode.value==='lease'&&!tools.length)throw new Error('租约模式必须明确授权工具');
+      const result=await state.request('/api/admin/plugin-call-grants','POST',{sourceId:detail.id,targetId,mode:mode.value,ttlSeconds:Number(ttl.value),...(tools.length?{tools}:{})});
       if(!active())return;
       keyInput=element('input',{type:'password',value:result.key,readOnly:true,autocomplete:'off',ariaLabel:'调用密钥'});
       const copy=button('复制密钥',async()=>{try{await navigator.clipboard.writeText(keyInput.value);message(statusNode,'已复制');}catch{keyInput.type='text';keyInput.focus();keyInput.select();}});
-      issued.replaceChildren(text('p','调用密钥（仅显示一次）'),keyInput,copy,button('已保存',hide));
+      issued.replaceChildren(text('p',result.record.mode==='lease'?'登记凭据（仅显示一次，用于换取短期调用租约）':'调用密钥（仅显示一次）'),keyInput,copy,button('已保存',hide));
       await load();
     }));
-    root.append(text('h4','跨插件调用权限'),select,toolInput,ttl,issue,statusNode,issued,list);
+    root.append(text('h4','跨插件调用权限'),select,mode,toolInput,ttl,issue,statusNode,issued,list);
     detail.links.append(root);
     detail.disposeCallGrants=hide;
     void load();

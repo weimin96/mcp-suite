@@ -74,6 +74,56 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
   }finally{await scopedTransport.terminateSession();await scopedClient.close();}
   store.pluginAccessWrite(db=>db.prepare('UPDATE mcp_plugin_call_grants SET expires_at=? WHERE id=?').run(new Date(Date.now()-1000).toISOString(),scopedBody.record.id));
   await assert.rejects(invoke(scopedBody.key));
+  // Lease-only enrollments cannot be used as MCP keys, and cannot
+  // delegate any authority beyond the administrator-approved tool scope.
+  const enrollmentBody={sourceId:'fixture.first',targetId:'fixture.second',mode:'lease',tools:['echo'],ttlSeconds:3600};
+  assert.equal((await req('/api/admin/plugin-call-grants','POST',{...enrollmentBody,tools:undefined})).status,400);
+  const enroll=async()=>{
+   const r=await req('/api/admin/plugin-call-grants','POST',enrollmentBody);
+   assert.equal(r.status,201,await r.clone().text());assert.equal(r.headers.get('cache-control'),'no-store');
+   const b=await r.json();assert.match(b.key,/^mcpenroll_/);assert.equal(b.record.mode,'lease');return b;
+  };
+  let registration=await enroll();
+  const exchange=async(key:string,ttlSeconds=60)=>req('/api/plugin-call-leases','POST',{ttlSeconds},key);
+  const lease=async()=>{
+   const r=await exchange(registration.key);assert.equal(r.status,201,await r.clone().text());assert.equal(r.headers.get('cache-control'),'no-store');
+   const b=await r.json();assert.match(b.key,/^mcpcall_/);assert.ok(Date.parse(b.expiresAt)<=Date.now()+60000);return b;
+  };
+  assert.equal((await req('/mcp/fixture.second','POST',{jsonrpc:'2.0',id:1,method:'initialize',params:{}},registration.key)).status,401);
+  assert.equal((await exchange(registration.key,301)).status,400);
+  assert.equal((await exchange(scopedBody.key)).status,401);
+  let short=await lease();
+  assert.deepEqual((await invoke(short.key) as any).structuredContent,{text:'verified',label:'second'});
+  await assert.rejects(invoke(short.key,'fixture.first'));
+  assert.equal((await exchange(short.key)).status,401);
+  const leaseClient=new Client({name:'lease-proof',version:'1.0.0'},{versionNegotiation:{mode:'legacy'}});
+  const leaseTransport=new StreamableHTTPClientTransport(new URL(base+'/mcp/fixture.second'),{requestInit:{headers:{authorization:'Bearer '+short.key}}});
+  await leaseClient.connect(leaseTransport);
+  try{
+   assert.deepEqual((await leaseClient.listTools()).tools.map(t=>t.name),['echo']);
+   await assert.rejects(leaseClient.callTool({name:'unlisted',arguments:{}}));
+   await assert.rejects(leaseClient.readResource({uri}));
+  }finally{await leaseTransport.terminateSession();await leaseClient.close();}
+  for(let i=0;i<7;i++)await lease();
+  assert.equal((await exchange(registration.key)).status,429);
+  controller.setDesiredState('fixture.second','disabled');await controller.waitForState('fixture.second','stopped',3000);
+  await assert.rejects(invoke(short.key));assert.equal((await exchange(registration.key)).status,401);
+  controller.setDesiredState('fixture.second','enabled');await controller.waitForState('fixture.second','ready',3000);
+  await assert.rejects(invoke(short.key));short=await lease();
+  assert.deepEqual((await invoke(short.key) as any).structuredContent,{text:'verified',label:'second'});
+  // Simulate an expired lease in the isolated test database.
+  store.pluginAccessWrite(db=>db.prepare("UPDATE mcp_plugin_call_leases SET created_at=?,expires_at=? WHERE grant_id=?").run(new Date(Date.now()-120000).toISOString(),new Date(Date.now()-1000).toISOString(),registration.record.id));
+  await assert.rejects(invoke(short.key));short=await lease();
+  controller.setDesiredState('fixture.first','disabled');await controller.waitForState('fixture.first','stopped',3000);
+  controller.setDesiredState('fixture.first','enabled');await controller.waitForState('fixture.first','ready',3000);
+  await assert.rejects(invoke(short.key));assert.equal((await exchange(registration.key)).status,401);
+  const grants=await (await req('/api/admin/plugin-call-grants')).json();
+  assert.equal(grants.find((g:any)=>g.id===registration.record.id).stale,true);
+  assert.doesNotMatch(JSON.stringify(grants),new RegExp(registration.key));
+  registration=await enroll();short=await lease();
+  assert.deepEqual((await invoke(short.key) as any).structuredContent,{text:'verified',label:'second'});
+  assert.equal((await req('/api/admin/plugin-call-grants/'+registration.record.id,'DELETE')).status,200);
+  await assert.rejects(invoke(short.key));assert.equal((await exchange(registration.key)).status,401);
   const created=await req('/api/admin/plugin-keys','POST',{name:'MCP Apps proof',grants:['fixture.first','fixture.second']});assert.equal(created.status,201);const access=(await created.json()).key;
   const preview=(id:string,body:unknown)=>req('/api/admin/plugins/'+id+'/mcp-preview','POST',body);
   const discovered=await preview('fixture.first',{action:'discover',key:access});

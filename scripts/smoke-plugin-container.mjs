@@ -11,6 +11,7 @@ import {request as unixRequest} from 'node:http';
 const fixture=randomBytes(8).toString('hex');
 const image='mcp-suite-fixture:'+fixture;
 const signed=process.env.MCP_SMOKE_SIGNED_UPGRADE==='1';
+const dataSchema=signed&&process.env.MCP_SMOKE_DATA_SCHEMA==='1';
 const extraImages=[];
 const licenseTest=process.env.MCP_SMOKE_LICENSE_STOP==='1';
 const licenseKeys=licenseTest?generateKeyPairSync('ed25519'):undefined;
@@ -87,7 +88,7 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
    let tag=image;
    if(value!=='1'){tag=image+'-'+value;extraImages.push(tag);docker(['build','--pull=false','--build-arg','FIXTURE_VERSION='+value,'-t',tag,dir]);}
    const pinned=docker(['image','inspect','--format','{{index .RepoDigests 0}}',tag]);assert.match(pinned,/@sha256:[a-f0-9]{64}$/);
-   const manifest={...baseManifest,version,runtime:{...baseManifest.runtime,image:pinned}};
+   const manifest={...baseManifest,version,runtime:{...baseManifest.runtime,image:pinned},...(dataSchema?{resources:{...baseManifest.resources,storage:{mountPath:'/data'}},dataSchema:{writeVersion:version==='1.0.0'?1:version==='1.1.0'?2:3,readVersions:[1,2,3]}}:{})};
    await writeFile(join(dir,'package','plugin-manifest.json'),JSON.stringify(manifest));
    const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
    const digest=createHash('sha256').update(archive).digest('hex');
@@ -198,6 +199,10 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');assert.equal(await count(),'3');
  if(signed){
   const upgrade='plugins/'+pluginId+'/releases/upgrade';
+  if(dataSchema){
+   const plan=await admin('plugins/'+pluginId+'/releases/1.1.0/data-plan');
+   assert.deepEqual(plan,{status:'compatible',from:1,to:2,requiresCheckpoint:true,currentVersion:'1.0.0',targetVersion:'1.1.0',automaticAllowed:true});
+  }
   const updated=await admin(upgrade,'POST',{version:'1.1.0',confirmBackwardCompatible:true});
   assert.equal(updated.status,'succeeded');assert.equal(await count(),'4');
   assert.ok(updated.checkpoint);const checkpoint=JSON.parse(await readFile(join(updated.checkpoint,'manifest.json'),'utf8'));assert.equal(checkpoint.pluginVersion,'1.0.0');assert.equal(checkpoint.owner,owner);assert.ok(checkpoint.volumes.length>0);
@@ -207,6 +212,7 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   assert.equal((await admin('plugins/'+pluginId)).manifest.version,'1.1.0');
   assert.equal(await count(),'6');
   console.log('PASS signed container update and automatic health-failure rollback preserve volume and key');
+  if(dataSchema)console.log('PASS signed mutually readable data schema transitions require cold checkpoints');
  }
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');
  if(managed){

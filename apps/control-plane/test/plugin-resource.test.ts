@@ -80,6 +80,10 @@ test('resource API binds one account to one registration, rotates only its secre
   assert.equal((await req(resource+'/policy')).status,200);
   const bound=await req(resource+'/postgres','PUT',body);assert.equal(bound.status,200);
   const first=await bound.json();
+  const owner=store.getPluginRuntime('resource.alpha').owner;
+  const archivePath='plugin-resources/'+first.resourceId+'/archive-receipt';
+  const receipt={owner,archiveRef:'backup.fixture.001',sha256:'a'.repeat(64),bytes:1024};
+  assert.equal((await req(archivePath,'POST',receipt)).status,409);
   const other=await req('plugins/resource.beta/resources/postgres','PUT',{...body,endpoint:'postgresql://dedicated@db.example:5432/beta'});
   assert.equal(other.status,409);
   const rotated=await req(resource+'/postgres','PUT',{...body,credential:'rotated-secret'});
@@ -95,6 +99,16 @@ test('resource API binds one account to one registration, rotates only its secre
   assert.equal(retained.resources[0].resourceId,first.resourceId);
   assert.equal(retained.resources[0].state,'retained');
   assert.doesNotMatch(JSON.stringify(retained),/first-secret|rotated-secret|dedicated@/);
+  assert.equal((await req(archivePath,'POST',{...receipt,owner:'0'.repeat(32)})).status,409);
+  assert.equal((await req(archivePath,'POST',{...receipt,sha256:'invalid'})).status,400);
+  const archived=await req(archivePath,'POST',receipt);
+  assert.equal(archived.status,201);assert.equal((await archived.json()).verified,false);
+  assert.equal((await req(archivePath,'POST',receipt)).status,200);
+  assert.equal((await req(archivePath,'POST',{...receipt,bytes:2048})).status,409);
+  const evidence=(await (await req('plugin-resources?state=retained')).json()).resources[0];
+  assert.equal(evidence.archiveRef,receipt.archiveRef);assert.equal(evidence.archiveSha256,receipt.sha256);
+  assert.equal(evidence.state,'retained');
+  assert.doesNotMatch(JSON.stringify(evidence),/first-secret|rotated-secret|dedicated@/);
   store.registerPlugin(validatePluginManifest({schemaVersion:1,id:'resource.alpha',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:'fixture/plugin:1',port:8080},resources:{services:['postgres']}}));
   assert.throws(()=>controller.config.runtime('resource.alpha'),{status:503});
   assert.equal((await req(resource+'/postgres','PUT',body)).status,409);
