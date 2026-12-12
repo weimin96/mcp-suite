@@ -10,6 +10,7 @@ import {controlProducts, isControlProduct, type ControlProduct} from '@mcp-suite
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
 import {authenticated} from './adapter-access.js';
 import {Fault} from './model.js';
+import {listWindow} from './list-window.js';
 import {
   gatewayCredential, hasPluginGrant, issuePluginKey, pluginKeys, revokePluginKey,
   type GatewayCredential, type GatewayRegistration, type PluginAccessStore,
@@ -98,7 +99,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
   const keyPath = '/api/admin/plugin-keys';
   app.get(keyPath, (req, res) => {
     admin(req);
-    res.set('Cache-Control', 'no-store').json(pluginKeys(store));
+    res.set('Cache-Control', 'no-store').json(pluginKeys(store, listWindow(req.query)));
   });
   app.post(keyPath, express.json({limit: '6kb', strict: true}), (req, res) => {
     admin(req);

@@ -288,6 +288,30 @@ async function fixture(t: TestContext) {
     upstream: upstreamA, legacy, legacyUrl, resolutions, api, issue, register};
 }
 
+test('admin key pages keep full grants, empty grants and revoked records in a stable order', async t => {
+  const f = await fixture(t);
+  const a = await f.issue([f.beta, f.alpha]), b = await f.issue([f.beta]);
+  await f.issue([f.alpha]);
+  await f.api(f.keyPath + '/' + a.record.id, f.admin, undefined, undefined, 'DELETE');
+  f.store.setPluginDesiredState(f.beta, 'disabled');
+  f.store.unregisterPlugin(f.beta);
+  const full = await (await f.api(f.keyPath, f.admin)).json();
+  assert.equal(full.length, 3);
+  const byId = (id: string) => full.find((row: {id: string}) => row.id === id);
+  assert.equal(byId(a.record.id).enabled, false);
+  assert.deepEqual(byId(a.record.id).grants, [f.alpha]);
+  assert.deepEqual(byId(b.record.id).grants, []);
+  for (const offset of [0, 1, 2, 3]) {
+    const page = await f.api(f.keyPath + '?limit=1&offset=' + offset, f.admin);
+    assert.equal(page.status, 200);
+    assert.deepEqual(await page.json(), full.slice(offset, offset + 1));
+  }
+  for (const query of ['limit=1&limit=2', 'limit=201', 'limit=0', 'offset=-1', 'offset=9007199254740992', 'limit=']) {
+    assert.equal((await f.api(f.keyPath + '?' + query, f.admin)).status, 400);
+  }
+  assert.equal((await f.api(f.keyPath + '?limit=1', a.key)).status, 401);
+});
+
 test('single plugin MCP binds real HTTP and SSE to key, route and registration', async t => {
   const f = await fixture(t);
   const {key: a, record} = await f.issue([f.alpha, f.beta]);

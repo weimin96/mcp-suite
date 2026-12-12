@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import type {DatabaseSync,SQLOutputValue} from 'node:sqlite';
 import type {ControlGrant,ControlProduct} from '@mcp-suite/control-contracts';
 import {Fault,digest,grantsOf,issue,summary,validCredential,type Key,type Space} from './model.js';
+import {pageBindings,type ListWindow} from './list-window.js';
 
 const columns='id,name,key_hash AS keyHash,key_hint AS keyHint,space_id AS spaceId,grants,enabled,created_at AS createdAt';
 function keyRow(r:Record<string,SQLOutputValue>):Key {
@@ -17,10 +18,10 @@ export class RegistryRepository {
     this.db.prepare('INSERT INTO mcp_control_keys(id,name,key_hash,key_hint,space_id,grants,enabled,created_at) VALUES(?,?,?,?,?,?,?,?)')
       .run(k.id,k.name,k.keyHash,k.keyHint,k.spaceId,JSON.stringify(grantsOf(k.grants)),Number(k.enabled),new Date(k.createdAt).toISOString());
   }
-  rows(){return this.db.prepare('SELECT '+columns+' FROM mcp_control_keys ORDER BY created_at,id').all().map(keyRow);}
-  list(){return this.rows().map(summary);}
-  listSpaces():Space[]{
-    return this.db.prepare('SELECT id,name,created_at FROM mcp_control_spaces ORDER BY created_at,id').all()
+  rows(page?:ListWindow){return this.db.prepare('SELECT '+columns+' FROM mcp_control_keys ORDER BY created_at,id LIMIT ? OFFSET ?').all(...pageBindings(page)).map(keyRow);}
+  list(page?:ListWindow){return this.rows(page).map(summary);}
+  listSpaces(page?:ListWindow):Space[]{
+    return this.db.prepare('SELECT id,name,created_at FROM mcp_control_spaces ORDER BY created_at,id LIMIT ? OFFSET ?').all(...pageBindings(page))
       .map(row=>({id:String(row.id),name:String(row.name),createdAt:String(row.created_at)}));
   }
   private insertSpace(space:Space){

@@ -6,6 +6,7 @@ import {
   type ShareLinkRecord,type ShareProduct,type ShareStatus,type ShareUpdateRequest,type ShareWorkInput,
 } from '@mcp-suite/share-contracts';
 import {Fault} from './model.js';
+import {pageBindings,type ListWindow} from './list-window.js';
 
 const tokenBytes=32;
 const columns=`id,work_id AS workId,product,space_id AS spaceId,title,revision,status,capabilities,
@@ -72,8 +73,8 @@ export class ShareRepository {
   private created(row:ShareRow,token:string):ShareCreatedResult{
     return {share:recordOf(row),token,publicUrl:String(row.publicUrl)+'#'+token};
   }
-  list():ShareLinkRecord[]{
-    return (this.db.prepare('SELECT '+columns+' FROM mcp_share_links ORDER BY created_at DESC,id').all() as ShareRow[]).map(recordOf);
+  list(page?:ListWindow):ShareLinkRecord[]{
+    return (this.db.prepare('SELECT '+columns+' FROM mcp_share_links ORDER BY created_at DESC,id LIMIT ? OFFSET ?').all(...pageBindings(page)) as ShareRow[]).map(recordOf);
   }
   get(id:string):ShareLinkRecord|null{
     const row=this.row(id);
