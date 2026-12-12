@@ -59,8 +59,12 @@ export async function callPlugin({gateway,pluginId,token,tool,arguments:args={},
   const client=new Client({name:'mcp-suite-plugin-sdk',version:'0.1.0'},{versionNegotiation:{mode:'legacy'}});
   const transport=new StreamableHTTPClientTransport(new URL('/mcp/'+encodeURIComponent(pluginId),origin),{
     requestInit:{headers:{Authorization:'Bearer '+token}},
-    fetch:(input,init)=>fetch(input,{...init,redirect:'error',signal:init?.signal?AbortSignal.any([signal,init.signal]):signal})
+    fetch:(input,init)=>fetch(input,{...init,redirect:'error',signal:init?.method==='DELETE'?AbortSignal.timeout(2000):init?.signal?AbortSignal.any([signal,init.signal]):signal})
   });
   try{await client.connect(transport,{timeout:timeoutMs});return await client.callTool({name:tool,arguments:args},undefined,{timeout:timeoutMs});}
-  finally{await client.close();}
+  finally{
+    // Closing the transport alone does not release the gateway's MCP session.
+    try{await transport.terminateSession();}catch{ /* A revoked/expired session is reclaimed by the gateway. */ }
+    finally{await client.close();}
+  }
 }

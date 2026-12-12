@@ -1,7 +1,7 @@
 // Real managed bundle installation. Linux host networking is required;
 // a known unsupported local Docker Desktop can verify the fail-closed gate.
 import assert from 'node:assert/strict';
-import {generateKeyPairSync,randomBytes,sign} from 'node:crypto';
+import {generateKeyPairSync,randomBytes,sign,createHash} from 'node:crypto';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {mkdtemp,mkdir,writeFile,readFile,chmod,rm} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -22,6 +22,14 @@ const admin=randomBytes(32).toString('base64url'),master=randomBytes(32).toStrin
 const keys=generateKeyPairSync('ed25519'),pub=keys.publicKey.export({type:'spki',format:'pem'}).toString();
 const payload=Buffer.from(JSON.stringify({customer:'Managed fixture',installationId:project,issuedAt:new Date(Date.now()-1000).toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString(),entitlements:['fixture.managed']}));
 const license={payload:payload.toString('base64url'),signature:sign(null,payload,keys.privateKey).toString('base64url')};
+const signingKeys=generateKeyPairSync('ed25519');
+const canonical=v=>Array.isArray(v)?'['+v.map(canonical).join(',')+']':v&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}':JSON.stringify(v);
+const signedPackage=async manifest=>{
+ const staging=join(dir,'release');await mkdir(staging);await mkdir(join(staging,'package'));await writeFile(join(staging,'package','plugin-manifest.json'),JSON.stringify(manifest));
+ const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',staging,'package']);
+ const digest=createHash('sha256').update(archive).digest('hex');
+ return {package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest,digest})),signingKeys.privateKey).toString('base64'),publicKey:signingKeys.publicKey.export({type:'spki',format:'pem'}).toString()};
+};
 const env={...process.env,MCP_CONTROL_INSTALL_DIR:root,MCP_CONTROL_COMPOSE_PROJECT:project};
 const composeArgs=['compose','-p',project,'--project-directory',root,'--env-file',join(root,'.env'),'-f',join(root,'compose.yml')];
 const compose=(...args)=>run('docker',[...composeArgs,...args]);
@@ -44,6 +52,7 @@ createServer(async(q,r)=>{
     'MCP_CONTROL_PORT='+port,
     'MCP_CONTROL_ADMIN_TOKEN='+admin,
     'MCP_CONTROL_PLUGIN_MASTER_KEY='+master,
+    'MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS='+JSON.stringify([signingKeys.publicKey.export({type:'spki',format:'der'}).toString('base64')]),
     'MCP_CONTROL_INSTALLATION_ID='+project,
     'MCP_CONTROL_DOCKER_GID='+gid,
     'MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY="'+pub.replace(/\n/g,'\\n')+'"'
@@ -61,7 +70,8 @@ createServer(async(q,r)=>{
     // Use the controller itself for the local admin call, even on hosts that
     // cannot expose the host network outside their VM.
     const api=(path,method='GET',body)=>JSON.parse(compose('exec','-T','control-plane','node','-e','const [path,method,body]=process.argv.slice(1);fetch("http://127.0.0.1:"+process.env.MCP_CONTROL_PORT+"/api/admin/"+path,{method,headers:{Authorization:"Bearer "+process.env.MCP_CONTROL_ADMIN_TOKEN,"content-type":"application/json"},...(body?{body}:{})}).then(async r=>{const text=await r.text();if(!r.ok)throw Error(text);console.log(text)})',path,method,body===undefined?'':JSON.stringify(body)));
-    api('plugins','POST',{schemaVersion:1,id:'fixture.managed',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:fixture,port:8080,healthPath:'/health'},resources:{services:['postgres','redis']}});
+    const pinned=run('docker',['image','inspect','--format','{{index .RepoDigests 0}}',fixture]).trim();
+    api('plugin-packages','POST',{package:await signedPackage({schemaVersion:1,id:'fixture.managed',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:pinned,port:8080,healthPath:'/health'},resources:{services:['postgres','redis']}})});
     api('plugins/fixture.managed/desired-state','PUT',{desiredState:'enabled'});
     const wait=async(state)=>{for(let i=0;i<160;i++){const r=api('plugins/fixture.managed');if(r.observedState===state)return r;await new Promise(r=>setTimeout(r,250));}throw Error('plugin did not reach '+state);};
     await wait('ready');

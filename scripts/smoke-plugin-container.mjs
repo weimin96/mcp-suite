@@ -11,6 +11,9 @@ const fixture=randomBytes(8).toString('hex');
 const image='mcp-suite-fixture:'+fixture;
 const signed=process.env.MCP_SMOKE_SIGNED_UPGRADE==='1';
 const extraImages=[];
+const licenseTest=process.env.MCP_SMOKE_LICENSE_STOP==='1';
+const licenseKeys=licenseTest?generateKeyPairSync('ed25519'):undefined;
+const makeLicense=(entitlements,issuedAt)=>{const payload=Buffer.from(JSON.stringify({customer:'Fixture',installationId:fixture,issuedAt:new Date(issuedAt).toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString(),entitlements}));return {payload:payload.toString('base64url'),signature:sign(null,payload,licenseKeys.privateKey).toString('base64url')};};
 const pair=signed?generateKeyPairSync('ed25519'):undefined;
 const canonical=v=>Array.isArray(v)?'['+v.map(canonical).join(',')+']':v&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}':JSON.stringify(v);
 const dir=await mkdtemp(join(tmpdir(),'mcp-suite-container-'));
@@ -88,7 +91,7 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   }
  }
  let log='';
- control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...(signed?{MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
+ control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...(licenseTest?{MCP_CONTROL_INSTALLATION_ID:fixture,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(makeLicense([pluginId],Date.now()-5000)),MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:licenseKeys.publicKey.export({type:'spki',format:'pem'}).toString()}:{}),...(signed?{MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:'1',MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
  control.stdout.on('data',b=>log+=b);control.stderr.on('data',b=>log+=b);
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(log);if(m){origin=m[1];break;}if(control.exitCode!==null)break;await sleep(100);}
  assert.ok(origin,log);
@@ -146,6 +149,27 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   assert.equal(call.status,200);return call.data.result.content[0].text;
  }
  assert.equal(await count(),'1');console.log('PASS MCP tool call');
+ if(!managed&&!isolated){
+  const actual=JSON.parse(docker(['inspect','--format','{{json .NetworkSettings.Networks}}','mcp-plugin-'+owner]));
+  assert.deepEqual(Object.keys(actual),['mcp-outbound-'+owner]);
+  console.log('PASS default per-plugin outbound bridge');
+ }
+ const quotas=JSON.parse(docker(['inspect','--format','{{json .HostConfig}}','mcp-plugin-'+owner]));
+ assert.equal(quotas.NanoCpus,1000000000);assert.equal(quotas.Memory,512*1024*1024);
+ console.log('PASS default application CPU and memory quotas');
+ if(licenseTest){
+  await admin('plugin-license','PUT',makeLicense(['fixture.other'],Date.now()-2000));
+  assert.equal((await request('/mcp/'+pluginId,'POST',{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'fixture',version:'1'}}},key)).status,403);
+  await wait('error');
+  assert.equal(docker(['ps','-aq','--filter','label=io.mcp-suite.runtime.owner='+owner]),'');
+  assert.equal((await admin('plugins/'+pluginId)).desiredState,'enabled');
+  if(managed)for(const kind of ['postgres','redis'])assert.equal(docker(['inspect','--format','{{.State.Running}}','mcp-resource-'+owner+'-'+kind]),'false');
+  await admin('plugin-license','PUT',makeLicense([pluginId],Date.now()-1000));
+  await wait('ready');assert.equal(await count(),'2');
+  console.log('PASS license revocation stops application and managed resources, renewal restores desired state');
+  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');
+ }else{
+
  await admin('plugins/'+pluginId+'/restart','POST');await wait('ready');assert.equal(await count(),'2');console.log('PASS restart persisted volume');
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');console.log('PASS stopped container');
  assert.equal(docker(['ps','-aq','--filter','label=io.mcp-suite.runtime.owner='+owner]),'');
@@ -183,11 +207,13 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
 
  }
  console.log('PASS real Docker create/health/MCP/restart/stop and persistent volume');
+ }
 }finally{
  await stop();
  if(owner&&/^[a-f0-9]{32}$/.test(owner)){
   for(const id of docker(['ps','-aq','--filter','label=io.mcp-suite.runtime.owner='+owner]).split(/\s+/).filter(Boolean))docker(['rm','-f',id]);
   for(const name of docker(['volume','ls','-q','--filter','label=io.mcp-suite.runtime.owner='+owner]).split(/\s+/).filter(Boolean))docker(['volume','rm',name]);
+  for(const name of docker(['network','ls','-q','--filter','label=io.mcp-suite.outbound.owner='+owner]).split(/\s+/).filter(Boolean))docker(['network','rm',name]);
   if(managed){
    for(const id of docker(['ps','-aq','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['rm','-f',id]);
    for(const name of docker(['volume','ls','-q','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['volume','rm',name]);

@@ -5,6 +5,7 @@ import type {
 import type {Store} from './db.js';
 import {Fault} from './model.js';
 import {PluginConfig,pluginMasterKey} from './plugin-config.js';
+import type {PluginTrustPolicy} from './plugin-trust.js';
 import {PluginDockerDriver} from './plugin-docker.js';
 
 export type PluginTarget = {mcpUrl?: string; appUrl?: string; upstreamToken?: string};
@@ -14,8 +15,10 @@ export type PluginRuntimeOptions = {
   pollMs?: number;
   healthTimeoutMs?: number;
   retryDelaysMs?: readonly number[];
+  recoveryPollMs?:number;
   healthProbe?: typeof probe;
   assertCanRun?: (id:string)=>void;
+  trustPolicy?:PluginTrustPolicy;
 };
 
 export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptions {
@@ -43,6 +46,7 @@ type Observation = {
   state: PluginObservedState;
   failures: number;
   due: number;
+  exhausted?: boolean;
   checked?: number;
   error?: string;
   target?: PluginTarget;
@@ -97,6 +101,13 @@ export class PluginRuntimeController {
     this.pollMs = options.pollMs ?? 5000;
     this.healthTimeoutMs = options.healthTimeoutMs ?? 2000;
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000, 10_000];
+  }
+
+  get requiresSigned(){return this.options.trustPolicy?.requireSigned===true;}
+  assertManualRegistration(manifest:PluginManifest){this.options.trustPolicy?.assertManualRegistration(manifest);}
+  private assertRunnable(id:string){
+    this.options.assertCanRun?.(id);
+    this.options.trustPolicy?.assertRunnable(id);
   }
 
   start() {
@@ -160,6 +171,7 @@ export class PluginRuntimeController {
     }
     if (force) {
       observation.failures = 0;
+      observation.exhausted = false;
       observation.due = 0;
     }
     if (this.jobs.has(id) || observation.due > Date.now()) return;
@@ -190,7 +202,9 @@ export class PluginRuntimeController {
         if (desiredState === 'enabled' && !manifest.runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
         if (!docker) throw new Fault(503, '未启用容器管理（MCP_CONTROL_PLUGIN_DOCKER_ENABLED）');
       }
-      if(desiredState==='enabled')this.options.assertCanRun?.(id);
+      let blocked:unknown;
+      if(desiredState==='enabled')try{this.assertRunnable(id);}catch(error){blocked=error;}
+      if(blocked&&manifest.runtime.kind==='remote')throw blocked;
       let configuration:ReturnType<PluginConfig['runtime']>|undefined;
       if (manifest.runtime.kind === 'container' && docker) {
         const daemon = await docker.daemon();
@@ -200,12 +214,13 @@ export class PluginRuntimeController {
           const updated = this.store.notePluginContainer(id, owner, revision, identity);
           if (!updated) throw new Fault(409, '插件运行期望已变更');
         };
-        if (desiredState === 'disabled') {
+        if (desiredState === 'disabled'||blocked) {
           await docker.stop(owner, current,manifest.permissions?.network==='private');
           const resources=this.config.managed(id,daemon,false,false);
           if(resources.length)await docker.stopResources(owner,resources,current);
           current();
           if (containerDaemon) mark(null);
+          if(blocked)throw blocked;
           Object.assign(observed, {state: 'stopped', checked: Date.now(), error: undefined});
           return;
         }
@@ -226,15 +241,19 @@ export class PluginRuntimeController {
       await (this.options.healthProbe ?? probe)(healthUrl, target, AbortSignal.any([signal, AbortSignal.timeout(this.healthTimeoutMs)]));
       current();
       Object.assign(observed, {
-        state: 'ready', target, checked: Date.now(), failures: 0, due: Date.now() + this.pollMs, error: undefined,
+        state: 'ready', target, checked: Date.now(), failures: 0, exhausted:false, due: Date.now() + this.pollMs, error: undefined,
       });
     } catch (error) {
       if (signal.aborted || this.observations.get(id) !== observed) return;
       const delay = this.retryDelaysMs[observed.failures++];
+      // A bounded immediate retry budget is not a permanent suspension.
+      // Continue slow recovery probes; synchronous upgrade waits still fail fast.
+      const slow=Math.max(this.pollMs,this.options.recoveryPollMs??30_000);
+      const retry=delay??Math.round(slow*(1+Math.random()*0.2));
       Object.assign(observed, {
         state: 'error', target: undefined, checked: Date.now(),
-        due: delay === undefined ? Infinity : Date.now() + delay,
-        error: error instanceof Fault && error.status === 503 ? error.message : '无法核对插件运行状态',
+        due: Date.now() + retry, exhausted:delay===undefined,
+        error: error instanceof Fault && (error.status === 503||error.status===403) ? error.message : '无法核对插件运行状态',
       });
     }
   }
@@ -296,6 +315,7 @@ export class PluginRuntimeController {
 
   async resolve(id: string): Promise<PluginTarget> {
     if(this.store.pluginUpgrade(id)?.status==='running')throw new Fault(503,'插件正在升级');
+    this.assertRunnable(id);
     const record = this.store.getPluginRuntime(id);
     const observed = this.observations.get(id);
     if (!this.shutdown || this.shutdown.signal.aborted || record.registration.desiredState !== 'enabled' ||
@@ -308,7 +328,7 @@ export class PluginRuntimeController {
   setDesiredState(id: string, state: PluginDesiredState,operationId?:string) {
     if(operationId===undefined)this.store.assertNoPluginUpgrade(id);
     else if(this.store.pluginUpgrade(id)?.operationId!==operationId||this.store.pluginUpgrade(id)?.status!=='running')throw new Fault(409,'升级操作已变更');
-    if(state==='enabled')this.options.assertCanRun?.(id);
+    if(state==='enabled')this.assertRunnable(id);
     this.store.setPluginDesiredState(id, state);
     this.schedule(id, true);
     return this.get(id);
@@ -338,7 +358,7 @@ export class PluginRuntimeController {
       const result=this.get(id);
       if(result.observedState===wanted)return result;
       const observation=this.observations.get(id);
-      if(Date.now()>=deadline||observation?.due===Infinity)throw new Fault(503,result.lastError??'插件未达到期望状态');
+      if(Date.now()>=deadline||observation?.exhausted)throw new Fault(503,result.lastError??'插件未达到期望状态');
       try{await sleep(100,undefined,{signal});}catch{throw new Fault(409,'插件运行控制器已停止');}
       this.schedule(id);
     }
@@ -346,7 +366,7 @@ export class PluginRuntimeController {
 
   async restart(id: string) {
     this.store.assertNoPluginUpgrade(id);
-    this.options.assertCanRun?.(id);
+    this.assertRunnable(id);
     if (!this.shutdown || this.shutdown.signal.aborted) throw new Fault(503, '插件运行控制器未启动');
     this.store.restartPlugin(id);
     this.schedule(id,true);

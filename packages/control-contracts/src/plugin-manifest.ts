@@ -17,6 +17,7 @@ export type PluginConfigField = {
   max?: number;
   options?: PluginConfigValue[];
 };
+export const PLUGIN_RESOURCE_LIMITS = {cpuMillis:{default:1000,max:16000},memoryMiB:{default:512,max:32768}} as const;
 export type PluginResources = {
   cpuMillis?: number;
   memoryMiB?: number;
@@ -186,8 +187,8 @@ function readResources(value: unknown): PluginResources {
   for (const key of ['cpuMillis', 'memoryMiB'] as const) {
     if (!Object.hasOwn(input, key)) continue;
     const quantity = input[key];
-    if (typeof quantity !== 'number' || !Number.isSafeInteger(quantity) || quantity < 1) {
-      invalid(`resources.${key}`, '须为正整数');
+    if (typeof quantity !== 'number' || !Number.isSafeInteger(quantity) || quantity < 1 || quantity>PLUGIN_RESOURCE_LIMITS[key].max) {
+      invalid(`resources.${key}`, '须为 1–'+PLUGIN_RESOURCE_LIMITS[key].max+' 的整数');
     }
     result[key] = quantity;
   }
@@ -224,6 +225,8 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     invalid('capabilities', '须声明 mcp 或 app，且不可重复');
   }
   const parsedRuntime = readRuntime(runtime);
+  if(parsedRuntime.kind==='container'&&!parsedRuntime.port)invalid('runtime.port','容器须声明服务端口');
+  if(parsedRuntime.kind==='remote'&&capabilities.includes('app')&&!parsedRuntime.appUrl)invalid('runtime.appUrl','Web 应用须声明访问地址');
   const parsedResources = resources === undefined ? undefined : readResources(resources);
   if (parsedRuntime.kind === 'remote' && (parsedResources?.services?.length || parsedResources?.storage)) {
     invalid('resources', '外部资源仅支持由容器运行时绑定');

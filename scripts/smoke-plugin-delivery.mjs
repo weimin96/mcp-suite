@@ -1,6 +1,6 @@
 // Builds and installs a real offline bundle into a unique temporary Compose project.
 import assert from 'node:assert/strict';
-import {generateKeyPairSync,randomBytes,sign} from 'node:crypto';
+import {generateKeyPairSync,randomBytes,sign,createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,rm,chmod} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -21,6 +21,14 @@ const port=portServer.address().port;await new Promise(r=>portServer.close(r));
 const keys=generateKeyPairSync('ed25519'),pub=keys.publicKey.export({type:'spki',format:'pem'}).toString();
 const payload=Buffer.from(JSON.stringify({customer:'Fixture',installationId,issuedAt:new Date(Date.now()-1000).toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString(),entitlements:['fixture.offline']}));
 const license={payload:payload.toString('base64url'),signature:sign(null,payload,keys.privateKey).toString('base64url')};
+const signingKeys=generateKeyPairSync('ed25519');
+const canonical=v=>Array.isArray(v)?'['+v.map(canonical).join(',')+']':v&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}':JSON.stringify(v);
+const signedPackage=async manifest=>{
+ const staging=join(dir,'release');await mkdir(staging);await mkdir(join(staging,'package'));await writeFile(join(staging,'package','plugin-manifest.json'),JSON.stringify(manifest));
+ const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',staging,'package']);
+ const digest=createHash('sha256').update(archive).digest('hex');
+ return {package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest,digest})),signingKeys.privateKey).toString('base64'),publicKey:signingKeys.publicKey.export({type:'spki',format:'pem'}).toString()};
+};
 const env={...process.env,MCP_CONTROL_INSTALL_DIR:root,MCP_CONTROL_COMPOSE_PROJECT:project};
 function install(...args){return run('sh',[join(bundle,'install.sh'),...args],{cwd:bundle,env});}
 function compose(...args){return run('docker',['compose','-p',project,'--project-directory',root,'--env-file',join(root,'.env'),'-f',join(root,'compose.yml'),...args]);}
@@ -37,6 +45,7 @@ try{
     'MCP_CONTROL_PORT='+port,
     'MCP_CONTROL_ADMIN_TOKEN='+admin,
     'MCP_CONTROL_PLUGIN_MASTER_KEY='+master,
+    'MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS='+JSON.stringify([signingKeys.publicKey.export({type:'spki',format:'der'}).toString('base64')]),
     'MCP_CONTROL_INSTALLATION_ID='+installationId,
     'MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY="'+pub.replace(/\n/g,'\\n')+'"'
   ].join('\n')+'\n',{mode:0o600});
@@ -48,7 +57,7 @@ try{
   await writeFile(join(bundle,'compose.yml'),composeBytes);
   install('install');
   assert.equal((await api('plugin-license')).mode,'licensed');
-  await api('plugins','POST',{schemaVersion:1,id:'fixture.offline',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:'https://fixture.invalid/mcp'}});
+  await api('plugin-packages','POST',{package:await signedPackage({schemaVersion:1,id:'fixture.offline',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:'https://fixture.invalid/mcp'}})});
   console.log('PASS offline install and signed customer license');
   const backup=join(dir,'backup.sqlite');
   install('backup',backup);

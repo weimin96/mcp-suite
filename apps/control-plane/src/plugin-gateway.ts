@@ -77,7 +77,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
   const legacy = new Map<ControlProduct, URL>();
   for (const product of controlProducts) {
     const configured = secrets.legacyMcpUrls?.get(product) ?? process.env['MCP_PLUGIN_' + product.toUpperCase() + '_MCP_URL'];
-    if (configured === undefined) continue;
+    if (configured === undefined || configured === '') continue;
     const url = safeEndpoint(configured);
     if (!url) throw new Error('旧产品 MCP 端点配置无效：' + product);
     legacy.set(product, url);
@@ -143,7 +143,10 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     const {id, runtime} = registration.manifest;
     const product = legacyProduct(registration);
     if (credential.kind === 'plugin') {
-      if(credential.sourceId)license?.assertAllowed(credential.sourceId);
+      if(credential.sourceId){
+        license?.assertAllowed(credential.sourceId);
+        await controller.resolve(credential.sourceId);
+      }
       if (product || !credential.grants.has(id) || !hasPluginGrant(store, credential, id)) {
         throw new Fault(403, '插件授权未通过');
       }
@@ -309,14 +312,21 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         return await aggregateMcp(req, res, session, sessions, targetOf, () => candidates(credential), signal);
       }
 
-      const target = await targetOf(route);
       const channel = session.channels.get(route);
-      if (channel) sameTarget(channel, target);
-      if (!initializing && isInitialize(req.body)) throw new Fault(400, 'MCP 会话已初始化');
-      if (method === 'DELETE' && channel && !channel.upstreamId) {
+      // Session ownership was verified above. Local release must not depend on
+      // upstream availability, a changed runtime generation or its DELETE support.
+      if(method==='DELETE'){
         sessions.close(session);
+        if(channel?.upstreamId)try{
+          const target=await targetOf(route);
+          sameTarget(channel,target);
+          discard(await upstreamRequest(target,'DELETE',AbortSignal.any([signal,AbortSignal.timeout(2000)]),{upstreamId:channel.upstreamId,protocol:rawProtocol}));
+        }catch{/* upstream may already be unavailable; local session is closed */}
         return res.status(204).end();
       }
+      const target = await targetOf(route);
+      if (channel) sameTarget(channel, target);
+      if (!initializing && isInitialize(req.body)) throw new Fault(400, 'MCP 会话已初始化');
 
       const upstream = await upstreamRequest(target, method, signal, {
         accept: method === 'GET' ? 'text/event-stream' : undefined,
@@ -333,7 +343,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         } else if (!initializing && upstreamId !== undefined && upstreamId !== channel?.upstreamId) {
           throw new Fault(502, '上游 MCP 会话 ID 意外变更');
         }
-        if (method === 'DELETE' && upstream.ok || upstream.status === 404) sessions.close(session);
+        if (upstream.status === 404) sessions.close(session);
         return await forwardMcp(upstream, res, signal);
       } finally {
         discard(upstream);

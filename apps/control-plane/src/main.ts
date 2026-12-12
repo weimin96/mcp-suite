@@ -1,5 +1,6 @@
 import {makeApp,config} from './app.js';
 import {PluginRuntimeController,pluginRuntimeOptions} from './plugin-runtime.js';
+import {PluginTrustPolicy} from './plugin-trust.js';
 import {pluginLicense} from './plugin-license.js';
 import {dirname} from 'node:path';
 import {Store,sqlitePath} from './db.js';
@@ -10,7 +11,7 @@ const runtimeOptions=pluginRuntimeOptions(process.env);
 const db=new Store(sqlitePath(process.env));
 try{await db.init();}catch{await db.close();console.error('控制面数据库初始化失败');process.exit(1);}
 const license=pluginLicense({...process.env,MCP_CONTROL_DATA_DIR:process.env.MCP_CONTROL_DATA_DIR??dirname(sqlitePath(process.env))});
-const controller=new PluginRuntimeController(db,{...runtimeOptions,assertCanRun:id=>license.assertCanEnable(id)});
+const controller=new PluginRuntimeController(db,{...runtimeOptions,trustPolicy:new PluginTrustPolicy(db,process.env),assertCanRun:id=>license.assertCanEnable(id)});
 let app;
 try{
   if(process.env.MCP_CONTROL_MANAGED_RESOURCES==='1')await runtimeOptions.docker?.daemon();

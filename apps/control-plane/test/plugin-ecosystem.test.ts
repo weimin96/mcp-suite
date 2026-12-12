@@ -48,7 +48,7 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
   assert.equal((await callGrant('fixture.second','fixture.first')).status,409,'cycle rejected');
   assert.equal((await callGrant('fixture.third','fixture.second')).status,403,'undeclared permission rejected');
   assert.equal((await callGrant('fixture.first','fixture.second')).status,409,'duplicate grant rejected');
-  assert.deepEqual((await invoke(key) as any).structuredContent,{text:'verified',label:'second'});
+  for(let i=0;i<32;i++)assert.deepEqual((await invoke(key) as any).structuredContent,{text:'verified',label:'second'});
   await assert.rejects(invoke(key,'fixture.first'));
   const raw=await req('/api/admin/plugin-call-grants','GET');assert.doesNotMatch(await raw.text(),new RegExp(key));
   controller.setDesiredState('fixture.first','disabled');await controller.waitForState('fixture.first','stopped',3000);
@@ -78,11 +78,17 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
   const a=(tools.tools.find(t=>t.name==='fixture.first--echo')?._meta as any).ui.resourceUri;
   const b=(tools.tools.find(t=>t.name==='fixture.second--echo')?._meta as any).ui.resourceUri;
   assert.notEqual(a,b);assert.match(a,/^ui:\/\/mcp-suite\//);
+  const resources=await client.listResources();assert.deepEqual(resources.resources.map(r=>r.uri).sort(),[a,b].sort());
   const readHtml=async(uri:string)=>{const content=(await client.readResource({uri})).contents[0];assert.ok('text' in content);return content.text;};
   assert.equal(await readHtml(a),'<h1>first</h1>');
   assert.equal(await readHtml(b),'<h1>second</h1>');
   assert.deepEqual((await client.callTool({name:'fixture.second--echo',arguments:{text:'app'}})).structuredContent,{text:'app',label:'second'});
   await assert.rejects(client.readResource({uri:'ui://fixture/shared'}));
+  const renewed=await callGrant('fixture.first','fixture.second');assert.equal(renewed.status,201);
+  const renewedKey=(await renewed.json()).key;
+  await first.close();await controller.recover('fixture.first');
+  assert.equal(controller.get('fixture.first').observedState,'error');
+  await assert.rejects(invoke(renewedKey));
   controller.setDesiredState('fixture.first','disabled');await controller.waitForState('fixture.first','stopped',3000);
   await assert.rejects(client.readResource({uri:a}));
   assert.equal(await readHtml(b),'<h1>second</h1>');

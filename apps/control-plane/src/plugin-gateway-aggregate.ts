@@ -217,7 +217,7 @@ export async function aggregateMcp(
         let cursor: string | undefined;
         for (let page = 0; page < MAX_PAGES; page++) {
           let reply: Rpc;
-          try { reply = await rpc(pluginId, method, cursor ? {cursor} : {}); } catch (failure) {
+          try { reply = await rpc(pluginId, 'tools/list', cursor ? {cursor} : {}); } catch (failure) {
             if (page === 0 && failure instanceof PluginUnavailable) break;
             throw failure;
           }

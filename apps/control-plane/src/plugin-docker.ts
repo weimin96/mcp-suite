@@ -3,9 +3,9 @@ import {createHash} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import type {PluginResources,PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
+import {PLUGIN_RESOURCE_LIMITS,type PluginResources,type PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
-import {PrivateNetwork} from './plugin-private-network.js';
+import {PrivateNetwork,OutboundNetwork} from './plugin-private-network.js';
 import {PluginManagedResources,type ManagedImages,type ManagedResource} from './plugin-managed-resources.js';
 
 const OWNER = 'io.mcp-suite.runtime.owner';
@@ -163,16 +163,17 @@ export class PluginDockerDriver {
 
   async stop(owner: string, assertCurrent: () => void, privateMode=false) {
     const isolation=new PrivateNetwork(this.command.bind(this));
+    const outbound=new OutboundNetwork(this.command.bind(this));
     if(privateMode)await isolation.removeProxy(owner,assertCurrent);
     const id = await this.locate(owner);
-    if (!id){if(privateMode)await isolation.stop(owner,assertCurrent);return;}
+    if (!id){if(privateMode)await isolation.stop(owner,assertCurrent);else await outbound.remove(owner,assertCurrent);return;}
     const label = await this.command('无法核对停止目标的归属', [
       'container','inspect','--format','{{index .Config.Labels "' + OWNER + '"}}',id,
     ]);
     if (label !== owner) throw new Fault(503, '插件容器归属校验失败');
     await this.remove(id, assertCurrent);
     if (await this.locate(owner)) throw new Fault(503, '插件容器尚未停止');
-    if(privateMode)await isolation.stop(owner,assertCurrent);
+    if(privateMode)await isolation.stop(owner,assertCurrent);else await outbound.remove(owner,assertCurrent);
   }
 
   private async remove(id: string, assertCurrent: () => void) {
@@ -218,12 +219,22 @@ export class PluginDockerDriver {
 
   async ensure(
     owner: string, revision: number, runtime: ContainerRuntime, resources: PluginResources | undefined,
-    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void, network = 'bridge',privateMode=false,
+    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void, network?:string,privateMode=false,
   ) {
     if (!runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
     const {port} = runtime;
+    const cpu=resources?.cpuMillis??PLUGIN_RESOURCE_LIMITS.cpuMillis.default;
+    const memory=resources?.memoryMiB??PLUGIN_RESOURCE_LIMITS.memoryMiB.default;
+    if(!Number.isSafeInteger(cpu)||cpu<1||cpu>PLUGIN_RESOURCE_LIMITS.cpuMillis.max||!Number.isSafeInteger(memory)||memory<1||memory>PLUGIN_RESOURCE_LIMITS.memoryMiB.max)throw new Fault(503,'插件资源配额超出平台限制');
     const isolation=new PrivateNetwork(this.command.bind(this));
     if(privateMode){assertCurrent();markAttempted();network=await isolation.network(owner,assertCurrent);}
+    else if(!network){assertCurrent();markAttempted();network=await new OutboundNetwork(this.command.bind(this)).ensure(owner,assertCurrent);}
+    const expectedNetwork=network;
+    const conforms=async(id:string,running:boolean)=>{
+      const proof=await this.command('无法核对插件网络及配额',['container','inspect','--format','{{.HostConfig.NetworkMode}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{json .NetworkSettings.Networks}}',id]);
+      const m=/^(\S+) (\d+) (\d+) (.+)$/.exec(proof);
+      return Boolean(m&&m[1]===expectedNetwork&&Number(m[2])===cpu*1_000_000&&Number(m[3])===memory*1024*1024&&(!running||Object.keys(JSON.parse(m[4])).join(',')===expectedNetwork));
+    };
     const privatePort=async(id:string)=>{
       const proof=await this.command('无法核对应用网络',['container','inspect','--format','{{json .NetworkSettings.Networks}} {{json .HostConfig.PortBindings}}',id]);
       const m=/^(\{.*\}) (.+)$/.exec(proof);
@@ -236,7 +247,7 @@ export class PluginDockerDriver {
       const found = await this.inspect(id, owner, port,privateMode);
       assertCurrent();
       markAttempted();
-      if (found.revision === revision) {
+      if (found.revision === revision&&await conforms(id,found.running)) {
         if (found.running) return privateMode?await privatePort(id):found.hostPort;
       } else {
         outdated = id;
@@ -247,12 +258,11 @@ export class PluginDockerDriver {
       const image = await this.image(runtime.image);
       const args = [
         'container','create','--name','mcp-plugin-'+owner,'--label',OWNER+'='+owner,'--label',REVISION+'='+revision,
-        ...(privateMode?[]:['--publish','127.0.0.1::'+port+'/tcp']),'--network',network,'--restart','no','--pull','never',
+        ...(privateMode?[]:['--publish','127.0.0.1::'+port+'/tcp']),'--network',expectedNetwork,'--restart','no','--pull','never',
         '--cap-drop','ALL','--security-opt','no-new-privileges=true','--read-only','--no-healthcheck',
         '--log-driver','local','--log-opt','max-size=1m','--log-opt','max-file=3','--pids-limit','256',
       ];
-      if (resources?.cpuMillis) args.push('--cpus', String(resources.cpuMillis / 1000));
-      if (resources?.memoryMiB) args.push('--memory', resources.memoryMiB + 'm');
+      args.push('--cpus',String(cpu/1000),'--memory',memory+'m');
       for (const path of new Set([...image.paths, ...(resources?.storage ? [resources.storage.mountPath] : [])])) {
         assertCurrent();
         args.push('--mount', await this.volume(owner, path));
@@ -269,7 +279,7 @@ export class PluginDockerDriver {
     assertCurrent();
     await this.command('启动插件容器失败', ['container','start',id], undefined, 15_000);
     const ready = await this.inspect(id, owner, port,privateMode);
-    if (!ready.running || ready.revision !== revision) throw new Fault(503, 'Docker 未确认插件容器已运行');
+    if (!ready.running || ready.revision !== revision || !await conforms(id,true)) throw new Fault(503, 'Docker 未确认插件容器及网络配额已就绪');
     return privateMode?await privatePort(id):ready.hostPort;
   }
 }

@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {once} from 'node:events';
 import {gzipSync} from 'node:zlib';
 import {join} from 'node:path';
+import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import {parsePluginReleasePackage,unpackPluginArchive} from '../src/plugin-release-routes.js';
 
 const manifest={schemaVersion:1,id:'demo.plugin',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:'https://plugin.example/mcp'}};
@@ -206,5 +207,49 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
     await controller.close();server.closeAllConnections();upstream.closeAllConnections();
     await Promise.all([new Promise<void>(r=>server.close(()=>r())),new Promise<void>(r=>upstream.close(()=>r()))]);
     await store.close();rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('production admission and persisted signed proof reject unsigned, stale and tampered releases',async()=>{
+  const {Store}=await import('../src/db.js');
+  const {PluginTrustPolicy}=await import('../src/plugin-trust.js');
+  const {PluginRuntimeController}=await import('../src/plugin-runtime.js');
+  const {makeApp,config}=await import('../src/app.js');
+  const dir=mkdtempSync(join(tmpdir(),'plugin-strict-proof-'));
+  const store=new Store(join(dir,'control.sqlite'));await store.init();
+  const pair=generateKeyPairSync('ed25519'),publicDer=pair.publicKey.export({type:'spki',format:'der'}).toString('base64');
+  const saved=process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;
+  process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=JSON.stringify([publicDer]);
+  const trust=new PluginTrustPolicy(store,{MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:'1'});
+  const controller=new PluginRuntimeController(store,{trustPolicy:trust});
+  const admin='strict-release-test-token-1234567890';
+  const server=makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller).listen(0,'127.0.0.1');await once(server,'listening');
+  const addr=server.address();assert.ok(addr&&typeof addr==='object');
+  const req=(route:string,method:string,body:unknown)=>fetch('http://127.0.0.1:'+addr.port+'/api/admin/'+route,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:JSON.stringify(body)});
+  const id=manifest.id;
+  try{
+    assert.equal((await req('plugins','POST',manifest)).status,403);
+    // Legacy unsigned entries can remain registered, but not enabled.
+    store.registerPlugin(validatePluginManifest(manifest));
+    assert.equal((await req('plugins/'+id+'/desired-state','PUT',{desiredState:'enabled'})).status,403);
+    mkdirSync(join(dir,'package'));writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(manifest));
+    const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
+    const digest=createHash('sha256').update(archive).digest('hex');
+    const envelope={package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest,digest})),pair.privateKey).toString('base64'),publicKey:pair.publicKey.export({type:'spki',format:'pem'}).toString()};
+    assert.equal((await req('plugin-packages','POST',{package:envelope})).status,201);
+    assert.doesNotThrow(()=>trust.assertRunnable(id));
+    store.pluginAccessWrite(db=>db.prepare('UPDATE mcp_plugin_releases SET signature=NULL,public_key=NULL WHERE plugin_id=?').run(id));
+    assert.throws(()=>trust.assertRunnable(id),/缺少可信签名证明/);
+    assert.equal((await req('plugin-packages','POST',{package:envelope})).status,200);
+    assert.doesNotThrow(()=>trust.assertRunnable(id));
+    store.pluginAccessWrite(db=>db.prepare('UPDATE mcp_plugin_releases SET signature=? WHERE plugin_id=?').run(Buffer.alloc(64).toString('base64'),id));
+    assert.throws(()=>trust.assertRunnable(id),/签名校验失败/);
+    assert.equal((await req('plugin-packages','POST',{package:envelope})).status,200);
+    assert.doesNotThrow(()=>trust.assertRunnable(id));
+    process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS='[]';
+    assert.throws(()=>trust.assertRunnable(id),/不再受信任/);
+  }finally{
+    if(saved===undefined)delete process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS;else process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=saved;
+    await controller.close();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await store.close();rmSync(dir,{recursive:true,force:true});
   }
 });

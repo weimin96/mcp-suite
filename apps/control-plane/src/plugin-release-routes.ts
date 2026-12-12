@@ -7,11 +7,12 @@ import {PluginRepository,nextPluginUpdate} from './plugins.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {Fault} from './model.js';
 import type {PluginRuntimeController} from './plugin-runtime.js';
+import {canonical,verifyReleaseProof} from './plugin-trust.js';
 import {catalogEntries,registryConfigured,registryVersion,readRegistryJson} from './plugin-registry.js';
 
 const MAX_PACKAGE=16*1024*1024;
 const MAX_ENVELOPE=Math.ceil(MAX_PACKAGE*4/3)+16384;
-const canonical=(value:unknown):string=>Array.isArray(value)?`[${value.map(canonical).join(',')}]`:value&&typeof value==='object'?`{${Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical((value as Record<string,unknown>)[k])).join(',')}}`:JSON.stringify(value);
+
 export function unpackPluginArchive(input:Buffer){
   let tar:Buffer;
   try{tar=gunzipSync(input,{maxOutputLength:MAX_PACKAGE});}catch{throw new Fault(400,'插件包不是有效的 gzip tar 或超过大小限制');}
@@ -40,7 +41,7 @@ export function parsePluginReleasePackage(body:any){
   if(!Array.isArray(trusted)||!trusted.every(item=>typeof item==='string'))throw new Fault(503,'MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS 须为公钥数组');
   const publicDer=key.export({type:'spki',format:'der'}).toString('base64');if(!trusted.includes(publicDer))throw new Fault(403,'插件签名者不在受信任公钥列表中');
   if(!verify(null,Buffer.from(canonical({manifest,digest:sha})),key,Buffer.from(body.signature,'base64')))throw new Fault(400,'插件包签名校验失败');
-  return {archive,manifest,digest:sha,signer:digest(key.export({type:'spki',format:'der'}))};
+  return {archive,manifest,digest:sha,signer:digest(key.export({type:'spki',format:'der'})),signature:body.signature as string,publicKey:publicDer};
 }
 
 function storePackage(db:DatabaseSync,pkg:ReturnType<typeof parsePluginReleasePackage>,install:boolean){
@@ -54,10 +55,13 @@ function storePackage(db:DatabaseSync,pkg:ReturnType<typeof parsePluginReleasePa
   const existing=db.prepare('SELECT digest,signer FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
   if(existing){
     if(existing.digest!==pkg.digest||existing.signer!==pkg.signer)throw new Fault(409,'该版本已存在且内容或签名者不同');
+    // A historical verified import did not retain its signature. Only a
+    // verified reimport of the exact same bytes and signer can repair proof.
+    db.prepare('UPDATE mcp_plugin_releases SET signature=?,public_key=? WHERE plugin_id=? AND version=?').run(pkg.signature,pkg.publicKey,id,version);
     return false;
   }
   const now=new Date().toISOString();
-  db.prepare('INSERT INTO mcp_plugin_releases(plugin_id,version,manifest,digest,signer,package,created_at) VALUES(?,?,?,?,?,?,?)').run(id,version,JSON.stringify(pkg.manifest),pkg.digest,pkg.signer,pkg.archive,now);
+  db.prepare('INSERT INTO mcp_plugin_releases(plugin_id,version,manifest,digest,signer,package,created_at,signature,public_key) VALUES(?,?,?,?,?,?,?,?,?)').run(id,version,JSON.stringify(pkg.manifest),pkg.digest,pkg.signer,pkg.archive,now,pkg.signature,pkg.publicKey);
   const current=repo.get(id).manifest;
   if(canonical(current)===canonical(pkg.manifest)){
     db.prepare('INSERT INTO mcp_plugin_release_state(plugin_id,current_version,previous_version,updated_at) VALUES(?,?,NULL,?) ON CONFLICT(plugin_id) DO NOTHING').run(id,version,now);
@@ -130,7 +134,7 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
   });
   // Signed manifests are revalidated at both preflight and the stopped switch boundary.
   function loadRelease(db:DatabaseSync,id:string,version:string){
-    const item=db.prepare('SELECT manifest,package,digest,signer FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
+    const item=db.prepare('SELECT manifest,package,digest,signer,signature,public_key AS publicKey FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
     if(!item)throw new Fault(404,'插件版本不存在');
     const pkg=Buffer.from(item.package as Uint8Array);
     if(digest(pkg)!==item.digest)throw new Fault(503,'已存储插件包摘要校验失败');
@@ -142,6 +146,8 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
     try{trusted=JSON.parse(process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS??'[]');}
     catch{throw new Fault(503,'可信公钥配置无效');}
     if(!Array.isArray(trusted)||!trusted.some(k=>typeof k==='string'&&digest(Buffer.from(k,'base64'))===item.signer))throw new Fault(403,'插件签名者不再受信任');
+    if(controller.requiresSigned&&(typeof item.signature!=='string'||typeof item.publicKey!=='string'))throw new Fault(403,'版本缺少签名证明，请重新导入签名包');
+    if(typeof item.signature==='string'&&typeof item.publicKey==='string')verifyReleaseProof({manifest,digest:String(item.digest),signer:String(item.signer),signature:item.signature,publicKey:item.publicKey});
     return manifest;
   }
   function compatible(current:PluginManifest,manifest:PluginManifest){

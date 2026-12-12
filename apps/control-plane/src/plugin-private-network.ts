@@ -82,3 +82,33 @@ export class PrivateNetwork {
     return ready.port;
   }
 }
+
+// The outbound profile retains internet/host reachability, but no application
+// shares Docker's default bridge with another plugin. Managed DB networks are
+// already owner-specific and are handled by their resource driver.
+const OUTBOUND_OWNER='io.mcp-suite.outbound.owner';
+const outboundName=(owner:string)=>'mcp-outbound-'+owner;
+export class OutboundNetwork {
+  constructor(private readonly command:DockerOperation){}
+  private name(owner:string){
+    if(!ownerPattern.test(owner))throw new Fault(503,'插件出站网络归属无效');
+    return outboundName(owner);
+  }
+  async ensure(owner:string,check:()=>void){
+    const name=this.name(owner);
+    const existing=await this.command('无法读取插件出站网络',['network','ls','--quiet','--filter','name=^'+name+'$']);
+    if(!existing){
+      check();await this.command('无法创建插件出站网络',['network','create','--driver','bridge','--label',OUTBOUND_OWNER+'='+owner,name]);
+    }
+    const proof=await this.command('无法核对插件出站网络',['network','inspect','--format','{{.Driver}} {{.Internal}} {{index .Labels "'+OUTBOUND_OWNER+'"}}',name]);
+    if(proof!=='bridge false '+owner)throw new Fault(503,'插件出站网络归属校验失败');
+    return name;
+  }
+  async remove(owner:string,check:()=>void){
+    const name=this.name(owner);
+    if(!await this.command('无法读取插件出站网络',['network','ls','--quiet','--filter','name=^'+name+'$']))return;
+    const proof=await this.command('无法核对插件出站网络',['network','inspect','--format','{{.Driver}} {{.Internal}} {{index .Labels "'+OUTBOUND_OWNER+'"}}',name]);
+    if(proof!=='bridge false '+owner)throw new Fault(503,'插件出站网络归属校验失败');
+    check();await this.command('无法移除插件出站网络',['network','rm',name]);
+  }
+}

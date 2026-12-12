@@ -26,6 +26,7 @@ export function mountPlugins(app: Express, store: Store, controller: PluginRunti
   app.get(base, (_req, res) => res.json(controller.list()));
   app.post(base, express.json({limit: MAX_PLUGIN_MANIFEST_BYTES, strict: true}), (req, res) => {
     const manifest = parse(() => validatePluginManifest(req.body));
+    controller.assertManualRegistration(manifest);
     store.registerPlugin(manifest);
     const registration = controller.get(manifest.id);
     res.status(201).location(`${base}/${manifest.id}`).json(registration);

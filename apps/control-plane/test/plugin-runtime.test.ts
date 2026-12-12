@@ -154,6 +154,7 @@ test('container driver uses a loopback port, owner-scoped resources, safe argv a
   let creates = 0;
   let staged: string | undefined;
   let mounted = '';
+  let networkExists=false;
   const command: DockerCommand = async (args, input) => {
     calls.push({args,hasInput:input!==undefined});
     assert.deepEqual(args.slice(0,2),['--host',dockerHost]);
@@ -163,6 +164,10 @@ test('container driver uses a loopback port, owner-scoped resources, safe argv a
       if (!daemonAvailable) throw Error('daemon output must be redacted');
       return daemon + ' 28.5.0';
     }
+    if(first==='network'&&second==='ls')return networkExists?'fixture-net':'';
+    if(first==='network'&&second==='create'){networkExists=true;return 'fixture-net';}
+    if(first==='network'&&second==='inspect')return 'bridge false '+owner;
+    if(first==='network'&&second==='rm'){networkExists=false;return 'fixture-net';}
     if (first === 'image' && second === 'inspect') return fakeImage + ' {"/app/data":{}}';
     if (first === 'volume' && second === 'create') {
       mounted ||= args.at(-1)!;
@@ -177,6 +182,7 @@ test('container driver uses a loopback port, owner-scoped resources, safe argv a
     if (first === 'container' && second === 'inspect') {
       assert.equal(args.at(-1),container?.id);
       assert.ok(container);
+      if(args[5].includes('.HostConfig.NanoCpus'))return 'mcp-outbound-'+owner+' 250000000 134217728 '+JSON.stringify({['mcp-outbound-'+owner]:{}});
       if (!args[5].includes('.State.Running')) return owner;
       return [owner,container.revision,container.running,
         container.running ? '[{"HostIp":"127.0.0.1","HostPort":"43817"}]' : 'null'].join(' ');
@@ -277,7 +283,8 @@ test('legacy container without a port and Docker disabled both fail closed', asy
     MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:'tcp://external.invalid:2375',
   }),/unix/);
   const controller=new PluginRuntimeController(store);
-  store.registerPlugin(validatePluginManifest({...base,runtime:{kind:'container',image:'demo:1'}}));
+  // Legacy database rows may predate stricter manifest admission.
+  store.registerPlugin({...dockerManifest,runtime:{kind:'container',image:'demo:1'}});
   store.registerPlugin({...dockerManifest,id:'has.port'});
   controller.start();
   t.after(()=>controller.close());
@@ -307,7 +314,7 @@ test('Docker CLI env-file input traverses a real process pipe without placing se
 test('runtime lock and registration revisions fence concurrent controllers and late probes', async t => {
   const store=await temporaryStore(t);
   const manifest=validatePluginManifest({
-    ...base,runtime:{kind:'remote',url:'http://127.0.0.1:7990/mcp',healthUrl:'http://127.0.0.1:7990/health'},
+    ...base,capabilities:['mcp'],runtime:{kind:'remote',url:'http://127.0.0.1:7990/mcp',healthUrl:'http://127.0.0.1:7990/health'},
   });
   let finishProbe: (()=>void)|undefined;
   const controller=new PluginRuntimeController(store,{
@@ -334,4 +341,19 @@ test('runtime lock and registration revisions fence concurrent controllers and l
   await controller.close();
   second.start();
   t.after(()=>second.close());
+});
+
+test('health recovery continues after the immediate retry budget is exhausted', async t=>{
+  const store=await temporaryStore(t);
+  let healthy=false,hits=0;
+  const url=await listening(t,createServer((_req,res)=>{hits++;res.writeHead(healthy?200:503);res.end();}));
+  const controller=new PluginRuntimeController(store,{pollMs:20,retryDelaysMs:[10,20],recoveryPollMs:100,healthTimeoutMs:100});
+  t.after(()=>controller.close());
+  store.registerPlugin(validatePluginManifest({schemaVersion:1,id:'retry.fixture',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:url+'/mcp',healthUrl:url+'/health'}}));
+  controller.start();controller.setDesiredState('retry.fixture','enabled');
+  await until(()=>hits>=3&&controller.get('retry.fixture').observedState==='error');
+  healthy=true;
+  await until(()=>controller.get('retry.fixture').observedState==='ready');
+  assert.ok(hits>=4);
+  assert.equal((await controller.resolve('retry.fixture')).mcpUrl,url+'/mcp');
 });
