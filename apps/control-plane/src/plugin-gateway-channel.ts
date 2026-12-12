@@ -3,7 +3,7 @@ import {APP_EXTENSION, MAX_PAGES, MAX_TOOLS, object, readRpc, rpcId, supported, 
 import type {GatewayTrace} from './plugin-gateway-trace.js';
 import {
   discard, MAX_RESPONSE_BYTES, sameTarget, upstreamRequest, upstreamSession,
-  type Channel, type GatewaySessions, type Target, type UpstreamBudget,
+  type Channel, type GatewaySessions, type Target, type UpstreamBudget, type WorkspacePrincipal,
 } from './plugin-gateway-transport.js';
 
 export type Session = ReturnType<GatewaySessions['open']>;
@@ -17,16 +17,17 @@ const UPSTREAM_TIMEOUT = 15_000;
 export function channelClient(session: Session, sessions: GatewaySessions, targetOf: TargetOf,
   budget: UpstreamBudget, signal: AbortSignal, trace: GatewayTrace, progress?: Progress) {
 
-  async function post({pluginId, target, channel}: Admission, body: Rpc, beforeDispatch?: () => void) {
+  async function post({pluginId, target, channel}: Admission, body: Rpc, beforeDispatch?: () => void, workspace?: WorkspacePrincipal) {
     const release = budget.acquire(pluginId);
     try {
       signal.throwIfAborted();
+      sessions.assertOpen(session);
       beforeDispatch?.();
       const end = trace.begin('upstream', pluginId);
       let response: globalThis.Response | undefined;
       try {
         response = await upstreamRequest(target, 'POST', AbortSignal.any([signal, AbortSignal.timeout(UPSTREAM_TIMEOUT)]), {
-          body: {jsonrpc: '2.0', ...body}, upstreamId: channel.upstreamId, protocol: channel.protocol, traceId: trace.id,
+          body: {jsonrpc: '2.0', ...body}, upstreamId: channel.upstreamId, protocol: channel.protocol, traceId: trace.id, workspace,
         });
         if (!rpcId(body.id)) {
           if (response.status !== 202 && response.status !== 204) throw new Fault(502, '上游 MCP 拒绝初始化通知');
@@ -57,6 +58,7 @@ export function channelClient(session: Session, sessions: GatewaySessions, targe
 
   async function fresh(pluginId: string, channel: Channel): Promise<Admission> {
     const target = await targetOf(pluginId);
+    sessions.assertOpen(session);
     sameTarget(channel, target);
     return {pluginId, target, channel};
   }
@@ -93,10 +95,11 @@ export function channelClient(session: Session, sessions: GatewaySessions, targe
     }
   }
 
-  async function rpc(pluginId: string, method: string, params: Rpc = {}, current?: Admission, beforeDispatch?: () => void) {
+  async function rpc(pluginId: string, method: string, params: Rpc = {}, current?: Admission,
+    beforeDispatch?: () => void, workspace?: WorkspacePrincipal) {
     const admitted = current ?? await channelFor(pluginId, method.endsWith('/list'));
     if (admitted.pluginId !== pluginId) throw new Fault(403, '插件授权未通过');
-    const response = await post(admitted, {id: 2, method, params}, beforeDispatch);
+    const response = await post(admitted, {id: 2, method, params}, beforeDispatch, workspace);
     if (!response) throw new Fault(502, '上游 MCP 缺少工具响应');
     await fresh(pluginId, admitted.channel);
     return response;
@@ -104,6 +107,7 @@ export function channelClient(session: Session, sessions: GatewaySessions, targe
 
   async function tools(admitted: Admission, beforeDispatch?: () => void) {
     const {pluginId, channel} = admitted;
+    const prefix = session.route ? '' : pluginId + '--';
     const list: Rpc[] = [];
     let cursor: string | undefined, bytes = 0;
     if (!Object.hasOwn(channel.capabilities ?? {}, 'tools')) return {list, bytes};
@@ -114,7 +118,7 @@ export function channelClient(session: Session, sessions: GatewaySessions, targe
       if (!Array.isArray(payload?.tools)) throw new Fault(502, '上游工具列表无效');
       for (const entry of payload.tools) {
         const tool = object(entry);
-        if (!tool || typeof tool.name !== 'string' || !TOOL_NAME.test(pluginId + '--' + tool.name) ||
+        if (!tool || typeof tool.name !== 'string' || !TOOL_NAME.test(prefix + tool.name) ||
             !object(tool.inputSchema)) throw new Fault(502, '上游工具名称或定义不兼容');
         list.push(tool);
         bytes += Buffer.byteLength(JSON.stringify(tool)) + 1;

@@ -110,8 +110,8 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     if(!contract)throw new Fault(404,'插件未声明制品下载能力');
     const release=budget.acquire(id);
     const end=trace.begin('artifact');
-    res.once('finish',()=>end(res.statusCode>=400));
-    res.once('close',()=>end(!res.writableFinished));
+    res.prependOnceListener('finish',()=>end(res.statusCode>=400));
+    res.prependOnceListener('close',()=>end(!res.writableFinished));
     try{await downloadArtifact(req,res,contract,target,()=>targetFor(id,credential,'artifact',undefined,trace));}
     catch(failure){end(true);throw failure;}
     finally{release();}
@@ -129,9 +129,9 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     const abort=new AbortController(),onClose=()=>{if(!res.writableFinished)abort.abort();};
     res.once('close',onClose);
     try{
-      const reply=await trace.measure(input.action==='discover'?'discovery':'upstream',()=>
-        previewMcp(sessions,'plugin:'+credential.id,id,sessionId=>targetFor(id,credential,sessionId,undefined,trace),input,
-          AbortSignal.any([abort.signal,AbortSignal.timeout(30000)])));
+      const reply=await previewMcp(sessions,budget,'plugin:'+credential.id,id,
+        sessionId=>targetFor(id,credential,sessionId,undefined,trace),input,
+        AbortSignal.any([abort.signal,AbortSignal.timeout(30000)]),trace);
       trace.responding();
       res.json(reply);
     }
@@ -275,7 +275,6 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         } else if (!initializing && upstreamId !== undefined && upstreamId !== channel?.upstreamId) {
           throw new Fault(502, '上游 MCP 会话 ID 意外变更');
         }
-        if (upstream.status === 404) sessions.close(session);
         if(credential.kind==='plugin'&&credential.tools&&req.body?.method==='tools/list'&&upstream.ok){
           const reply=await readRpc(upstream,req.body.id);
           sameTarget({target},await targetOf(route));
@@ -285,8 +284,12 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
           if(!Array.isArray(payload?.tools))throw new Fault(502,'上游工具列表无效');
           return res.json({...reply,result:{...payload,tools:payload.tools.filter(tool=>tool&&typeof tool==='object'&&'name' in tool&&typeof tool.name==='string'&&credential.tools!.has(tool.name))}});
         }
-        return await forwardMcp(upstream,res,signal,{trace,check:async()=>sameTarget({target},await targetOf(route)),tool:req.body?.method==='tools/call'});
+        return await forwardMcp(upstream,res,signal,{trace,check:async()=>{
+          sessions.assertOpen(session);
+          sameTarget({target},await targetOf(route));
+        },tool:req.body?.method==='tools/call'});
       } finally {
+        if (upstream.status === 404) sessions.close(session);
         discard(upstream);
       }
     } catch (error) {

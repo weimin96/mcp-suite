@@ -92,9 +92,16 @@ export async function aggregateMcp(
       if(method==='tasks/list'){
         if(params?.cursor!==undefined)return error(-32602,'会话任务列表不接受游标');
         const visible:Rpc[]=[];
+        const generations=new Map<string,string|null>();
         for(const [id,binding] of tasks){
-          try{const target=await targetOf(binding.pluginId);if(target.identity!==binding.identity){tasks.delete(id);continue;}visible.push(binding.task);}
-          catch(failure){if(!(failure instanceof Fault))throw failure;}
+          if(!generations.has(binding.pluginId)){
+            try{generations.set(binding.pluginId,(await targetOf(binding.pluginId)).identity);}
+            catch(failure){if(!(failure instanceof Fault))throw failure;generations.set(binding.pluginId,null);}
+          }
+          const identity=generations.get(binding.pluginId);
+          if(identity===null)continue;
+          if(identity!==binding.identity){tasks.delete(id);continue;}
+          visible.push(binding.task);
         }
         return result({tasks:visible});
       }
@@ -156,6 +163,7 @@ export async function aggregateMcp(
         resourceTemplates.push({...entry,uriTemplate:mapped.uriTemplate});
       }
       if(Buffer.byteLength(JSON.stringify(resourceTemplates))>MAX_RESPONSE_BYTES)throw new Fault(413,'聚合资源模板超过上限');
+      if(failures.length)trace.mark('partial');
       session.templates=mapping;
       return result({resourceTemplates,...(failures.length&&{_meta:{'mcp-suite/discoveryFailures':failures}})});
     }

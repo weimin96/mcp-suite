@@ -136,7 +136,7 @@ async function upstream(t: TestContext) {
   const app = express();
   app.use(express.json());
   const calls: {plugin: string; method: string; auth?: string; session?: string; cookie?: string;
-    marker?: string; selector: unknown; rpc?: string; traceId?: string}[] = [];
+    marker?: string; selector: unknown; rpc?: string; traceId?: string; workspace?: string; workspaceKey?: string}[] = [];
   const sessions = new Map<string, {plugin: string; auth?: string; ready: boolean}>();
   let disconnected: (() => void) | undefined;
   const delayed=new Map<string,number>();const broken=new Set<string>();
@@ -150,6 +150,7 @@ async function upstream(t: TestContext) {
     calls.push({
       plugin, method: req.method, auth, session, cookie: req.get('cookie'),
       marker: req.get('x-private'), rpc: body?.method, selector: req.query.sessionId, traceId: req.get('x-mcp-trace-id'),
+      workspace: req.get('x-mcp-workspace-space'), workspaceKey: req.get('x-mcp-workspace-key-id'),
     });
     res.set({'Set-Cookie': 'upstream=private', 'X-Private': 'server-only'});
     const hook = beforeReply.get(body?.method);
@@ -617,7 +618,8 @@ test('correlated admin traces distinguish cache hits, transport rejection and bu
     }
     const name = path === '/mcp' ? f.alpha + '--businessFailure' : 'businessFailure';
     const call = await f.api(path, key, rpc('tools/call', {name, arguments: {value: 'private-fixture-body'}}),
-      {...session, 'x-mcp-trace-id': 'untrusted-caller-value'});
+      {...session, 'x-mcp-trace-id': 'untrusted-caller-value', 'x-mcp-workspace-space': 'client-space',
+        'x-mcp-workspace-key-id': 'client-key'});
     assert.equal((await call.json()).result.isError, true);
     const entry = await fetchTrace(call);
     assert.equal(entry.status, 'tool_error');
@@ -625,6 +627,8 @@ test('correlated admin traces distinguish cache hits, transport rejection and bu
     assert.equal(entry.plugins[0].version, '1.0.0');
     assert.equal(entry.plugins[0].upstreamCalls, 1);
     assert.equal(f.upstream.calls.at(-1)?.traceId, entry.traceId);
+    assert.equal(f.upstream.calls.at(-1)?.workspace, undefined);
+    assert.equal(f.upstream.calls.at(-1)?.workspaceKey, undefined);
     assert.deepEqual(entry.pluginIds, [f.alpha]);
     assert.ok(entry.stages.every((span: {durationMs: number}) => span.durationMs >= 0));
     const all = await (await f.api(traces + '?pluginId=' + f.alpha, f.admin)).text();
@@ -648,17 +652,28 @@ test('workspace dispatch uses the gateway, honors the dispatch fence and never r
   const f = await fixture(t);
   const {key, record} = await f.issue([f.alpha]);
   const credential = gatewayCredential(f.store, 'Bearer ' + key);
+  assert.equal(credential.kind, 'plugin');
+  if (credential.kind !== 'plugin') throw new Error('expected ordinary key');
   const invoke = f.gateway.runPluginTool;
   const signal = AbortSignal.timeout(5000);
   const discovered = await invoke(credential, f.alpha, {method: 'tools/list'}, signal);
   assert.deepEqual(discovered.tools, [{name: 'lookup', inputSchema: {type: 'object'}}]);
   const spec = {method: 'tools/call' as const, params: {name: 'lookup', arguments: {value: 'workspace'}}};
   await assert.rejects(invoke(credential, f.beta, spec, signal), /授权/);
+  f.resolutions.set(f.alpha, {mcpUrl: f.alphaUrl});
+  await assert.rejects(invoke(credential, f.alpha, spec, signal), /认证/);
+  f.resolutions.set(f.alpha, {mcpUrl: f.alphaUrl, upstreamToken: f.token});
   await assert.rejects(invoke(credential, f.alpha, spec, signal, () => { throw new Fault(409, '已取消'); }), /已取消/);
   assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 0);
   const reply = await invoke(credential, f.alpha, spec, signal);
   assert.deepEqual(reply.content, [{type: 'text', text: 'alpha:lookup:workspace'}]);
   assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 1);
+  const called = f.upstream.calls.find(call => call.rpc === 'tools/call')!;
+  assert.equal(called.workspace, credential.spaceId);
+  assert.equal(called.workspaceKey, record.id);
+  assert.ok(f.upstream.calls.filter(call => call.rpc !== 'tools/call').every(call =>
+    call.workspace === undefined && call.workspaceKey === undefined));
+  assert.equal(f.upstream.calls.filter(call => call.method === 'DELETE').length, 4);
   f.upstream.beforeReply.set('tools/call', () => revokePluginKey(f.store, record.id));
   await assert.rejects(invoke(credential, f.alpha, spec, signal), /授权/);
   assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 2);

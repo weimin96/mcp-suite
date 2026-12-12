@@ -18,6 +18,7 @@ const MAX_TTL = 30 * 60_000;
 const SESSION_ID = /^[!-~]{1,256}$/;
 
 export type Target = {url: string; token?: string; identity: string};
+export type WorkspacePrincipal = Readonly<{spaceId: string; keyId: string}>;
 export type Channel = {target: Omit<Target, 'token'>; upstreamId?: string; protocol?: string;capabilities?:Record<string,unknown>};
 export class PluginUnavailable extends Fault {
   constructor() { super(503, '插件 MCP 未就绪'); }
@@ -92,6 +93,12 @@ export class GatewaySessions {
     this.sessions.delete(session.id);
   }
 
+  assertOpen(session: Session) {
+    if (this.sessions.get(session.id) !== session || session.deadline <= Date.now()) {
+      throw new Fault(404, 'MCP 会话已关闭或已过期');
+    }
+  }
+
   revoke(owner: string) {
     for (const session of this.sessions.values()) {
       if (session.owner === owner) this.close(session);
@@ -99,7 +106,7 @@ export class GatewaySessions {
   }
 
   bind(session: Session, id: string, channel: Channel) {
-    if (this.sessions.get(session.id) !== session) throw new Fault(404, 'MCP 会话已关闭');
+    this.assertOpen(session);
     if (channel.upstreamId) {
       const now = Date.now();
       for (const [identity, expiresAt] of this.upstreamIds) {
@@ -167,10 +174,22 @@ export class UpstreamBudget {
 }
 export function upstreamRequest(
   target: Target, method: string, signal: AbortSignal,
-  {accept, body, upstreamId, protocol, cesiumSession, traceId}: {accept?: string; body?: unknown; upstreamId?: string; protocol?: string; cesiumSession?: string; traceId?: string} = {},
+  {accept, body, upstreamId, protocol, cesiumSession, traceId, workspace}: {
+    accept?: string; body?: unknown; upstreamId?: string; protocol?: string;
+    cesiumSession?: string; traceId?: string; workspace?: WorkspacePrincipal;
+  } = {},
 ) {
   const headers = new Headers({accept: accept ?? 'application/json, text/event-stream'});
   if (traceId) headers.set('X-MCP-Trace-Id', traceId);
+  // Both identifiers are generated from verified control-plane credentials.
+  // Never forward equivalent caller-supplied headers or use them as bearer auth.
+  if (workspace) {
+    if (!target.token || method !== 'POST' || (body as {method?: unknown})?.method !== 'tools/call') {
+      throw new Fault(403, '工作空间调用需要已认证的上游工具');
+    }
+    headers.set('X-MCP-Workspace-Space', workspace.spaceId);
+    headers.set('X-MCP-Workspace-Key-Id', workspace.keyId);
+  }
   if (target.token) headers.set('authorization', 'Bearer ' + target.token);
   if (upstreamId) headers.set('mcp-session-id', upstreamId);
   if (protocol) headers.set('mcp-protocol-version', protocol);
