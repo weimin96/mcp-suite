@@ -89,12 +89,12 @@ curl -fsS -X POST \
 ```sh
 # 不要求构建或启动 Cesium / Control Plane
 npm run build:openlayers
-node scripts/smoke-default-layer-trees.mjs --openlayers-only
+node scripts/smoke-default-layer-trees.mjs # Run in MCP App --openlayers-only
 
 # 验证两个产品分别发布、管理界面、权限、回滚和重启
 npm run build:control-plane
 npm run build:cesium
-node scripts/smoke-default-layer-trees.mjs
+node scripts/smoke-default-layer-trees.mjs # Run in MCP App
 ```
 
 单产品阶段检查实际 XYZ / WMS / WMTS 请求和 OpenLayers 画布像素。双产品阶段使用真实控制台、真实 MCP 资源签发的 Viewer 和独立发布内容；检查发布、刷新、切换、用户可见性和个人标记、产品间隔离及 SQLite 重启。它是本地功能验收，不代表已经构建 Docker 镜像、部署或完成线上验收。

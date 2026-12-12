@@ -8,7 +8,7 @@ import {join, resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
-import {adminClient, registerPlugin, setPluginState, waitForPlugin} from './register-product-plugins.mjs';
+import {adminClient, registerPlugin, setPluginState, waitForPlugin} from './plugin-admin-client.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const plugin = 'external.dbhub';

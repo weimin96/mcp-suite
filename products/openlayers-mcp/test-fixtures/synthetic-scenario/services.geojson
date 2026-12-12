@@ -1,7 +1,0 @@
-{
-  "type": "FeatureCollection",
-  "features": [
-    {"type":"Feature","id":"service-west","properties":{"code":"service-west"},"geometry":{"type":"Point","coordinates":[-31.009,12.001]}},
-    {"type":"Feature","id":"service-east","properties":{"code":"service-east"},"geometry":{"type":"Point","coordinates":[-30.991,12.001]}}
-  ]
-}

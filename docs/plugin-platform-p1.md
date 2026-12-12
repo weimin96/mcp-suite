@@ -139,7 +139,7 @@ node scripts/smoke-plugin-delivery.mjs
 MCP_SMOKE_SIGNED_UPGRADE=1 node scripts/smoke-plugin-container.mjs
 node scripts/smoke-plugin-managed-delivery.mjs
 node scripts/smoke-plugin-admin.mjs
-PPT_SMOKE_IMAGE=mcp-suite/ppt-mcp:0.2.0 node scripts/smoke-plugin-ppt-storage.mjs
+PPT_SMOKE_IMAGE=mcp-suite/ppt-mcp:0.2.0 node scripts/smoke-plugin-ppt-storage.mjs # Run in MCP App
 ```
 
 Docker smoke 使用唯一 fixture owner 和 Compose 项目，清理其专属资源。PPT MCP

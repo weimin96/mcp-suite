@@ -1,20 +1,26 @@
 {
   "name": "@mcp-suite/control-contracts",
   "version": "1.0.0",
-  "private": true,
   "type": "module",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "import": "./src/index.ts"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
     },
     "./plugin-manifest": {
-      "types": "./src/plugin-manifest.ts",
-      "import": "./src/plugin-manifest.ts"
+      "types": "./dist/plugin-manifest.d.ts",
+      "import": "./dist/plugin-manifest.js"
     },
     "./plugin-identity": {
-      "types": "./src/plugin-identity.ts",
-      "import": "./src/plugin-identity.ts"
+      "types": "./dist/plugin-identity.d.ts",
+      "import": "./dist/plugin-identity.js"
     }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist src/index.ts src/plugin-manifest.ts src/plugin-identity.ts",
+    "prepack": "npm run build"
   }
 }

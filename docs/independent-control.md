@@ -11,7 +11,7 @@
 ```sh
 npm ci
 npm run build:all
-npm run smoke:control
+npm run test:control-plane # Platform; product integration in MCP App
 ```
 
 验收会新建一个临时 SQLite 文件，并启动一个控制面和三个已构建的产品进程，一律使用随机回环端口。它不读取既有数据库文件或管理凭据。模型、Key、Viewer 和数据目录都是测试专用；退出时停止测试进程并删除临时数据。未构建产物会失败，不跳过。

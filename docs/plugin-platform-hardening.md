@@ -76,7 +76,7 @@ npm run build:all
 npm run test:all
 npm run typecheck:all
 node scripts/smoke-plugin-admin.mjs
-node scripts/smoke-plugin-ppt.mjs
+node scripts/smoke-plugin-ppt.mjs # Run in MCP App
 MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin-container.mjs
 ```
 

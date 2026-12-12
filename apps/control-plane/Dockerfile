@@ -2,7 +2,7 @@ FROM node:24-bookworm-slim AS build
 WORKDIR /suite
 COPY . .
 RUN npm ci --no-audit --no-fund
-RUN npm run build -w @mcp-suite/share-contracts && npm run build -w @mcp-suite/control-plane && npm prune --omit=dev --workspace @mcp-suite/control-plane --include-workspace-root=false
+RUN npm run build:control-plane && npm prune --omit=dev --workspace @mcp-suite/control-plane --include-workspace-root=false
 FROM node:24-bookworm-slim AS runtime
 WORKDIR /suite/apps/control-plane
 COPY --from=build /suite/node_modules /suite/node_modules

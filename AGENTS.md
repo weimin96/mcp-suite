@@ -1,27 +1,8 @@
 # MCP Suite 工程约束
 
-## 产品边界
-- `products/modra`、`products/cesium-mcp`、`products/openlayers-mcp` 是三个独立产品，保留各自领域模型、Runtime、Viewer、持久化、配置和发布生命周期。
-- 产品之间禁止直接依赖、导入源码或共享运行时状态；跨产品能力只能通过 `packages/` 中明确的公共合同和基础设施包实现。
-- `apps/control-plane` 是跨产品控制面，负责平台级 API Key、授权、产品注册和运行状态聚合；不得依赖任何一个产品的业务内核。
-- `packages/map-connection` 是地图连接公共源码唯一权威位置。浏览器只能导入浏览器入口，Node Runtime 只能导入服务端入口。
-- `packages/control-contracts` 只放跨产品控制面 DTO、Schema 和产品标识，不放 Modra 建模领域类型。
-
-## 构建与发布
-- 受托的代码开发由子代理执行，主线程负责协调、复验及集成；代码答疑与只读核查不在此范围。
-- 本仓库中已授权的开发改动通过适用验证后，按 DevSpace 流程自动提交并合并到本地 `main`，无需再次询问。验证失败、冲突或已有未提交变更时不要强行合并；推送、发布和部署仍需单独授权。
-- 根目录是唯一 npm Workspace 和 package-lock 权威位置；禁止在产品目录维护独立锁文件。
-- 每个产品必须提供独立的 dev、build、test、typecheck 和容器构建入口；产品发布互不强制联动。
-- 共享包变更必须触发其所有消费者的构建与测试，但不自动部署产品。
-- Docker build context 使用仓库根目录，Dockerfile 仍按产品独立维护。
-
-## 迁移与安全
-- 迁移期间旧仓库只读；不覆盖旧工作树，不擅自推送、部署或修改线上服务。
-- 不导入密钥、`.env`、运行数据、node_modules、构建产物和本机绝对路径。
-- API Key、签票、会话隔离与运行时授权语义在重构时必须保持；任何失败不得回退到旧鉴权路径。
-- 数据迁移必须具备备份、兼容性检查和可执行回滚步骤；新旧控制面不得并发写同一注册表。
-
-## 验证
-- 报告必须区分实现、构建、测试、真实浏览器验收、提交、部署状态。
-- 不伪造测试结果；失败项先定位并修复，不能通过跳过或放宽断言掩盖。
-- 项目级真实行为验证入口见 `.agents/skills/verify-mcp-suite/SKILL.md`；按用户任务选择相关 feature，不把源码确认、构建通过或 HTTP 受理当作业务验收通过。
+- 本仓库仅承载通用控制面、Runner、网关和平台 SDK；不得导入 MCP App 的业务源码或绑定其本机路径。
+- 插件领域模型、Runtime、Viewer、Manifest、产品镜像和业务发布脚本属于独立的 MCP App 仓库。
+- 跨仓库依赖通过版本化 SDK、Manifest 和网络合同；共享包保持唯一源码权威，不复制业务实现。
+- 本仓库根目录是唯一 npm Workspace 与锁文件权威位置。适用验证通过后按 DevSpace 流程提交并合并本地 main；不擅自推送或部署。
+- 保持 API Key、Space、签票、授权、资源和运行代际不变量。不得迁移或删除用户运行数据、覆盖其他工作树、回退鉴权。
+- 使用 npm run build:all、test:all、typecheck:all；真实 Runner/Docker/浏览器验收复用 scripts 中对应的隔离夹具。

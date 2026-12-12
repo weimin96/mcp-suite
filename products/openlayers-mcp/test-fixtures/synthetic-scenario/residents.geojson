@@ -1,9 +1,0 @@
-{
-  "type": "FeatureCollection",
-  "features": [
-    {"type":"Feature","id":7,"properties":{"demand":1,"sourceId":7},"geometry":{"type":"Point","coordinates":[-31.012,12.002]}},
-    {"type":"Feature","id":"R-7","properties":{"demand":2,"sourceId":"7"},"geometry":{"type":"Point","coordinates":[-31.005,11.997]}},
-    {"type":"Feature","id":8,"properties":{"demand":3,"sourceId":8},"geometry":{"type":"Point","coordinates":[-30.996,12.003]}},
-    {"type":"Feature","id":9,"properties":{"demand":4,"sourceId":9},"geometry":{"type":"Point","coordinates":[-30.988,11.997]}}
-  ]
-}

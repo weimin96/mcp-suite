@@ -1,9 +1,0 @@
-.git
-node_modules
-data
-.env
-.env.*
-**/target
-**/dist
-*.log
-.DS_Store

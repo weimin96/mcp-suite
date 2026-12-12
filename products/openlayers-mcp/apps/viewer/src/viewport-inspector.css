@@ -1,7 +1,0 @@
-.viewport-row { flex-wrap:wrap; }
-.layer-viewport-status { order:9; flex-basis:100%; font-size:.74rem; color:#48556b; overflow-wrap:anywhere; padding-bottom:.4rem; }
-#viewport-inspect { box-sizing:border-box; max-width:min(36rem,94vw); max-height:80vh; padding:1.15rem; border:1px solid #c6d1de; border-radius:.75rem; overflow:auto; color:#243043; }
-#viewport-inspect dl { display:grid; grid-template-columns:minmax(3rem,1fr) minmax(4rem,2fr); gap:.4rem .75rem; overflow-wrap:anywhere; }
-#viewport-inspect dt { font-weight:600; }
-#viewport-inspect dd { margin:0; white-space:pre-wrap; }
-#viewport-inspect footer { display:flex; flex-wrap:wrap; gap:.5rem; justify-content:end; }

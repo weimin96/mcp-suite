@@ -1,9 +1,0 @@
-FROM nginx:1.28-alpine
-
-COPY products/cesium-mcp/deploy/nginx/nginx.conf /etc/nginx/nginx.conf
-COPY products/cesium-mcp/deploy/nginx/configure-embedding.sh /usr/local/bin/configure-embedding.sh
-
-EXPOSE 8080
-USER 101:101
-ENTRYPOINT ["/bin/sh", "/usr/local/bin/configure-embedding.sh"]
-CMD ["nginx", "-g", "daemon off;"]

@@ -1,6 +1,0 @@
-{
-  "type": "FeatureCollection",
-  "features": [
-    {"type":"Feature","id":"connector","properties":{"kind":"connector"},"geometry":{"type":"LineString","coordinates":[[-31.013,12],[-30.987,12]]}}
-  ]
-}
