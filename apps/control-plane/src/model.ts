@@ -1,5 +1,5 @@
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
-import {controlProducts,hasControlKeyPrefix,isControlProduct,isControlUuid,readRuntimeHeartbeat,type ControlProduct} from '@mcp-suite/control-contracts';
+import {controlProducts,defaultLegacyGrants,isLegacyProductKey,supportsLegacyGrants,hasControlKeyPrefix,isControlProduct,isControlUuid,readRuntimeHeartbeat,type ControlProduct} from '@mcp-suite/control-contracts';
 
 export {controlProducts,type ControlProduct};
 export class Fault extends Error {
@@ -31,12 +31,12 @@ export function importRegistry(raw:unknown):Key[]{
   return value.keys.map(row=>{
     if(!row||!isControlUuid(row.id)||!isControlUuid(row.spaceId)||typeof row.keyHash!=='string'||!/^[0-9a-f]{64}$/.test(row.keyHash)||
       typeof row.name!=='string'||!row.name.trim()||row.name.length>80||typeof row.keyHint!=='string'||row.keyHint.length>96||
-      (!row.keyHint.startsWith('modra_sk_')&&!row.keyHint.startsWith('mcpctl_'))||typeof row.enabled!=='boolean'||
+      (!isLegacyProductKey(row.keyHint)&&!row.keyHint.startsWith('mcpctl_'))||typeof row.enabled!=='boolean'||
       typeof row.createdAt!=='string'||!Number.isFinite(Date.parse(row.createdAt)))throw new Fault(400,'无效的注册表记录');
     const id=row.id.toLowerCase(); if(ids.has(id)||hashes.has(row.keyHash))throw new Fault(400,'注册表存在重复 ID 或摘要');
     hashes.add(row.keyHash);ids.add(id);
-    const grants=value.version===1?['modra'] as ControlProduct[]:grantsOf(row.grants);
-    if(row.keyHint.startsWith('modra_sk_')&&grants.some(p=>p!=='modra'))throw new Fault(400,'旧式 Key 不可授权地图产品');
+    const grants=value.version===1?defaultLegacyGrants():grantsOf(row.grants);
+    if(!supportsLegacyGrants(row.keyHint,grants))throw new Fault(400,'旧式 Key 不可授权地图产品');
     return {id,name:row.name,keyHash:row.keyHash,keyHint:row.keyHint,enabled:row.enabled,createdAt:row.createdAt,spaceId:row.spaceId.toLowerCase(),grants};
   });
 }

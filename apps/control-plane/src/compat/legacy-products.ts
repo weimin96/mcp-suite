@@ -14,3 +14,6 @@ export function legacyProduct({manifest}:{manifest:{id:string;legacyProduct?:unk
 export function isLegacyPlugin(id:string) {
   return legacyProduct({manifest:{id}})!==undefined;
 }
+
+/** The legacy Viewer contract is deliberately not part of plugin manifests. */
+export const legacyViewerRequestHeaders=['x-cesium-session-id'] as const;
