@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {createServer} from 'node:http';
 import {generateKeyPairSync, randomBytes} from 'node:crypto';
 import {once} from 'node:events';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -15,7 +17,7 @@ import {PluginTrustPolicy} from '../src/plugin-trust.js';
 
 // Instrument only our disposable Store connection. Count executed SELECTs,
 // including prepared-statement reuse; never record SQL bindings or payloads.
-function counter(store: Store) {
+function counter(store: Store, include: () => boolean = () => true) {
   let reads = 0, proofs = 0;
   store.pluginAccessRead(db => {
     const prepare = db.prepare.bind(db);
@@ -25,8 +27,10 @@ function counter(store: Store) {
         for (const method of ['get', 'all', 'iterate'] as const) {
           const original = statement[method];
           Object.defineProperty(statement, method, {value: (...args: unknown[]) => {
-            reads++;
-            if (/\bmcp_plugin_releases\b/i.test(sql)) proofs++;
+            if (include()) {
+              reads++;
+              if (/\bmcp_plugin_releases\b/i.test(sql)) proofs++;
+            }
             return Reflect.apply(original, statement, args);
           }});
         }
@@ -83,7 +87,10 @@ export function measureGateway(n: 1 | 4) {
     const token = randomBytes(32).toString('hex');
     const trustPolicy = new PluginTrustPolicy(store, {MCP_CONTROL_PLUGIN_REQUIRE_SIGNED: '1'});
     const controller = new PluginRuntimeController(store, {trustPolicy, masterKey: randomBytes(32), pollMs: 60_000});
-    const server = makeApp(store, config({MCP_CONTROL_ADMIN_TOKEN: admin}), controller).listen(0, '127.0.0.1');
+    // Exclude background health polling even when CI pauses the request.
+    const scope = new AsyncLocalStorage<boolean>();
+    const app = makeApp(store, config({MCP_CONTROL_ADMIN_TOKEN: admin}), controller);
+    const server = createServer((req, res) => scope.run(true, () => app(req, res))).listen(0, '127.0.0.1');
     let upstream: Awaited<ReturnType<typeof startPlugin>> | undefined;
     try {
       await once(server, 'listening');
@@ -129,7 +136,7 @@ export function measureGateway(n: 1 | 4) {
       assert.ok(session && (await init.json()).result);
       const ready = await req('/mcp', key, {jsonrpc: '2.0', method: 'notifications/initialized'}, session);
       assert.equal(ready.status, 202);
-      const count = counter(store);
+      const count = counter(store, () => scope.getStore() === true);
       const rpc = (method: string, params = {}) => count(async () => {
         const reply = await req('/mcp', key, {jsonrpc: '2.0', id: 2, method, params}, session);
         assert.equal(reply.status, 200);

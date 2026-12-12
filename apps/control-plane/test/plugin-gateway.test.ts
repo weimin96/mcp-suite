@@ -13,6 +13,7 @@ import {digest, Fault} from '../src/model.js';
 import {gatewayCredential, hasPluginGrant, issuePluginKey, pluginKeys, revokePluginKey} from '../src/plugin-access.js';
 import {mountPluginGateway, type PluginGatewayController} from '../src/plugin-gateway.js';
 import {GatewaySessions,UpstreamBudget} from '../src/plugin-gateway-transport.js';
+import {GatewayTraces} from '../src/plugin-gateway-trace.js';
 
 const PROTOCOL = '2025-11-25';
 const initialize = {jsonrpc: '2.0', id: 1, method: 'initialize', params: {
@@ -135,10 +136,11 @@ async function upstream(t: TestContext) {
   const app = express();
   app.use(express.json());
   const calls: {plugin: string; method: string; auth?: string; session?: string; cookie?: string;
-    marker?: string; selector: unknown; rpc?: string}[] = [];
+    marker?: string; selector: unknown; rpc?: string; traceId?: string}[] = [];
   const sessions = new Map<string, {plugin: string; auth?: string; ready: boolean}>();
   let disconnected: (() => void) | undefined;
   const delayed=new Map<string,number>();const broken=new Set<string>();
+  const beforeReply = new Map<string, () => void>();
   let simultaneous=0,peak=0;
   app.all('/:plugin/mcp', async (req, res) => {
     const plugin = req.params.plugin;
@@ -147,9 +149,11 @@ async function upstream(t: TestContext) {
     const session = req.get('mcp-session-id');
     calls.push({
       plugin, method: req.method, auth, session, cookie: req.get('cookie'),
-      marker: req.get('x-private'), rpc: body?.method, selector: req.query.sessionId,
+      marker: req.get('x-private'), rpc: body?.method, selector: req.query.sessionId, traceId: req.get('x-mcp-trace-id'),
     });
     res.set({'Set-Cookie': 'upstream=private', 'X-Private': 'server-only'});
+    const hook = beforeReply.get(body?.method);
+    if (hook) { beforeReply.delete(body.method); hook(); }
     if (body?.method === 'initialize') {
       const id = randomUUID();
       sessions.set(id, {plugin, auth, ready: false});
@@ -197,6 +201,8 @@ async function upstream(t: TestContext) {
       if(body.params.taskId!=='fixture-task')return res.status(400).end();
       result={content:[{type:'text',text:plugin+' task complete'}],_meta:{'io.modelcontextprotocol/related-task':{taskId:'fixture-task'}}};
     } else if (body.method === 'tools/call') {
+      if (body.params.name === 'businessFailure') return res.json({jsonrpc: '2.0', id: body.id,
+        result: {isError: true, content: [{type: 'text', text: body.params.arguments?.value}]}});
       if(body.params?.task){
         return res.json({jsonrpc:'2.0',id:body.id,result:{task:{taskId:'fixture-task',status:'working',ttl:60000,createdAt:new Date().toISOString(),lastUpdatedAt:new Date().toISOString()}}});
       }
@@ -220,7 +226,7 @@ async function upstream(t: TestContext) {
   });
   const origin = await listen(t, app);
   return {
-    origin, calls, delayed, broken,peak:()=>peak,onDisconnect: () => new Promise<void>(resolve => { disconnected = resolve; }),
+    origin, calls, delayed, broken, beforeReply, peak:()=>peak,onDisconnect: () => new Promise<void>(resolve => { disconnected = resolve; }),
   };
 }
 
@@ -260,7 +266,7 @@ async function fixture(t: TestContext) {
   register(legacyId, legacyUrl, ['mcp']);
   register(shadow, legacyUrl, ['mcp']);
   const app = express();
-  mountPluginGateway(app, store, {resolve: async id => resolutions.get(id)}, {
+  const gateway = mountPluginGateway(app, store, {resolve: async id => resolutions.get(id)}, {
     admin, legacyMcpUrls: new Map([['openlayers', legacyUrl]]),
   });
   const onError: ErrorRequestHandler = (error, _req, res, _next) => {
@@ -285,7 +291,7 @@ async function fixture(t: TestContext) {
     return response.json() as Promise<{key: string; record: {id: string; grants: string[]}}>;
   };
   return {store, alpha, beta, legacyId, shadow, alphaUrl, token, admin, origin, keyPath,
-    upstream: upstreamA, legacy, legacyUrl, resolutions, api, issue, register};
+    upstream: upstreamA, legacy, legacyUrl, resolutions, api, issue, register, gateway};
 }
 
 test('admin key pages keep full grants, empty grants and revoked records in a stable order', async t => {
@@ -520,4 +526,140 @@ test('aggregate resources/templates and same-request progress use real upstream 
  assert.ok((await call('resources/read',{uri:a})).error);
  assert.ok((await call('tasks/get',{taskId:taskA.taskId})).error);
  assert.equal((await call('tasks/list')).result.tasks.length,1);
+});
+
+async function startSession(f: Awaited<ReturnType<typeof fixture>>, key: string, path = '/mcp') {
+  const init = await f.api(path, key, initialize);
+  assert.equal(init.status, 200);
+  await init.text();
+  const headers = {'mcp-session-id': init.headers.get('mcp-session-id')!};
+  assert.equal((await f.api(path, key, initialized, headers)).status, 202);
+  return headers;
+}
+
+test('authorization is renewed after initialization, before dispatch and before returning upstream results', async t => {
+  const f = await fixture(t);
+  for (const stage of ['initialize', 'notifications/initialized', 'tools/call']) {
+    const {key, record} = await f.issue([f.alpha]);
+    const session = await startSession(f, key);
+    f.upstream.beforeReply.set(stage, () => revokePluginKey(f.store, record.id));
+    const before = f.upstream.calls.length;
+    const response = await f.api('/mcp', key, rpc('tools/call', {name: f.alpha + '--lookup',
+      arguments: {value: 'must-never-return'}}), session);
+    const reply = await response.json();
+    assert.match(reply.error.message, /授权/);
+    assert.equal(reply.result, undefined);
+    assert.doesNotMatch(JSON.stringify(reply), /must-never-return/);
+    assert.deepEqual(f.upstream.calls.slice(before).map(c => c.rpc),
+      ['initialize', 'notifications/initialized', 'tools/call'].slice(0,
+        ['initialize', 'notifications/initialized', 'tools/call'].indexOf(stage) + 1));
+  }
+  const {key} = await f.issue([f.alpha]);
+  const path = '/mcp/' + f.alpha, session = await startSession(f, key, path);
+  f.upstream.beforeReply.set('tools/call', () => {
+    f.store.setPluginDesiredState(f.alpha, 'disabled');
+    f.store.setPluginDesiredState(f.alpha, 'enabled');
+  });
+  const response = await f.api(path, key, rpc('tools/call', {name: 'lookup', arguments: {value: 'old-result'}}), session);
+  assert.equal(response.status, 404);
+  assert.doesNotMatch(await response.text(), /old-result/);
+});
+
+test('an idle SSE channel closes after revocation without waiting for an upstream event', async t => {
+  const f = await fixture(t);
+  const {key, record} = await f.issue([f.alpha]);
+  const path = '/mcp/' + f.alpha;
+  const session = await startSession(f, key, path);
+  const disconnected = f.upstream.onDisconnect();
+  const stream = await f.api(path, key, undefined, {...session, accept: 'text/event-stream'});
+  const reader = stream.body!.getReader();
+  assert.equal((await reader.read()).done, false);
+  revokePluginKey(f.store, record.id);
+  const timeout = AbortSignal.timeout(4000);
+  await Promise.race([disconnected, new Promise((_, reject) =>
+    timeout.addEventListener('abort', () => reject(timeout.reason), {once: true}))]);
+  await reader.cancel().catch(() => {});
+});
+
+test('correlated admin traces distinguish cache hits, transport rejection and business failure without storing content', async t => {
+  const f = await fixture(t);
+  const {key} = await f.issue([f.alpha]);
+  const traces = '/api/admin/plugin-traces';
+  const invalid = await f.api('/mcp', 'invalid-key', initialize);
+  assert.equal(invalid.status, 401);
+  assert.equal((await f.api(traces, key)).status, 401);
+  assert.equal((await f.api(traces + '?traceId=invalid', f.admin)).status, 400);
+  assert.equal((await f.api(traces + '?limit=201', f.admin)).status, 400);
+  const fetchTrace = async (reply: Response) => {
+    const id = reply.headers.get('x-mcp-trace-id');
+    assert.ok(id && id !== 'untrusted-caller-value');
+    const response = await f.api(traces + '?traceId=' + id, f.admin);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const rows = await response.json();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].traceId, id);
+    return rows[0];
+  };
+  const rejected = await fetchTrace(invalid);
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.stages[0].failures, 1);
+  for (const path of ['/mcp', '/mcp/' + f.alpha]) {
+    const session = await startSession(f, key, path);
+    if (path === '/mcp') {
+      const discovery = await f.api(path, key, rpc('tools/list'), session);
+      await discovery.json();
+      assert.equal((await fetchTrace(discovery)).plugins[0].upstreamCalls, 3);
+      const warmed = await f.api(path, key, rpc('tools/list'), session);
+      await warmed.json();
+      const cached = await fetchTrace(warmed);
+      assert.equal(cached.plugins[0].upstreamCalls, 0);
+      assert.ok(cached.stages.some((s: {stage: string}) => s.stage === 'authorization'));
+    }
+    const name = path === '/mcp' ? f.alpha + '--businessFailure' : 'businessFailure';
+    const call = await f.api(path, key, rpc('tools/call', {name, arguments: {value: 'private-fixture-body'}}),
+      {...session, 'x-mcp-trace-id': 'untrusted-caller-value'});
+    assert.equal((await call.json()).result.isError, true);
+    const entry = await fetchTrace(call);
+    assert.equal(entry.status, 'tool_error');
+    assert.equal(entry.method, 'tools/call');
+    assert.equal(entry.plugins[0].version, '1.0.0');
+    assert.equal(entry.plugins[0].upstreamCalls, 1);
+    assert.equal(f.upstream.calls.at(-1)?.traceId, entry.traceId);
+    assert.deepEqual(entry.pluginIds, [f.alpha]);
+    assert.ok(entry.stages.every((span: {durationMs: number}) => span.durationMs >= 0));
+    const all = await (await f.api(traces + '?pluginId=' + f.alpha, f.admin)).text();
+    for (const forbidden of [key, f.admin, f.token, f.alphaUrl, session['mcp-session-id'], 'businessFailure',
+      'private-fixture-body', 'untrusted-caller-value', 'invalid-key']) assert.ok(!all.includes(forbidden));
+  }
+});
+
+test('trace storage is bounded, excludes arbitrary method names, and closes once', () => {
+  const ledger = new GatewayTraces();
+  const first = ledger.open('direct');
+  first.method('private-fixture'); first.finish(401); first.finish(500);
+  assert.equal(ledger.recent({}).length, 1);
+  assert.equal(ledger.recent({})[0].method, 'other');
+  for (let i = 0; i < 512; i++) ledger.open('aggregate').finish(200);
+  assert.deepEqual(ledger.recent({traceId: first.id}), []);
+  assert.equal(ledger.recent({limit: '200'}).length, 200);
+});
+
+test('workspace dispatch uses the gateway, honors the dispatch fence and never retries a tool', async t => {
+  const f = await fixture(t);
+  const {key, record} = await f.issue([f.alpha]);
+  const credential = gatewayCredential(f.store, 'Bearer ' + key);
+  const invoke = f.gateway.runPluginTool;
+  const signal = AbortSignal.timeout(5000);
+  const discovered = await invoke(credential, f.alpha, {method: 'tools/list'}, signal);
+  assert.deepEqual(discovered.tools, [{name: 'lookup', inputSchema: {type: 'object'}}]);
+  const spec = {method: 'tools/call' as const, params: {name: 'lookup', arguments: {value: 'workspace'}}};
+  await assert.rejects(invoke(credential, f.beta, spec, signal), /授权/);
+  await assert.rejects(invoke(credential, f.alpha, spec, signal, () => { throw new Fault(409, '已取消'); }), /已取消/);
+  assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 0);
+  const reply = await invoke(credential, f.alpha, spec, signal);
+  assert.deepEqual(reply.content, [{type: 'text', text: 'alpha:lookup:workspace'}]);
+  assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 1);
+  f.upstream.beforeReply.set('tools/call', () => revokePluginKey(f.store, record.id));
+  await assert.rejects(invoke(credential, f.alpha, spec, signal), /授权/);
+  assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 2);
 });
