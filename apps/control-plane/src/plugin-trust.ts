@@ -4,7 +4,8 @@ import {controlProducts} from '@mcp-suite/control-contracts';
 import {readReleaseProof, type ProofSource} from './access/release-proof.js';
 import {Fault} from './model.js';
 
-export const canonical=(value:unknown):string=>Array.isArray(value)?`[${value.map(canonical).join(',')}]`:value&&typeof value==='object'?`{${Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical((value as Record<string,unknown>)[k])).join(',')}}`:JSON.stringify(value);
+import {canonical} from '@mcp-suite/control-contracts/plugin-release';
+export {canonical};
 type ReleaseProof={manifest:PluginManifest;digest:string;signer:string;signature:string;publicKey:string};
 export function trustedPluginKeys(raw=process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS??'[]'){
   let keys:unknown;
