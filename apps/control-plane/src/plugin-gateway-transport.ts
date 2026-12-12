@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import type {Response as ExpressResponse} from 'express';
+import type {GatewayTrace} from './plugin-gateway-trace.js';
 import type {TaskBinding} from './plugin-task-bindings.js';
 import type {ResourceTemplateBinding} from './plugin-resource-templates.js';
 import {digest, Fault} from './model.js';
@@ -166,9 +167,10 @@ export class UpstreamBudget {
 }
 export function upstreamRequest(
   target: Target, method: string, signal: AbortSignal,
-  {accept, body, upstreamId, protocol, cesiumSession}: {accept?: string; body?: unknown; upstreamId?: string; protocol?: string; cesiumSession?: string} = {},
+  {accept, body, upstreamId, protocol, cesiumSession, traceId}: {accept?: string; body?: unknown; upstreamId?: string; protocol?: string; cesiumSession?: string; traceId?: string} = {},
 ) {
   const headers = new Headers({accept: accept ?? 'application/json, text/event-stream'});
+  if (traceId) headers.set('X-MCP-Trace-Id', traceId);
   if (target.token) headers.set('authorization', 'Bearer ' + target.token);
   if (upstreamId) headers.set('mcp-session-id', upstreamId);
   if (protocol) headers.set('mcp-protocol-version', protocol);
@@ -198,7 +200,12 @@ export function discard(response: globalThis.Response) {
   if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
 }
 
-export async function forwardMcp(upstream: globalThis.Response, res: ExpressResponse, signal: AbortSignal) {
+export async function forwardMcp(upstream: globalThis.Response, res: ExpressResponse, signal: AbortSignal,
+  {trace, check, tool}: {trace: GatewayTrace; check: () => Promise<void>; tool: boolean}) {
+  // A successful upstream POST does not authorize returning bytes after a
+  // revocation, a reconnect to another generation, or a session transfer.
+  await check();
+  trace.responding();
   const type = mediaType(upstream);
   res.status(upstream.status);
   if (upstream.status === 202 || upstream.status === 204 || upstream.status === 205) {
@@ -218,12 +225,56 @@ export async function forwardMcp(upstream: globalThis.Response, res: ExpressResp
     res.flushHeaders();
   }
   const source = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
-  await pipeline(source, async function* (chunks) {
-    let size = 0;
-    for await (const chunk of chunks) {
-      size += chunk.length;
-      if (size > MAX_RESPONSE_BYTES) throw new Fault(502, '上游 MCP 响应过大');
-      yield chunk;
+  // Also check idle connections: revocation must not require another event.
+  let checking: Promise<void> | undefined;
+  const verify = () => checking ??= check().finally(() => { checking = undefined; });
+  const timer = setInterval(() => {
+    if (!checking) void verify().catch(error => source.destroy(error));
+  }, 2000);
+  timer.unref();
+  const observe = tool && upstream.ok ? observeReply(type, trace) : undefined;
+  try {
+    await pipeline(source, async function* (chunks) {
+      let size = 0;
+      for await (const chunk of chunks) {
+        size += chunk.length;
+        if (size > MAX_RESPONSE_BYTES) throw new Fault(502, '上游 MCP 响应过大');
+        await verify();
+        observe?.(chunk);
+        yield chunk;
+      }
+      observe?.();
+    }, res, {signal});
+  } finally { clearInterval(timer); }
+}
+
+// Pass-through responses are not transformed or persisted. Inspect only
+// bounded JSON envelopes to distinguish MCP failures from HTTP 200 transport.
+function observeReply(type: string, trace: GatewayTrace) {
+  const decoder = new TextDecoder();
+  let pending = '';
+  const inspect = (raw: string) => {
+    let value: {error?: unknown; result?: {isError?: unknown}} | null;
+    try { value = JSON.parse(raw); }
+    catch { return; } // Raw transport can legally carry non-RPC SSE events.
+    if (value?.error) trace.mark('upstream_error');
+    else if (value?.result?.isError === true) trace.mark('tool_error');
+  };
+  let overLimit = false;
+  return (chunk?: Uint8Array) => {
+    if (overLimit) return;
+    pending += decoder.decode(chunk, {stream: chunk !== undefined});
+    if (pending.length > 256 * 1024) { pending = ''; overLimit = true; return; }
+    if (type === 'application/json') {
+      if (!chunk) inspect(pending);
+      return;
     }
-  }, res, {signal});
+    let delimiter: RegExpExecArray | null;
+    while ((delimiter = /\r?\n\r?\n|\r\r/.exec(pending))) {
+      const data = pending.slice(0, delimiter.index).split(/\r\n|\n|\r/).filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5)).join('\n');
+      pending = pending.slice(delimiter.index + delimiter[0].length);
+      if (data) inspect(data);
+    }
+  };
 }
