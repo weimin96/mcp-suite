@@ -4,6 +4,7 @@ import {runtimeExecutor,type RuntimeExecutor} from './plugin-runtime-executor.js
 import {PluginRepository} from './plugins.js';
 import {verifyPluginReadiness,type ReadinessProof} from './plugin-upgrade-readiness.js';
 import {UpgradeOperation} from './plugin-upgrade-operation.js';
+import {isLegacyPlugin} from './compat/legacy-products.js';
 import {setTimeout as sleep} from 'node:timers/promises';
 import type {
   PluginDesiredState, PluginManifest, PluginObservedState, PluginRegistration,
@@ -99,7 +100,8 @@ function targets(manifest: PluginManifest, upstreamToken?: string, hostPort?: nu
 
 async function probe(url: string, target: PluginTarget, signal: AbortSignal) {
   const healthOrigin = new URL(url).origin;
-  const authenticatedOrigin = [target.mcpUrl, target.appUrl].some(endpoint => endpoint && new URL(endpoint).origin === healthOrigin);
+  // An independently hosted Viewer is not an MCP credential recipient.
+  const authenticatedOrigin = target.mcpUrl && new URL(target.mcpUrl).origin === healthOrigin;
   let response: Response;
   try {
     response = await fetch(url, {
@@ -320,10 +322,10 @@ export class PluginRuntimeController {
       }
       if(manifest.runtime.kind==='remote'&&desiredState==='enabled')configuration=this.config.runtime(id);
       const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort);
-      // A signed release (including a manually activated one), or any explicit
-      // readiness contract, must pass a protocol gate *before* becoming ready.
-      // Unpackaged legacy registrations can have user-bound authentication only.
-      observed.requiresProof??=Boolean(manifest.readiness)||this.store.pluginAccessRead(db=>Boolean(
+      // A user-bound legacy adapter can only be tested using a user's key.
+      // All native plugins, signed versions and explicit readiness contracts
+      // must pass the protocol gate, including manually activated versions.
+      observed.requiresProof??=!isLegacyPlugin(id)||Boolean(manifest.readiness)||this.store.pluginAccessRead(db=>Boolean(
         db.prepare('SELECT 1 FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,manifest.version)));
       const fallback=observed.requiresProof?undefined:target.mcpUrl??target.appUrl;
       const endpoint=healthUrl??fallback;

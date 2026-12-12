@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
+import {pluginManagementTag} from '../packages/plugin-sdk/src/index.mjs';
 const expectBlocked=process.env.MCP_SMOKE_EXPECT_MANAGED_BLOCKED==='1';
 const dir=await mkdtemp(join(tmpdir(),'mcp-managed-delivery-')),bundle=join(dir,'bundle'),root=join(dir,'install');
 const project='mcp-managed-fixture-'+randomBytes(5).toString('hex');
@@ -39,6 +40,14 @@ try{
   await writeFile(join(imageDir,'Dockerfile'),'FROM node:22-bookworm\nCOPY app.cjs /app.cjs\nCMD ["node","/app.cjs"]\n');
   await writeFile(join(imageDir,'app.cjs'),`const {createServer}=require('node:http');const {connect}=require('node:net');
 createServer(async(q,r)=>{
+ if(q.url==='/mcp'&&q.method==='POST'){
+  let text='';for await(const chunk of q)text+=chunk;
+  const {id,method}=JSON.parse(text);
+  if(method==='notifications/initialized'){r.writeHead(202).end();return;}
+  if(method!=='initialize'&&method!=='tools/list'){r.writeHead(400).end();return;}
+  const result=method==='initialize'?{protocolVersion:'2025-11-25',serverInfo:{name:'managed',version:'1'},capabilities:{tools:{}}}:{tools:[]};
+  r.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({jsonrpc:'2.0',id,result}));return;
+ }
  if(q.url!='/health'){r.writeHead(404);r.end();return}
  try{for(const key of ['MCP_RESOURCE_POSTGRES_URL','MCP_RESOURCE_REDIS_URL']){const url=new URL(process.env[key]);await new Promise((ok,bad)=>{const s=connect({host:url.hostname,port:Number(url.port)});s.setTimeout(1500);s.once('connect',()=>{s.destroy();ok()});s.once('error',bad);s.once('timeout',()=>{s.destroy();bad(Error('timeout'))})})}r.end('ok')}catch{r.writeHead(503);r.end('not ready')}
 }).listen(8080,'0.0.0.0')`);
@@ -69,15 +78,15 @@ createServer(async(q,r)=>{
     assert.equal(installed.status,0,installed.stderr);
     // Use the controller itself for the local admin call, even on hosts that
     // cannot expose the host network outside their VM.
-    const api=(path,method='GET',body)=>JSON.parse(compose('exec','-T','control-plane','node','-e','const [path,method,body]=process.argv.slice(1);fetch("http://127.0.0.1:"+process.env.MCP_CONTROL_PORT+"/api/admin/"+path,{method,headers:{Authorization:"Bearer "+process.env.MCP_CONTROL_ADMIN_TOKEN,"content-type":"application/json"},...(body?{body}:{})}).then(async r=>{const text=await r.text();if(!r.ok)throw Error(text);console.log(text)})',path,method,body===undefined?'':JSON.stringify(body)));
+    const api=(path,method='GET',body,expected)=>JSON.parse(compose('exec','-T','control-plane','node','-e','const [path,method,body,tag]=process.argv.slice(1);fetch("http://127.0.0.1:"+process.env.MCP_CONTROL_PORT+"/api/admin/"+path,{method,headers:{Authorization:"Bearer "+process.env.MCP_CONTROL_ADMIN_TOKEN,"content-type":"application/json",...(tag&&{"If-Match":tag})},...(body?{body}:{})}).then(async r=>{const text=await r.text();if(!r.ok)throw Error(text);console.log(text)})',path,method,body===undefined?'':JSON.stringify(body),expected?pluginManagementTag(expected):''));
     const pinned=run('docker',['image','inspect','--format','{{index .RepoDigests 0}}',fixture]).trim();
     api('plugin-packages','POST',{package:await signedPackage({schemaVersion:1,id:'fixture.managed',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:pinned,port:8080,healthPath:'/health'},resources:{services:['postgres','redis']}})});
-    api('plugins/fixture.managed/desired-state','PUT',{desiredState:'enabled'});
+    api('plugins/fixture.managed/desired-state','PUT',{desiredState:'enabled'},api('plugins/fixture.managed'));
     const wait=async(state)=>{for(let i=0;i<160;i++){const r=api('plugins/fixture.managed');if(r.observedState===state)return r;await new Promise(r=>setTimeout(r,250));}throw Error('plugin did not reach '+state);};
     await wait('ready');
     const resources=api('plugins/fixture.managed/resources');assert.equal(resources.filter(r=>r.mode==='managed').length,2);
     owner=new URL(resources.find(r=>r.kind==='postgres').endpoint).hostname.match(/^mcp-resource-([a-f0-9]{32})-postgres$/)?.[1];assert.ok(owner);
-    api('plugins/fixture.managed/desired-state','PUT',{desiredState:'disabled'});await wait('stopped');
+    api('plugins/fixture.managed/desired-state','PUT',{desiredState:'disabled'},api('plugins/fixture.managed'));await wait('stopped');
     console.log('PASS managed offline deployment, automatic resource allocation, readiness and coordinated stop');
   }
 }finally{

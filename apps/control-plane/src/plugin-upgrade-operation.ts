@@ -50,10 +50,21 @@ export class UpgradeOperation {
     return row;
   }
   transition(db:DatabaseSync,step:ActivePhase|Terminal,patch:Verification={},error?:string) {
-    const previous=this.ensure(db).phase as ActivePhase;
+    const active=this.ensure(db);
+    const previous=active.phase as ActivePhase;
     if(!next[previous]?.includes(step))conflict();
     const terminal=step==='succeeded'||step==='rolled_back'||step==='failed';
-    if(step==='succeeded'&&!patch.candidate||step==='rolled_back'&&!patch.rollback)conflict();
+    if(step==='succeeded'||step==='rolled_back'){
+      // No external completion may re-open traffic on a different generation,
+      // even between waitForState and the terminal write transaction.
+      const evidence=step==='succeeded'?patch.candidate:patch.rollback;
+      const version=step==='succeeded'?active.to_version:active.from_version;
+      if(!evidence||evidence.version!==version||!evidence.checks.length||!db.prepare(`SELECT 1 FROM mcp_plugins p
+        JOIN mcp_plugin_runtime_observation o ON o.plugin_id=p.id AND o.runtime_owner=p.runtime_owner
+          AND o.runtime_revision=p.runtime_revision AND o.phase='ready'
+        WHERE p.id=? AND p.runtime_owner=? AND p.runtime_revision=? AND p.desired_state='enabled'
+          AND json_extract(p.manifest,'$.version')=?`).get(this.id,this.owner,evidence.runtimeRevision,evidence.version))conflict();
+    }
     if(step==='failed')new PluginRepository(db).setDesiredState(this.id,'disabled');
     const result=db.prepare(`UPDATE mcp_plugin_upgrades SET phase=?,status=?,error=COALESCE(?,error),
       proof=json_patch(COALESCE(proof,'{}'),?),updated_at=?

@@ -29,6 +29,21 @@ WHEN old.phase<>new.phase OR old.status<>new.status OR old.operation_id<>new.ope
   VALUES(new.plugin_id,new.runtime_owner,'upgrade_'||new.phase,new.status||':'||new.to_version);
 END;
 
+-- One fence for intent/restart, resource binding, restoration, interrupted
+-- upgrades and version switching. The writer chooses when a generation is
+-- needed; metadata-only writes and v19's config counter keep their revision.
+-- A registration cannot silently change its identity or rewind generations.
+CREATE TRIGGER mcp_plugin_runtime_generation
+BEFORE UPDATE OF id,runtime_owner,runtime_revision,manifest,desired_state ON mcp_plugins
+WHEN NEW.id IS NOT OLD.id OR NEW.runtime_owner IS NOT OLD.runtime_owner
+  OR NEW.runtime_revision NOT IN (OLD.runtime_revision, OLD.runtime_revision+1)
+  OR NEW.runtime_revision>9007199254740991
+  OR ((NEW.manifest IS NOT OLD.manifest OR NEW.desired_state IS NOT OLD.desired_state)
+    AND NEW.runtime_revision<>OLD.runtime_revision+1)
+BEGIN
+  SELECT RAISE(ABORT,'invalid plugin runtime generation');
+END;
+
 -- A versioned, read-only projection for the on-host executor. It never needs
 -- control keys, user grants, plugin configuration/ciphertexts or package bytes.
 CREATE VIEW mcp_runner_registrations_v1 AS

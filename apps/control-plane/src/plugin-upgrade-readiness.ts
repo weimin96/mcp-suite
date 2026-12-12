@@ -9,7 +9,7 @@ import type {PluginTarget} from './plugin-runtime.js';
 
 type Item = Record<string,unknown>;
 type Scope = {owner:string;revision:number;appOrigin?:string};
-export type ReadinessSummary = {checks:string[];tools:number;resources:number;uiResources:number;protocol?:string};
+export type ReadinessSummary = {runtimeRevision:number;version:string;checks:string[];tools:number;resources:number;uiResources:number;protocol?:string};
 type ToolShape = {hash:string;rest:string;properties:Map<string,string>;required:Set<string>};
 export type ReadinessProof = {summary:ReadinessSummary;tools:Map<string,ToolShape>};
 const object=(value:unknown):Item|undefined=>value&&typeof value==='object'&&!Array.isArray(value)?value as Item:undefined;
@@ -54,7 +54,7 @@ export function toolDiff(before:ReadinessProof,after:ReadinessProof){
  * allow discovery and reads of UI resources, never tools/call or prompts/get. */
 export async function verifyPluginReadiness(manifest:PluginManifest,target:PluginTarget,scope:Scope,
   signal:AbortSignal,assertCurrent:()=>void):Promise<ReadinessProof> {
-  const summary:ReadinessSummary={checks:[],tools:0,resources:0,uiResources:0};
+  const summary:ReadinessSummary={version:manifest.version,runtimeRevision:scope.revision,checks:[],tools:0,resources:0,uiResources:0};
   const tools=new Map<string,ToolShape>();
   const ui=new Set<string>();
   const scoped=manifest.runtime.kind==='container'&&manifest.runtime.identity==='scoped-v2';

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {once} from 'node:events';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
-import {createServer,type Server} from 'node:http';
+import {createServer,type Server,type IncomingMessage,type ServerResponse} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
@@ -50,6 +50,17 @@ const dockerManifest = validatePluginManifest({
   config:[{key:'PASSWORD',type:'secret',required:true},{key:'MODE',type:'string',default:'normal'}],
 });
 
+async function fixtureService(req:IncomingMessage,res:ServerResponse){
+  if(req.url==='/'||req.url==='/app'){res.writeHead(200,{'content-type':'text/html'}).end('<main>fixture</main>');return;}
+  if(req.url!=='/mcp'||req.method!=='POST'){res.writeHead(404).end();return;}
+  let raw='';for await(const chunk of req)raw+=chunk;
+  const {method,id}=JSON.parse(raw);
+  if(method==='notifications/initialized'){res.writeHead(202).end();return;}
+  if(method!=='initialize'&&method!=='tools/list'){res.writeHead(400).end();return;}
+  const result=method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}}:{tools:[]};
+  res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({jsonrpc:'2.0',id,result}));
+}
+
 test('real HTTP and SQLite: probe health, reject redirects, block disabled plugins and recover persisted intent', async t => {
   let health:'ready'|'redirect'|'hold'|'unhealthy' = 'ready';
   let healthHits = 0;
@@ -58,7 +69,7 @@ test('real HTTP and SQLite: probe health, reject redirects, block disabled plugi
   const finishPending = () => pending?.();
   const upstream = await listening(t, createServer((req,res) => {
     if (req.url === '/redirected') {redirectHits++;res.statusCode=204;res.end();return;}
-    if (req.url !== '/health') {res.statusCode=404;res.end();return;}
+    if (req.url !== '/health') return void fixtureService(req,res);
     healthHits++;
     if (health === 'hold') {pending = () => {res.statusCode=204;res.end();};return;}
     if (health === 'redirect') {res.statusCode=302;res.setHeader('Location','/redirected');}
@@ -146,6 +157,7 @@ test('real HTTP and SQLite: probe health, reject redirects, block disabled plugi
 
 test('container driver uses a loopback port, owner-scoped resources, safe argv and persistent rebuilds', async t => {
   const store = await temporaryStore(t);
+  const service=await listening(t,createServer(fixtureService));
   const fakeImage = 'sha256:'+ 'd'.repeat(64);
   const calls: {args:readonly string[];hasInput:boolean}[] = [];
   let daemon = 'daemon-id';
@@ -186,7 +198,7 @@ test('container driver uses a loopback port, owner-scoped resources, safe argv a
       if(args[5].includes('.HostConfig.NanoCpus'))return 'mcp-outbound-'+owner+' 250000000 134217728 '+JSON.stringify({['mcp-outbound-'+owner]:{}});
       if (!args[5].includes('.State.Running')) return owner;
       return [owner,container.revision,container.running,
-        container.running ? '[{"HostIp":"127.0.0.1","HostPort":"43817"}]' : 'null'].join(' ');
+        container.running ? JSON.stringify([{HostIp:'127.0.0.1',HostPort:new URL(service).port}]) : 'null'].join(' ');
     }
     if (first === 'container' && second === 'create') {
       assert.equal(container,undefined);
@@ -220,7 +232,7 @@ test('container driver uses a loopback port, owner-scoped resources, safe argv a
   };
   const options = {
     docker:new PluginDockerDriver(dockerHost,command),masterKey:randomBytes(32),
-    healthProbe:async (url:string)=>{assert.equal(url,'http://127.0.0.1:43817/health');},
+    healthProbe:async (url:string)=>{assert.equal(url,service+'/health');},
   };
   const controller = new PluginRuntimeController(store,options);
   store.registerPlugin(dockerManifest);
@@ -347,7 +359,7 @@ test('runtime lock and registration revisions fence concurrent controllers and l
 test('health recovery continues after the immediate retry budget is exhausted', async t=>{
   const store=await temporaryStore(t);
   let healthy=false,hits=0;
-  const url=await listening(t,createServer((_req,res)=>{hits++;res.writeHead(healthy?200:503);res.end();}));
+  const url=await listening(t,createServer((req,res)=>{if(req.url!=='/health')return void fixtureService(req,res);hits++;res.writeHead(healthy?200:503);res.end();}));
   const controller=new PluginRuntimeController(store,{pollMs:20,retryDelaysMs:[10,20],recoveryPollMs:100,healthTimeoutMs:100});
   t.after(()=>controller.close());
   store.registerPlugin(validatePluginManifest({schemaVersion:1,id:'retry.fixture',version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:url+'/mcp',healthUrl:url+'/health'}}));
@@ -361,7 +373,7 @@ test('health recovery continues after the immediate retry budget is exhausted', 
 
 test('durable runtime history fences obsolete generations and is never sufficient for routing',async t=>{
  const store=await temporaryStore(t);
- const url=await listening(t,createServer((_req,res)=>res.end('ok')));
+ const url=await listening(t,createServer((req,res)=>{if(req.url!=='/health')return void fixtureService(req,res);res.end('ok');}));
  const id='history.fixture';
  store.registerPlugin(validatePluginManifest({schemaVersion:1,id,version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:url+'/mcp',healthUrl:url+'/health'}}));
  const controller=new PluginRuntimeController(store,{pollMs:20});
