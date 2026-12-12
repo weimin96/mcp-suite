@@ -252,3 +252,27 @@ MCP_SMOKE_ISOLATED_RUNNER=1 MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_DATA_SCHEMA=1 M
 
 数据结构版本切换专项使用签名 fixture、真实数据卷冷备份和故障回滚，
 不模拟通用业务数据库结构迁移。
+
+## P1 SDK 调用租约续期与实际归档校验（schema 17）
+
+- SDK 新增 `createLeasedPluginCaller`。同目标复用调用对象，按需兑换短期租约；
+  剩余有效期不足本次调用超时时提前换票。同一对象的并发兑换合并为一次。
+  响应有大小限制、拒绝重定向并校验目标 ID，失败时不自动重放工具。
+  close 清除缓存并拒绝后续调用，不取消已经发出的工具请求。
+  源运行代际变更后仍须由管理员重新登记并安全分发凭据，不是容器身份认证。
+- 归档校验使用管理员配置的私有目录 `MCP_CONTROL_ARCHIVE_DIR`（绝对路径，
+  例如已有控制面数据卷中的 /var/lib/mcp-control/archives，需提前建立权限 0700
+  的目录）。管理员将实际归档文件以 archiveRef 为文件名放入该目录；
+  API `POST /api/admin/plugin-resources/:resourceId/verify-archive` 流式核对
+  文件长度及 SHA-256，禁止任意路径、符号链接、硬链接和非常规文件，不解包。
+  每实例最多两个并行校验、120 秒读取超时；配置目录及文件应仅由可信管理员维护。
+  成功记录 archiveVerifiedAt 和审计事件；历史校验时间不表示文件当前未变化，
+  不验证归档业务内容是否可恢复，不产生资源释放或删除授权。
+- 管理后台提供保留资源分页、凭证登记、实际校验和最近校验时间。
+  保留资源仍保留原账号和数据，不能根据摘要校验结果直接重新分配。
+- P1 核心运行治理已具备独立验证闭环。通用不可逆数据迁移器、自动外部账户回收、
+  工作负载证明及自动登记凭据分发不是本阶段已交付能力。真实 Linux 客户部署与
+  两台独立宿主机恢复仍须在对应环境验收；保持既有失败关闭策略。
+
+专项验收：`npm run test:control-plane`（真实 HTTP、SDK 续期和临时文件校验）
+及 `node scripts/smoke-plugin-admin.mjs`（独立临时控制面与浏览器）。

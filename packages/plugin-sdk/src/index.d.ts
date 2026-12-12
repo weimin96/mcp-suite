@@ -8,3 +8,4 @@ export function configFromEnv(env?:NodeJS.ProcessEnv):{host:string;port:number;t
 export function startPlugin(options:PluginOptions):Promise<PluginHandle>;
 export function runPlugin(options:PluginOptions):Promise<PluginHandle>;
 export function callPlugin(options:{gateway:string;pluginId:string;token:string;tool:string;arguments?:Record<string,unknown>;timeoutMs?:number}):Promise<unknown>;
+export function createLeasedPluginCaller(options:{gateway:string;pluginId:string;enrollment:string;ttlSeconds?:number}):{call(options:{tool:string;arguments?:Record<string,unknown>;timeoutMs?:number}):Promise<unknown>;close():void};

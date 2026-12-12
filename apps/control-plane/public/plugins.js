@@ -422,7 +422,7 @@ export function pluginAdmin(root,text){
 
   function renderRuntimeHistory(state,detail){
     const section=element('details',{className:'plugin-runtime-history'}),output=element('div'),feedback=status();
-    const labels={registered:'登记',intent_changed:'运行意图变更',unregistered:'注销',runtime_starting:'开始协调',runtime_ready:'就绪',runtime_error:'运行异常',runtime_stopping:'停止中',runtime_stopped:'已停止',call_granted:'签发调用授权',call_revoked:'撤销调用授权',release_imported:'导入版本',resource_bound:'绑定资源',resource_updated:'更新资源',key_granted:'API Key 授权',key_revoked:'API Key 撤销'};
+    const labels={registered:'登记',intent_changed:'运行意图变更',unregistered:'注销',runtime_starting:'开始协调',runtime_ready:'就绪',runtime_error:'运行异常',runtime_stopping:'停止中',runtime_stopped:'已停止',call_granted:'签发调用授权',call_revoked:'撤销调用授权',release_imported:'导入版本',resource_bound:'绑定资源',resource_updated:'更新资源',resource_archive_receipt:'登记归档凭证',resource_archive_verified:'校验归档摘要',key_granted:'API Key 授权',key_revoked:'API Key 撤销'};
     let before,loading=false;
     const active=()=>current===state&&state.detail===detail;
     const load=async(reset=false)=>{
@@ -789,6 +789,53 @@ export function pluginAdmin(root,text){
     input.select();
   }
 
+  async function loadRetained(state,cursor=''){
+    const parts=state.parts,output=parts['retained-status'],list=parts['retained-list'];
+    const read=latestRead(state.retainedRead,()=>current===state);
+    message(output,'正在加载保留资源…');
+    parts['retained-more'].hidden=true;
+    try{
+      const data=await state.request('/api/admin/plugin-resources?state=retained&limit=50&after='+encodeURIComponent(cursor),'GET',undefined,read.signal);
+      if(!read.active())return;
+      if(!Array.isArray(data.resources))throw new Error('资源清单无效');
+      list.replaceChildren(...data.resources.map(resource=>{
+        const row=element('div',{className:'plugin-resource-row'}),feedback=status();
+        row.append(text('strong',resource.pluginId+' · '+resource.kind),text('small','资源编号 '+resource.resourceId+' · '+resource.mode));
+        const path='/api/admin/plugin-resources/'+encodeURIComponent(resource.resourceId);
+        if(resource.archiveRef){
+          row.append(text('p','归档 '+resource.archiveRef),text('code',resource.archiveSha256),text('small',resource.archiveVerifiedAt?'最近摘要校验 '+new Date(resource.archiveVerifiedAt).toLocaleString():'尚未校验实际归档文件'));
+          row.append(button('校验归档',event=>void run(state,event.currentTarget,feedback,async()=>{
+            const proof=await state.request(path+'/verify-archive','POST');
+            if(current!==state)return;
+            if(proof.verified!==true)throw new Error('归档校验未完成');
+            await loadRetained(state,cursor);
+          })),feedback);
+        }else{
+          const form=element('form',{autocomplete:'off'});
+          const ref=element('input',{required:true,maxLength:128,placeholder:'归档文件名',ariaLabel:'归档编号'});
+          const sha=element('input',{required:true,maxLength:64,placeholder:'SHA-256',ariaLabel:'归档摘要'});
+          const size=element('input',{required:true,type:'number',min:'1',step:'1',placeholder:'文件字节数',ariaLabel:'归档大小'});
+          const submit=element('button',{textContent:'登记归档凭证'});
+          form.append(ref,sha,size,submit,feedback);
+          form.onsubmit=event=>{
+            event.preventDefault();
+            void run(state,submit,feedback,async()=>{
+              await state.request(path+'/archive-receipt','POST',{owner:resource.owner,archiveRef:ref.value.trim(),sha256:sha.value.trim(),bytes:Number(size.value)});
+              if(current===state)await loadRetained(state,cursor);
+            });
+          };
+          row.append(form);
+        }
+        return row;
+      }));
+      if(!data.resources.length)list.append(text('p','暂无保留资源'));
+      parts['retained-more'].hidden=!data.nextCursor;
+      parts['retained-more'].onclick=()=>void loadRetained(state,data.nextCursor);
+      message(output,'归档凭证及摘要校验不释放原有资源。');
+    }catch(error){if(read.active())message(output,error.message||'加载失败');}
+    finally{read.finish();}
+  }
+
   function open(request){
     close();
     const template=document.getElementById('plugin-admin-template');
@@ -796,7 +843,7 @@ export function pluginAdmin(root,text){
     const parts=Object.fromEntries([...root.querySelectorAll('[data-part]')].map(node=>[node.dataset.part,node]));
     const controller=new AbortController();
     const state={
-      controller,parts,records:[],pluginRead:{},keyRead:{},licenseRead:{},catalogRead:{},creatingKey:false,
+      controller,parts,records:[],pluginRead:{},keyRead:{},licenseRead:{},catalogRead:{},retainedRead:{},creatingKey:false,
       request:(path,method='GET',payload,signal)=>request(path,method,payload,
         signal?AbortSignal.any([signal,controller.signal]):controller.signal),
     };
@@ -822,6 +869,8 @@ export function pluginAdmin(root,text){
       });
     };
     parts['catalog-refresh'].onclick=()=>void loadCatalog(state);
+    parts['retained-panel'].ontoggle=()=>{if(parts['retained-panel'].open)void loadRetained(state);};
+    parts['retained-refresh'].onclick=()=>void loadRetained(state);
     parts['catalog-search'].oninput=()=>renderCatalog(state);
     parts['catalog-category'].onchange=parts['catalog-installed'].onchange=()=>renderCatalog(state);
     void loadCatalog(state);

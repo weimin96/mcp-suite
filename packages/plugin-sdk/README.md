@@ -52,3 +52,31 @@ or module per call. It passes one JSON object on stdin
 object on stdout. Time, output size, and concurrent executions are bounded.
 The runner is intended to execute inside an isolated plugin container, not
 as a sandbox for untrusted native or WASM code on a host machine.
+
+### Short-lived call leases
+
+For a lease-mode grant, configure the source plugin with its generation-bound
+enrollment credential as a secret. Reuse one caller per target:
+
+```js
+import { createLeasedPluginCaller } from '@mcp-suite/plugin-sdk';
+const caller = createLeasedPluginCaller({
+  gateway: process.env.SUITE_GATEWAY,
+  pluginId: 'example.target',
+  enrollment: process.env.SUITE_CALL_ENROLLMENT,
+  ttlSeconds: 300
+});
+try {
+  const result = await caller.call({tool: 'echo', arguments: {text: 'hello'}});
+} finally {
+  caller.close();
+}
+```
+
+The caller lazily exchanges and caches a short-lived lease, shares one exchange
+among concurrent calls, and renews before the remaining lease lifetime is too
+short for the requested timeout. A failed invocation is never replayed; the
+next explicit call attempts a fresh exchange. A source generation change
+requires a new administrator-issued enrollment. This is not workload
+attestation or an automatic enrollment distribution mechanism. Use HTTPS or
+an appropriately protected internal network.

@@ -56,3 +56,5 @@
 .plugin-app-approval:not([hidden]){padding:.6rem;border:1px solid #cdd2d9;margin:.5rem 0;border-radius:.35rem}.plugin-app-approval pre{max-height:12rem;overflow:auto}
 
 .plugin-release-row>span,.plugin-release-row>small{min-width:0;overflow-wrap:anywhere}
+
+.plugin-resource-row form{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.plugin-resource-row form input{flex:1 1 10rem;min-width:0;max-width:100%}.plugin-resource-row form [role=status]{flex-basis:100%}

@@ -68,3 +68,49 @@ export async function callPlugin({gateway,pluginId,token,tool,arguments:args={},
     finally{await client.close();}
   }
 }
+
+/** One enrollment per target. Renew lazily before a new call; never replay a tool. */
+export function createLeasedPluginCaller({gateway,pluginId,enrollment,ttlSeconds=300}){
+  const origin=new URL(gateway);
+  if(!['http:','https:'].includes(origin.protocol)||origin.username||origin.password||origin.pathname!=='/'||origin.search||origin.hash)throw Error('Invalid gateway origin');
+  if(!idPattern.test(pluginId)||pluginId.length>96||!/^mcpenroll_[A-Za-z0-9_-]{43}$/.test(enrollment)||!Number.isInteger(ttlSeconds)||ttlSeconds<30||ttlSeconds>300)throw Error('Invalid plugin enrollment');
+  let cached,inflight,closed=false;
+  async function renew(){
+    const response=await fetch(new URL('/api/plugin-call-leases',origin),{
+      method:'POST',headers:{Authorization:'Bearer '+enrollment,'Content-Type':'application/json',Accept:'application/json'},
+      body:JSON.stringify({ttlSeconds}),redirect:'error',signal:AbortSignal.timeout(10000)
+    });
+    if(!response.ok){await response.body?.cancel();throw Error('Plugin lease exchange failed ('+response.status+')');}
+    const reader=response.body?.getReader();
+    if(!reader)throw Error('Invalid plugin lease response');
+    const chunks=[];let size=0;
+    try{for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>8192){await reader.cancel();throw Error('Plugin lease response too large');}chunks.push(value);}}
+    finally{reader.releaseLock();}
+    let value;try{value=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw Error('Invalid plugin lease response');}
+    const expiresAt=Date.parse(value?.expiresAt);
+    if(!/^mcpcall_[A-Za-z0-9_-]{43}$/.test(value?.key??'')||value.targetId!==pluginId||!Number.isFinite(expiresAt)||expiresAt<=Date.now()+1000||expiresAt>Date.now()+ttlSeconds*1000+5000)throw Error('Invalid plugin lease response');
+    if(closed)throw Error('Plugin caller closed');
+    return cached={key:value.key,expiresAt};
+  }
+  async function lease(minimum){
+    if(closed)throw Error('Plugin caller closed');
+    if(cached&&cached.expiresAt-Date.now()>minimum)return cached;
+    const pending=inflight??=renew();
+    try{
+      const value=await pending;
+      if(value.expiresAt-Date.now()<=minimum)throw Error('Plugin lease is too short for requested timeout');
+      return value;
+    }finally{if(inflight===pending)inflight=undefined;}
+  }
+  return {
+    async call({tool,arguments:args={},timeoutMs=15000}){
+      if(!Number.isInteger(timeoutMs)||timeoutMs<100||timeoutMs>60000||timeoutMs+2000>=ttlSeconds*1000)throw Error('Invalid timeout for plugin lease');
+      const proof=await lease(timeoutMs+2000);
+      if(closed)throw Error('Plugin caller closed');
+      // Do not retry a tool on a transport/auth failure: it may have side effects.
+      try{return await callPlugin({gateway,pluginId,token:proof.key,tool,arguments:args,timeoutMs});}
+      catch(error){if(cached===proof)cached=undefined;throw error;}
+    },
+    close(){closed=true;cached=undefined;}
+  };
+}

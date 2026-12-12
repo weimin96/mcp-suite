@@ -1,3 +1,4 @@
+import {verifyResourceArchive} from './plugin-archive-verification.js';
 import express, {type Express} from 'express';
 import {randomUUID} from 'node:crypto';
 import type {Store} from './db.js';
@@ -18,7 +19,7 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
     res.json(store.pluginAccessRead(db=>{
       const rows=db.prepare(`SELECT r.plugin_id AS pluginId,r.runtime_owner AS owner,r.kind,r.resource_id AS resourceId,r.mode,r.created_at AS createdAt,
         CASE WHEN p.id IS NULL THEN 'retained' ELSE 'active' END AS state,
-        a.archive_ref AS archiveRef,a.sha256 AS archiveSha256,a.bytes AS archiveBytes,a.recorded_at AS archiveRecordedAt
+        a.archive_ref AS archiveRef,a.sha256 AS archiveSha256,a.bytes AS archiveBytes,a.recorded_at AS archiveRecordedAt,a.verified_at AS archiveVerifiedAt
         FROM mcp_plugin_resources r LEFT JOIN mcp_plugins p ON p.id=r.plugin_id AND p.runtime_owner=r.runtime_owner
         LEFT JOIN mcp_plugin_resource_archive_receipts a ON a.resource_id=r.resource_id AND a.runtime_owner=r.runtime_owner
         WHERE r.resource_id>? AND (?='all' OR ?=CASE WHEN p.id IS NULL THEN 'retained' ELSE 'active' END)
@@ -31,12 +32,12 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
     const resourceId=String(req.params.resourceId),body=req.body;
     if(!/^[A-Za-z0-9_.-]{1,64}$/.test(resourceId)||!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).sort().join(',')!=='archiveRef,bytes,owner,sha256')throw new Fault(400,'无效的归档凭证');
     const {owner,archiveRef,sha256,bytes}=body;
-    if(typeof owner!=='string'||! /^[a-f0-9]{32}$/.test(owner)||typeof archiveRef!=='string'||! /^[A-Za-z0-9_.-]{1,128}$/.test(archiveRef)||typeof sha256!=='string'||! /^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(bytes)||bytes<1)throw new Fault(400,'归档凭证字段无效');
+    if(typeof owner!=='string'||! /^[a-f0-9]{32}$/.test(owner)||typeof archiveRef!=='string'||archiveRef==='.'||archiveRef==='..'||! /^[A-Za-z0-9_.-]{1,128}$/.test(archiveRef)||typeof sha256!=='string'||! /^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(bytes)||bytes<1)throw new Fault(400,'归档凭证字段无效');
     const result=store.pluginAccessWrite(db=>{
       const resource=db.prepare(`SELECT r.plugin_id AS pluginId,r.runtime_owner AS owner FROM mcp_plugin_resources r
         WHERE resource_id=? AND NOT EXISTS(SELECT 1 FROM mcp_plugins p WHERE p.runtime_owner=r.runtime_owner)`).get(resourceId);
       if(!resource||resource.owner!==owner)throw new Fault(409,'仅允许为归属一致的已保留资源登记归档凭证');
-      const existing=db.prepare('SELECT archive_ref AS archiveRef,sha256,bytes,recorded_at AS recordedAt FROM mcp_plugin_resource_archive_receipts WHERE resource_id=?').get(resourceId);
+      const existing=db.prepare('SELECT archive_ref AS archiveRef,sha256,bytes,recorded_at AS recordedAt,verified_at AS verifiedAt FROM mcp_plugin_resource_archive_receipts WHERE resource_id=?').get(resourceId);
       if(existing){
         if(existing.archiveRef!==archiveRef||existing.sha256!==sha256||existing.bytes!==bytes)throw new Fault(409,'归档凭证已登记且不可覆盖');
         return {created:false,resourceId,owner,...existing,verified:false};
@@ -48,6 +49,7 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
     });
     res.status(result.created?201:200).json(result);
   });
+  app.post('/api/admin/plugin-resources/:resourceId/verify-archive',async(req,res)=>res.json(await verifyResourceArchive(store,String(req.params.resourceId),process.env.MCP_CONTROL_ARCHIVE_DIR)));
   app.get(base+'/policy',(req,res)=>{
     store.getPlugin(String(req.params.pluginId));
     res.json({autoAllocate:controller.managesResources||controller.pool.kinds.length>0,managedKinds:controller.managesResources?['postgres','redis']:[],poolKinds:controller.pool.kinds});

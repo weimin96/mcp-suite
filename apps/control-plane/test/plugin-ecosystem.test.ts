@@ -9,7 +9,7 @@ import {Store} from '../src/db.js';
 import {makeApp,config} from '../src/app.js';
 import {PluginRuntimeController} from '../src/plugin-runtime.js';
 import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
-import {startPlugin,callPlugin,z,registerAppResource,registerAppTool,RESOURCE_MIME_TYPE} from '@mcp-suite/plugin-sdk';
+import {startPlugin,callPlugin,createLeasedPluginCaller,z,registerAppResource,registerAppTool,RESOURCE_MIME_TYPE} from '@mcp-suite/plugin-sdk';
 import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
 
 test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforced through the real gateway',async()=>{
@@ -124,6 +124,21 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
   assert.deepEqual((await invoke(short.key) as any).structuredContent,{text:'verified',label:'second'});
   assert.equal((await req('/api/admin/plugin-call-grants/'+registration.record.id,'DELETE')).status,200);
   await assert.rejects(invoke(short.key));assert.equal((await exchange(registration.key)).status,401);
+  registration=await enroll();
+  const caller=createLeasedPluginCaller({gateway:base,pluginId:'fixture.second',enrollment:registration.key,ttlSeconds:60});
+  try{
+   const results=await Promise.all([1,2,3].map(n=>caller.call({tool:'echo',arguments:{text:String(n)},timeoutMs:3000})));
+   assert.deepEqual(results.map((r:any)=>r.structuredContent.text),['1','2','3']);
+   const count=()=>store.pluginAccessRead(db=>Number(db.prepare('SELECT count(*) AS n FROM mcp_plugin_call_leases WHERE grant_id=?').get(registration.record.id)?.n));
+   assert.equal(count(),1);
+   controller.setDesiredState('fixture.second','disabled');await controller.waitForState('fixture.second','stopped',3000);
+   controller.setDesiredState('fixture.second','enabled');await controller.waitForState('fixture.second','ready',3000);
+   await assert.rejects(caller.call({tool:'echo',arguments:{text:'old'},timeoutMs:3000}));
+   const refreshed:any=await caller.call({tool:'echo',arguments:{text:'fresh'},timeoutMs:3000});
+   assert.equal(refreshed.structuredContent.text,'fresh');assert.equal(count(),1);
+  }finally{caller.close();}
+  await assert.rejects(caller.call({tool:'echo'}),/closed/);
+  assert.equal((await req('/api/admin/plugin-call-grants/'+registration.record.id,'DELETE')).status,200);
   const created=await req('/api/admin/plugin-keys','POST',{name:'MCP Apps proof',grants:['fixture.first','fixture.second']});assert.equal(created.status,201);const access=(await created.json()).key;
   const preview=(id:string,body:unknown)=>req('/api/admin/plugins/'+id+'/mcp-preview','POST',body);
   const discovered=await preview('fixture.first',{action:'discover',key:access});
