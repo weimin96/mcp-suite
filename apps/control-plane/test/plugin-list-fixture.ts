@@ -45,7 +45,7 @@ function counter(store: Store, include: () => boolean = () => true) {
   };
 }
 
-async function isolated<T>(run: (store: Store) => Promise<T>) {
+export async function isolated<T>(run: (store: Store) => Promise<T>) {
   const dir = await mkdtemp(join(tmpdir(), 'gateway-fixture-'));
   const store = new Store(join(dir, 'control.sqlite'));
   try { await store.init(); return await run(store); }
