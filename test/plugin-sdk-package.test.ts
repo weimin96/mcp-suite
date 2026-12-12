@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {generateKeyPairSync} from 'node:crypto';
+import {mkdtempSync,mkdirSync,readFileSync,rmSync,utimesSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+import {gunzipSync} from 'node:zlib';
+import {createReleasePackage} from '@mcp-suite/plugin-sdk/release';
+import {parsePluginReleasePackage,unpackPluginArchive} from '../apps/control-plane/src/plugin-release-package.ts';
+
+test('workspace CLI and installed SDK sign identical manifest-only bytes regardless of mtime and unrelated files',t=>{
+  const root=mkdtempSync(join(tmpdir(),'plugin-deterministic-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const dir=join(root,'package'),file=join(dir,'plugin-manifest.json'),key=join(root,'private.pem');
+  const pair=generateKeyPairSync('ed25519'),signer=pair.privateKey.export({type:'pkcs8',format:'pem'});
+  const trusted=JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')]);
+  const manifest={schemaVersion:1,id:'fixture.registry',version:'1.2.3',name:'签名验收',capabilities:['mcp'],
+    runtime:{kind:'remote',url:'https://example.com/mcp'}};
+  mkdirSync(dir);
+  writeFileSync(key,signer,{mode:0o600});
+  writeFileSync(file,JSON.stringify(manifest));
+  const sdk=createReleasePackage(manifest,signer);
+  const cli=(script:string,...args:string[])=>execFileSync(process.execPath,[script,...args],{stdio:'pipe'});
+  const first=join(root,'one.mcpplug'),second=join(root,'two.mcpplug'),json=join(root,'three.json');
+  cli('scripts/plugin-package.mjs',dir,key,first);
+  writeFileSync(join(dir,'ignored.txt'),'not a release file');
+  writeFileSync(file,JSON.stringify(Object.fromEntries(Object.entries(manifest).reverse()),null,2));
+  utimesSync(file,1000,1000);
+  cli('scripts/plugin-package.mjs',dir,key,second);
+  cli('scripts/plugin-dev.mjs','sign',root,key,json);
+  assert.deepEqual(readFileSync(first),sdk.compressed);
+  assert.deepEqual(readFileSync(second),sdk.compressed);
+  assert.deepEqual(JSON.parse(readFileSync(json,'utf8')),sdk.envelope);
+  const verified=parsePluginReleasePackage(JSON.parse(gunzipSync(readFileSync(second)).toString('utf8')),trusted);
+  assert.deepEqual([...unpackPluginArchive(verified.archive).keys()],['package/plugin-manifest.json']);
+  assert.equal(verified.digest,sdk.digest);
+  assert.throws(()=>cli('scripts/plugin-package.mjs',dir,key,second),/EEXIST/);
+  assert.throws(()=>parsePluginReleasePackage(sdk.envelope,'[]'),/受信任/);
+});

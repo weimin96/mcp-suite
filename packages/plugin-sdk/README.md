@@ -81,6 +81,50 @@ requires a new administrator-issued enrollment. This is not workload
 attestation or an automatic enrollment distribution mechanism. Use HTTPS or
 an appropriately protected internal network.
 
+### Independent development CLI
+
+Install the release tarball once in a tools directory. The resulting CLI is
+self-contained; it never needs a sibling platform checkout. The scaffold pins
+the installed SDK as a local `sdk.tgz`, including when the publisher is offline.
+Use a provisioned npm cache or mirror for third-party dependencies.
+
+```sh
+npm install --ignore-scripts /path/to/mcp-suite-plugin-sdk-VERSION.tgz
+npx --no-install mcp-plugin create ../demo fixture.demo
+(cd ../demo && npm install --ignore-scripts)
+npx --no-install mcp-plugin validate ../demo
+npx --no-install mcp-plugin inspect ../demo
+npx --no-install mcp-plugin build ../demo --check
+npx --no-install mcp-plugin test ../demo
+# Set MCP_UPSTREAM_TOKEN in the local development environment first.
+npx --no-install mcp-plugin dev ../demo
+```
+
+- `inspect` shows declarations (permission targets, resource requests, field
+  names/types, image pinning) without configuration values. It never launches code.
+- `test` runs a **trusted local JS project** on a temporary loopback port, verifies
+  HTTP health and a real authenticated MCP handshake, and reads paginated tools
+  and resource contracts, including MCP App links. It does not call tools or
+  replay inputs. Its JSON output is a contract snapshot, not approval to upgrade.
+  Use `dev` for interactive development. Native/WASI/scoped plugins instead use
+  isolated containers and the native acceptance fixture below.
+- The scaffold accepts `js`, `binary` and `wasm` as an optional last argument.
+  `build DIR --check` checks local inputs only. `build DIR` runs Docker (and Go
+  for native/WASI), then requires a real immutable repository digest. If the image
+  has not been distributed, pin a trusted digest before signing, or use the
+  offline packer below. The CLI does not publish images.
+- `pack DIR KEY OUTPUT.mcpplug` uses exactly the same deterministic signing
+  implementation as `createReleasePackage`. A directory uses
+  `package/plugin-manifest.json`. Additional files are never included.
+- `publish SIGNED_PACKAGE NEW_DIRECTORY [MORE_PACKAGES...]` **only** creates a
+  local static registry. It verifies each envelope against the JSON array of
+  base64 SPKI public keys in `MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS` and rejects
+  duplicate versions. It does not upload files or contact a registry.
+- The platform's `npm run sdk:pack -- NEW_DIRECTORY` gate installs every packed
+  module into a separate temporary consumer. The release index is written only
+  after checksum, runtime, strict NodeNext TypeScript and scaffold checks pass.
+  Use `npm_config_offline=true` with a populated cache for a fully offline gate.
+
 ### Independent plugin releases (0.2.0)
 
 The published SDK includes the platform's authoritative Manifest V1 validator,

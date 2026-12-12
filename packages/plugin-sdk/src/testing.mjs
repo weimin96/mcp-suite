@@ -9,7 +9,7 @@ import {join,isAbsolute} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
-import {DatabaseSync} from 'node:sqlite';
+import * as sdk from './index.mjs';
 import {request} from 'node:http';
 import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
 import {packOfflinePlugin} from './offline.mjs';
@@ -42,9 +42,18 @@ const launch=(entry,env,pattern)=>{
  child.stdout.on('data',b=>log+=b);child.stderr.on('data',b=>log+=b);
  return wait('start '+entry,()=>{if(child.exitCode!==null)throw Error(log);return pattern.exec(log);},15000);
 };
-async function admin(path,method='GET',body,status=200){
- const res=await fetch(base+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+adminToken,...(body===undefined?{}:{'content-type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(180000)});
- const result=await res.json();assert.equal(res.status,status,JSON.stringify(result));return result;
+async function admin(path,method='GET',body,status=200,expected){
+ const target=method!=='GET'&&/^plugins\/([a-z0-9._-]+)(?:\/|$)/.exec(path);
+ const headers={authorization:'Bearer '+adminToken};
+ if(target){
+  const snapshot=expected??await admin('plugins/'+target[1]);
+  if(target[1]===id)assert.equal(snapshot.owner,owner,'Native fixture registration was replaced');
+  headers['If-Match']=sdk.pluginManagementTag(snapshot);
+ }
+ const res=await fetch(base+'/api/admin/'+path,{method,headers:{...headers,...(body===undefined?{}:{'content-type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(180000)});
+ const result=res.status===204?undefined:await res.json();
+ assert.equal(res.status,status,'Fixture admin '+method+' '+path+': '+(result?.error??res.status));
+ return result;
 }
 async function connect(key,session='native-test'){
  const c=new Client({name:'native-plugin-proof',version:'1'},{versionNegotiation:{mode:'legacy'}});
@@ -80,8 +89,10 @@ try{
  base=(await launch(join(platform,'main.js'),{...env,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:String(port),MCP_CONTROL_ADMIN_TOKEN:adminToken,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:'unix:///unavailable-control.sock',MCP_CONTROL_APPLICATION_ORIGIN:'http://apps.example.test:'+port,MCP_CONTROL_PUBLIC_ORIGIN:'http://127.0.0.1:'+port},/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/))[1];
  const uploaded=await fetch(base+'/api/admin/plugin-packages/offline',{method:'POST',headers:{authorization:'Bearer '+adminToken,'content-type':'application/vnd.mcp-suite.offline','content-length':String(statSync(bundle).size)},body:createReadStream(bundle),duplex:'half',signal:AbortSignal.timeout(180000)});
  assert.equal(uploaded.status,201,await uploaded.clone().text());
- const db=new DatabaseSync(dbPath,{readOnly:true});try{owner=String(db.prepare('SELECT runtime_owner FROM mcp_plugins WHERE id=?').get(id).runtime_owner);}finally{db.close();}
- await admin('plugins/'+id+'/config','PUT',{values:{MCP_UPSTREAM_TOKEN:secret,...config}});
+ const registration=await admin('plugins/'+id);
+ owner=registration.owner;
+ assert.match(owner,/^[a-f0-9]{32}$/);
+ await admin('plugins/'+id+'/config','PUT',{values:{MCP_UPSTREAM_TOKEN:secret,...config}},200,registration);
  await admin('plugins/'+id+'/desired-state','PUT',{desiredState:'enabled'});
  await wait('native runtime ready',async()=>{const r=await admin('plugins/'+id);if(r.observedState==='error')throw Error(JSON.stringify(r));return r.observedState==='ready';});
  await scenario({id,random,secret,owner,base,admin,connect,tool,wait,browser,browsers,wire,docker,closeClients});

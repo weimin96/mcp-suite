@@ -15,7 +15,10 @@
       "types": "./src/index.d.ts",
       "import": "./src/index.mjs"
     },
-    "./runner": "./src/runner.mjs",
+    "./runner": {
+      "types": "./src/runner.d.ts",
+      "import": "./src/runner.mjs"
+    },
     "./manifest": {
       "types": "./dist/plugin-manifest.d.ts",
       "import": "./dist/plugin-manifest.js"
@@ -32,12 +35,15 @@
       "types": "./dist/plugin-identity.d.ts",
       "import": "./dist/plugin-identity.js"
     },
-    "./testing": "./src/testing.mjs"
+    "./testing": {
+      "types": "./src/testing.d.ts",
+      "import": "./src/testing.mjs"
+    }
   },
   "scripts": {
-    "build": "node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs && tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist ../control-contracts/src/plugin-manifest.ts ../control-contracts/src/plugin-identity.ts && node --check src/release.mjs && node --check src/cli.mjs && node --check src/offline.mjs && node --check src/testing.mjs",
+    "build": "node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs && tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist ../control-contracts/src/plugin-manifest.ts ../control-contracts/src/plugin-identity.ts ../control-contracts/src/plugin-release.ts && node --check src/release.mjs && node --check src/cli.mjs && node --check src/cli-project.mjs && node --check src/cli-local.mjs && node --check src/cli-catalog.mjs && node --check src/cli-install.mjs && node --check src/offline.mjs && node --check src/testing.mjs",
     "test": "node --test test/*.test.mjs",
-    "typecheck": "tsc --noEmit --skipLibCheck --module NodeNext --target ES2023 src/index.d.ts src/release.d.ts src/offline.d.ts",
+    "typecheck": "tsc --noEmit --strict --module NodeNext --target ES2023 src/*.d.ts dist/*.d.ts",
     "prepack": "npm run build"
   },
   "dependencies": {

@@ -1,8 +1,8 @@
-import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
+import {catalogEntries as parseCatalog, type PluginCatalogEntry} from '@mcp-suite/control-contracts/plugin-release';
+import {checkedRelease} from './plugin-release-package.js';
 import {Fault} from './model.js';
 
-export const registryVersion=(value:unknown):value is string=>typeof value==='string'&&/^[0-9][0-9A-Za-z.+-]{0,127}$/.test(value);
-export type PluginCatalogEntry={id:string;version:string;name?:string;capabilities:('mcp'|'app')[];digest:string};
+export {registryVersion,type PluginCatalogEntry} from '@mcp-suite/control-contracts/plugin-release';
 export function registryConfigured(env=process.env){return Boolean(env.MCP_CONTROL_PLUGIN_REGISTRY_URL);}
 function registryBase(env:NodeJS.ProcessEnv){
   const configured=env.MCP_CONTROL_PLUGIN_REGISTRY_URL;
@@ -33,17 +33,5 @@ export async function readRegistryJson(path:string,maxBytes:number,env=process.e
   catch{throw new Fault(502,'私有插件仓库返回无效 JSON');}
 }
 export function catalogEntries(input:unknown):PluginCatalogEntry[]{
-  if(!input||typeof input!=='object'||Array.isArray(input))throw new Fault(502,'仓库目录格式无效');
-  const {schemaVersion,entries}=input as Record<string,unknown>;
-  if(schemaVersion!==1||!Array.isArray(entries)||entries.length>2000)throw new Fault(502,'仓库目录格式无效');
-  const seen=new Set<string>();
-  return entries.map(entry=>{
-    if(!entry||typeof entry!=='object'||Array.isArray(entry))throw new Fault(502,'仓库目录条目无效');
-    const {id,version,name,capabilities,digest}=entry as Record<string,unknown>;
-    if(!isPluginId(id)||!registryVersion(version)||(name!==undefined&&(typeof name!=='string'||name.length>80||/[\u0000-\u001f\u007f]/.test(name)))||!Array.isArray(capabilities)||!capabilities.length||capabilities.length>2||capabilities.some(c=>c!=='mcp'&&c!=='app')||new Set(capabilities).size!==capabilities.length||typeof digest!=='string'||!(/^[a-f0-9]{64}$/.test(digest)))throw new Fault(502,'仓库目录条目无效');
-    const key=id+'@'+version;
-    if(seen.has(key))throw new Fault(502,'仓库目录包含重复版本');
-    seen.add(key);
-    return {id,version,...(name===undefined?{}:{name:name as string}),capabilities:capabilities as PluginCatalogEntry['capabilities'],digest};
-  });
+  return checkedRelease(()=>parseCatalog(input));
 }

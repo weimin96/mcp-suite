@@ -1,3 +1,4 @@
+import * as sdk from '../packages/plugin-sdk/src/index.mjs';
 // A disposable real control plane and isolated browser profile; no user data.
 import assert from 'node:assert/strict';
 import {execFileSync,spawn} from 'node:child_process';
@@ -35,7 +36,12 @@ child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
 try{
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(output);if(m){origin=m[1];break;}await sleep(100);}
  assert.ok(origin,'control plane did not start');
- const api=async(path,method='GET',body)=>fetch(origin+'/api/admin/'+path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+ const api=async(path,method='GET',body)=>{
+   const target=method!=='GET'&&/^plugins\/([a-z0-9._-]+)(?:\/|$)/.exec(path);
+   const headers={authorization:'Bearer '+token,'content-type':'application/json'};
+   if(target)headers['If-Match']=sdk.pluginManagementTag(await (await api('plugins/'+target[1])).json());
+   return fetch(origin+'/api/admin/'+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+ };
  const r=await api('plugins','POST',{schemaVersion:1,id:'fixture.admin',version:'1.0.0',name:'管理验收插件',capabilities:['mcp'],permissions:{calls:['fixture.call-target']},runtime:{kind:'container',image:'node:22-bookworm',port:8080}});
  assert.equal(r.status,201);
  assert.equal((await api('plugins','POST',{schemaVersion:1,id:'fixture.call-target',version:'1.0.0',name:'调用目标',capabilities:['mcp'],runtime:{kind:'remote',url:'http://127.0.0.1:1/mcp'}})).status,201);

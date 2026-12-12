@@ -1,8 +1,9 @@
-import {createHash,createPrivateKey,createPublicKey,sign} from 'node:crypto';
+import {writeFileSync} from 'node:fs';
+import {createPrivateKey,createPublicKey,sign} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {validatePluginManifest,isImmutablePluginImage} from '../dist/plugin-manifest.js';
 
-const canonical=value=>Array.isArray(value)?`[${value.map(canonical).join(',')}]`:value&&typeof value==='object'?`{${Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')}}`:JSON.stringify(value);
+import {canonical,digest as sha256} from '../dist/plugin-release.js';
 
 // A single deterministic regular ustar entry. No local source, secret, data,
 // symlink or executable can accidentally be included in the published package.
@@ -22,7 +23,14 @@ export function createReleasePackage(input,privateKey){
   const key=createPrivateKey(privateKey);
   if(key.asymmetricKeyType!=='ed25519')throw Error('Signing key must be Ed25519');
   const archive=gzipSync(manifestTar(Buffer.from(canonical(manifest))));
-  const digest=createHash('sha256').update(archive).digest('hex');
+  const digest=sha256(archive);
   const envelope={package:archive.toString('base64'),signature:sign(null,Buffer.from(canonical({manifest,digest})),key).toString('base64'),publicKey:createPublicKey(key).export({type:'spki',format:'pem'}).toString()};
   return {manifest,digest,envelope,compressed:gzipSync(Buffer.from(JSON.stringify(envelope)))};
+}
+
+export function writeReleasePackage(input,privateKey,output){
+  const {manifest,digest,envelope,compressed}=createReleasePackage(input,privateKey);
+  const bytes=output.endsWith('.mcpplug')?compressed:JSON.stringify(envelope)+'\n';
+  writeFileSync(output,bytes,{mode:0o600,flag:'wx'});
+  return {id:manifest.id,version:manifest.version,digest};
 }

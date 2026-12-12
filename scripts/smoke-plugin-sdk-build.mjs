@@ -1,3 +1,4 @@
+import * as sdk from '../packages/plugin-sdk/src/index.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync,spawn} from 'node:child_process';
 import {generateKeyPairSync,randomBytes} from 'node:crypto';
@@ -21,7 +22,10 @@ const browserSession='mcp-p2-sdk-'+suffix;
 const browser=(...args)=>execFileSync('agent-browser',args,{encoding:'utf8',timeout:30000,env:{...process.env,AGENT_BROWSER_SESSION:browserSession,AGENT_BROWSER_ARGS:'--use-mock-keychain'},stdio:['ignore','pipe','pipe']}).trim();
 let control,base,log='';
 const api=async(path,method='GET',body,expected=200)=>{
- const response=await fetch(base+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+admin,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
+ const target=method!=='GET'&&/^plugins\/([a-z0-9._-]+)(?:\/|$)/.exec(path);
+ const headers={authorization:'Bearer '+admin,'content-type':'application/json'};
+ if(target)headers['If-Match']=sdk.pluginManagementTag(await api('plugins/'+target[1]));
+ const response=await fetch(base+'/api/admin/'+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
  const data=await response.json();assert.equal(response.status,expected,JSON.stringify(data));return data;
 };
 async function wait(id,desired){
@@ -52,10 +56,11 @@ try{
   cliRun(['validate',project]);cliRun(['build',project]);cliRun(['sign',project,keyFile,envelope]);
   envelopes.push(envelope);
   cliRun(['install',envelope,base],{MCP_CONTROL_ADMIN_TOKEN:admin});
+  const registration=await api('plugins/'+id);
+  assert.match(registration.owner,/^[a-f0-9]{32}$/);
+  owners.push(registration.owner);
   await api('plugins/'+id+'/config','PUT',{values:{MCP_UPSTREAM_TOKEN:token}});
   await api('plugins/'+id+'/desired-state','PUT',{desiredState:'enabled'});
-  // Capture owner from the isolated registry for exact cleanup, even on failure.
-  const {DatabaseSync}=await import('node:sqlite');const db=new DatabaseSync(join(dir,'control.sqlite'),{readOnly:true});try{owners.push(String(db.prepare('SELECT runtime_owner FROM mcp_plugins WHERE id=?').get(id).runtime_owner));}finally{db.close();}
   await wait(id,'ready');
   const grant=await api('plugin-keys','POST',{name:engine+' fixture',grants:[id]},201);
   const client=new Client({name:'p2-sdk-fixture',version:'1.0.0'},{versionNegotiation:{mode:'legacy'}});

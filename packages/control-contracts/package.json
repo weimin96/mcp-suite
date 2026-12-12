@@ -14,13 +14,17 @@
     "./plugin-identity": {
       "types": "./dist/plugin-identity.d.ts",
       "import": "./dist/plugin-identity.js"
+    },
+    "./plugin-release": {
+      "types": "./dist/plugin-release.d.ts",
+      "import": "./dist/plugin-release.js"
     }
   },
   "files": [
     "dist"
   ],
   "scripts": {
-    "build": "tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist src/index.ts src/plugin-manifest.ts src/plugin-identity.ts",
+    "build": "tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist src/index.ts src/plugin-manifest.ts src/plugin-identity.ts src/plugin-release.ts",
     "prepack": "npm run build"
   }
 }
