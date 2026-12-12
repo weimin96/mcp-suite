@@ -1,9 +1,13 @@
-import {execFile} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {pipeline} from 'node:stream/promises';
+import type {FileHandle} from 'node:fs/promises';
+import {offlineImageChunks,type OfflineBundle} from './plugin-offline-bundle.js';
 import {createHash} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {PLUGIN_RESOURCE_LIMITS,type PluginResources,type PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
+import {PLUGIN_RESOURCE_LIMITS,isLocalPluginImage,type OfflineImage,type PluginResources,type PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
 import {PrivateEgress,type EgressRoute} from './plugin-egress.js';
 import {PrivateNetwork,OutboundNetwork} from './plugin-private-network.js';
@@ -81,6 +85,42 @@ export class PluginDockerDriver {
       throw new Fault(503, '容器管理需要 Docker Engine 28 或更新版本');
     }
     return id;
+  }
+
+  private async inspectOfflineImage(image:string,offline:OfflineImage){
+    for(const id of new Set([image,offline.configId])){
+      let found:string;
+      try{found=await this.command('无法核对离线镜像',['image','inspect','--format','{{.Id}} {{.Os}}/{{.Architecture}}',id]);}catch{continue;}
+      if(found!==id+' '+offline.platform)throw new Fault(409,'离线镜像身份或架构不匹配');
+      return id;
+    }
+  }
+  async importOfflineImage(file:FileHandle,bundle:OfflineBundle,signal:AbortSignal){
+    const {runtime}=bundle;
+    const platform=await this.command('无法读取 Docker 架构',['info','--format','{{.OSType}}/{{.Architecture}}']);
+    const normalized=platform.replace('/aarch64','/arm64').replace('/x86_64','/amd64');
+    if(normalized!==runtime.offlineImage.platform)throw new Fault(409,'离线镜像架构与目标 Docker 不匹配');
+    const inspect=()=>this.inspectOfflineImage(runtime.image,runtime.offlineImage);
+    const found=await inspect();
+    if(found)return {imageId:runtime.image,daemonImageId:found,alreadyPresent:true};
+    if(this.run!==runDocker)throw new Fault(503,'离线导入需要实际 Docker 执行器');
+    const cancel=AbortSignal.any([signal,AbortSignal.timeout(20*60_000)]);
+    cancel.throwIfAborted();
+    const config=this.cliConfig??=mkdtempSync(join(tmpdir(),'mcp-plugin-docker-'));
+    const child=spawn('docker',['--config',config,'--host',this.socket,'image','load','--quiet'],{
+      stdio:['pipe','ignore','ignore'],env:{PATH:process.env.PATH},signal:cancel,killSignal:'SIGKILL',
+    });
+    const exited=once(child,'close');
+    try{
+      const [code]=await Promise.all([exited,pipeline(offlineImageChunks(file,bundle,cancel),child.stdin!,{signal:cancel})]).then(([status])=>status);
+      const loaded=code===0?await inspect():undefined;
+      if(!loaded)throw new Fault(503,'离线镜像导入后身份校验失败');
+      return {imageId:runtime.image,daemonImageId:loaded,alreadyPresent:false};
+    }catch(error){
+      child.kill('SIGKILL');await exited.catch(()=>{});
+      if(error instanceof Fault)throw error;
+      throw new Fault(503,'离线镜像导入失败或已取消');
+    }
   }
 
   private async locate(owner: string) {
@@ -185,7 +225,12 @@ export class PluginDockerDriver {
     await this.command('移除插件容器失败', ['container','rm',id]);
   }
 
-  private async image(image: string) {
+  private async image(image: string,offlineImage?:OfflineImage) {
+    if(offlineImage){
+      const found=await this.inspectOfflineImage(image,offlineImage);
+      if(!found)throw new Fault(503,'离线模式：插件镜像尚未导入');
+      image=found;
+    }
     const inspect = () => this.command('无法核对插件镜像', [
       'image','inspect','--format','{{.Id}} {{json (index .Config "Volumes")}}',image,
     ]);
@@ -193,12 +238,12 @@ export class PluginDockerDriver {
     try {
       proof = await inspect();
     } catch {
-      if(this.offline)throw new Fault(503,'离线模式：插件镜像尚未导入');
+      if(this.offline||isLocalPluginImage(image))throw new Fault(503,'离线模式：插件镜像尚未导入');
       await this.command('无法拉取插件镜像', ['image','pull',image], undefined, 45_000);
       proof = await inspect();
     }
     const [, id, volumes] = /^(sha256:[a-f0-9]{64}) (.+)$/.exec(proof) ?? [];
-    if (!id) throw new Fault(503, '插件镜像身份无效');
+    if (!id||isLocalPluginImage(image)&&id!==image) throw new Fault(503, '插件镜像身份无效');
     const paths = Object.keys(JSON.parse(volumes) ?? {});
     if (paths.length > 8 || paths.some(path => !volumePath.test(path) || path.split('/').includes('docker.sock'))) {
       throw new Fault(503, '插件镜像声明了不受支持的数据卷路径');
@@ -256,7 +301,7 @@ export class PluginDockerDriver {
       }
     }
     if (!id) {
-      const image = await this.image(runtime.image);
+      const image = await this.image(runtime.image,runtime.offlineImage);
       const args = [
         'container','create','--name','mcp-plugin-'+owner,'--label',OWNER+'='+owner,'--label',REVISION+'='+revision,
         ...(privateMode?[]:['--publish','127.0.0.1::'+port+'/tcp']),'--network',expectedNetwork,'--restart','no','--pull','never',

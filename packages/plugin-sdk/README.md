@@ -108,3 +108,28 @@ bytes are not embedded; the image must be present on the target daemon or
 available in the approved registry. Air-gapped image delivery is a separate
 large-artifact transport. Redis pool plugins should use
 `configFromEnv().resources.redisPrefix` for the assigned key namespace.
+
+### Self-contained offline release (0.3.0)
+
+Build the plugin container locally first, with the intended target architecture
+and all image layers present. Use the image tag or digest in the input manifest:
+
+```sh
+npx --no-install mcp-plugin pack-offline plugin-manifest.json /secure/signing-key.pem product.mcpoffline
+```
+
+The output is a single binary file with a bounded signed envelope followed by
+a complete single-platform, untagged Docker OCI image archive. Docker and tar
+are publisher-side prerequisites. The SDK selects the actual image manifest
+digest and config digest of the exported platform; it does not rely on the
+original image index ID or tag. Supported target platforms are linux/amd64
+and linux/arm64. The image archive limit is 2 GiB. Use a new version for
+changed package bytes; keep the original artifact for exact idempotent reimport.
+
+Upload the .mcpoffline file through the platform's existing signed-plugin form.
+An independent Runner is required on the deployment side. It validates the
+signed metadata, content, referenced blobs, tagless single-image structure and
+daemon platform before loading the image. No registry pull or installer script
+is used. Successful import registers the release; configuration and enable
+remain explicit. Keep the signed package for backup/reimport, especially before
+pruning unused local images.

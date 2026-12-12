@@ -1,6 +1,6 @@
 import {createHash,createPrivateKey,createPublicKey,sign} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
-import {validatePluginManifest} from '../dist/plugin-manifest.js';
+import {validatePluginManifest,isImmutablePluginImage} from '../dist/plugin-manifest.js';
 
 const canonical=value=>Array.isArray(value)?`[${value.map(canonical).join(',')}]`:value&&typeof value==='object'?`{${Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')}}`:JSON.stringify(value);
 
@@ -18,7 +18,7 @@ function manifestTar(content){
 }
 export function createReleasePackage(input,privateKey){
   const manifest=validatePluginManifest(input);
-  if(manifest.runtime.kind==='container'&&!/@sha256:[a-f0-9]{64}$/.test(manifest.runtime.image))throw Error('Container release requires an immutable image digest');
+  if(manifest.runtime.kind==='container'&&!isImmutablePluginImage(manifest.runtime.image))throw Error('Container release requires an immutable image digest');
   const key=createPrivateKey(privateKey);
   if(key.asymmetricKeyType!=='ed25519')throw Error('Signing key must be Ed25519');
   const archive=gzipSync(manifestTar(Buffer.from(canonical(manifest))));

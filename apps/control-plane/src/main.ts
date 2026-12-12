@@ -21,6 +21,8 @@ catch{await controller.close();await db.close();console.error('控制面应用�
 const server=app.listen(Number(raw),host,()=>{
   const addr=server.address();if(addr&&typeof addr==='object')console.log('Control Plane listening at http://'+(host.includes(':')?'['+host+']':host)+':'+addr.port);
 });
+// Large offline uploads have their own size, inactivity and overall deadlines.
+if(runtimeOptions.docker&&process.env.MCP_CONTROL_RUNNER_SOCKET&&process.env.MCP_CONTROL_OFFLINE_BUNDLE_DIR)server.requestTimeout=30*60_000;
 app.locals.pluginApplicationGateway?.attach(server);
 let stopping=false;
 const stop=async(code=0)=>{

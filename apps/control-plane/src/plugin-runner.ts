@@ -1,3 +1,4 @@
+import {openOfflineBundle,readOfflineBundle,verifyOfflineImage} from './plugin-offline-bundle.js';
 import {createServer} from 'node:http';
 import {chmodSync,lstatSync,mkdirSync,unlinkSync,existsSync} from 'node:fs';
 import {dirname,isAbsolute,join} from 'node:path';
@@ -50,10 +51,23 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
     if(store){await fresh.close();return store;}
     store=fresh;return fresh;
   };
+  let importing=false;
   const active=new Set<string>(),jobs=new Set<Promise<void>>(),shutdown=new AbortController();
   const handle=async(method:unknown,raw:unknown,signal:AbortSignal)=>{
     const args=object(raw);
     if(method==='daemon')return driver.daemon();
+    if(method==='importOffline'){
+      if(importing)throw new Fault(429,'Runner 正在导入离线镜像');
+      if(Object.keys(args).join(',')!=='slot'||typeof args.slot!=='string')throw new Fault(400,'离线导入参数无效');
+      importing=true;
+      let file:Awaited<ReturnType<typeof openOfflineBundle>>|undefined;
+      try{
+        file=await openOfflineBundle(env.MCP_CONTROL_OFFLINE_BUNDLE_DIR,args.slot);
+        const bundle=await readOfflineBundle(file,env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS??'[]');
+        await verifyOfflineImage(file,bundle,signal);
+        return await driver.importOfflineImage(file,bundle,signal);
+      }finally{try{await file?.close();}finally{importing=false;}}
+    }
     if(!['apply','stop','checkpoint','sample','volumes','logs'].includes(String(method)))throw new Fault(400,'Runner 操作不受支持');
     const db=await registry();
     const fenced=method==='apply'||method==='stop'||method==='checkpoint';

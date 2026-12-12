@@ -2,9 +2,13 @@ export const PLUGIN_MANIFEST_SCHEMA_VERSION = 1;
 export const MAX_PLUGIN_MANIFEST_BYTES = 16 * 1024;
 
 export type PluginCapability = 'mcp' | 'app';
+export const MAX_OFFLINE_IMAGE_BYTES = 2 * 1024 * 1024 * 1024;
+export type OfflineImage = {sha256:string;bytes:number;configId:string;platform:'linux/amd64'|'linux/arm64'};
+export function isLocalPluginImage(image:string){return /^sha256:[a-f0-9]{64}$/.test(image);}
+export function isImmutablePluginImage(image:string){return isLocalPluginImage(image)||/@sha256:[a-f0-9]{64}$/.test(image);}
 export type PluginRuntime =
   | {kind: 'remote'; url: string; appUrl?: string; healthUrl?: string}
-  | {kind: 'container'; image: string; engine?: 'binary' | 'wasm'; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
+  | {kind: 'container'; image: string; offlineImage?:OfflineImage; engine?: 'binary' | 'wasm'; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
 export type PluginConfigValue = string | number | boolean;
 export const PLUGIN_UPSTREAM_TOKEN_KEY = 'MCP_UPSTREAM_TOKEN';
 export type PluginConfigField = {
@@ -94,7 +98,7 @@ const imageReference = new RegExp(
 );
 
 function readRuntime(value: unknown): PluginRuntime {
-  const runtime = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine']);
+  const runtime = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine', 'offlineImage']);
   if (runtime.kind === 'remote') {
     const {url, appUrl, healthUrl} = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl']);
     return {
@@ -104,7 +108,7 @@ function readRuntime(value: unknown): PluginRuntime {
     };
   }
   if (runtime.kind === 'container') {
-    const {image, port, mcpPath, appPath, healthPath, engine} = object(value, 'runtime', ['kind', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine']);
+    const {image, port, mcpPath, appPath, healthPath, engine, offlineImage} = object(value, 'runtime', ['kind', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine', 'offlineImage']);
     if (typeof image !== 'string' || image.length > 512 || !imageReference.test(image)) {
       invalid('runtime.image', '须为带标签或 SHA-256 摘要的镜像引用');
     }
@@ -112,8 +116,14 @@ function readRuntime(value: unknown): PluginRuntime {
       invalid('runtime.port', '须为 1–65535 的整数');
     }
     if(engine!==undefined&&engine!=='binary'&&engine!=='wasm')invalid('runtime.engine','须为 binary 或 wasm');
+    let offline:OfflineImage|undefined;
+    if(offlineImage!==undefined){
+      const {sha256,bytes,platform,configId}=object(offlineImage,'runtime.offlineImage',['sha256','bytes','platform','configId']);
+      if(typeof sha256!=='string'||! /^[a-f0-9]{64}$/.test(sha256)||typeof bytes!=='number'||!Number.isSafeInteger(bytes)||bytes<1024||bytes>MAX_OFFLINE_IMAGE_BYTES||(platform!=='linux/amd64'&&platform!=='linux/arm64')||!isLocalPluginImage(image)||typeof configId!=='string'||!isLocalPluginImage(configId))invalid('runtime.offlineImage','须为固定本地镜像 ID、归档摘要、大小和 Linux 架构');
+      offline={sha256,bytes,platform,configId};
+    }else if(isLocalPluginImage(image))invalid('runtime.image','本地镜像 ID 需要签名离线归档合同');
     return {
-      kind: 'container', image, ...(engine!==undefined&&{engine}), ...(port !== undefined && {port}),
+      kind: 'container', image,...(offline&&{offlineImage:offline}), ...(engine!==undefined&&{engine}), ...(port !== undefined && {port}),
       ...(mcpPath !== undefined && {mcpPath: runtimePath(mcpPath, 'runtime.mcpPath')}),
       ...(appPath !== undefined && {appPath: runtimePath(appPath, 'runtime.appPath')}),
       ...(healthPath !== undefined && {healthPath: runtimePath(healthPath, 'runtime.healthPath')}),

@@ -33,6 +33,7 @@ services:
       MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS: ${MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:-[]}
       MCP_CONTROL_PLUGIN_DOCKER_ENABLED: "1"
       MCP_CONTROL_RUNNER_SOCKET: /run/mcp-runner/runner.sock
+      MCP_CONTROL_OFFLINE_BUNDLE_DIR: /var/lib/mcp-control/offline-staging
       MCP_CONTROL_PRIVATE_EGRESS: ${MCP_CONTROL_PRIVATE_EGRESS:-}
       MCP_CONTROL_MANAGED_RESOURCES: "1"
       MCP_CONTROL_PLUGIN_OFFLINE: "1"
@@ -57,6 +58,7 @@ services:
     environment:
       MCP_CONTROL_SQLITE_PATH: /var/lib/mcp-control/control.sqlite
       MCP_CONTROL_RUNNER_SOCKET: /run/mcp-runner/runner.sock
+      MCP_CONTROL_OFFLINE_BUNDLE_DIR: /var/lib/mcp-control/offline-staging
       MCP_CONTROL_PRIVATE_EGRESS: ${MCP_CONTROL_PRIVATE_EGRESS:-}
       MCP_CONTROL_PLUGIN_DOCKER_HOST: unix:///var/run/docker.sock
       MCP_CONTROL_MANAGED_RESOURCES: "1"

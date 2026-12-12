@@ -93,3 +93,80 @@ uploads and legacy envelope imports were exercised against a disposable
 control plane. The browser smoke covers real signed package upload and
 registration. These do not establish native lifecycle migration or image
 import from an offline bundle.
+
+## Self-contained offline release (SDK 0.3.0)
+
+Implemented the offline bundle described above, without changing the existing
+registry-backed .mcpplug format. The SDK command is:
+
+```sh
+mcp-plugin pack-offline plugin-manifest.json /secure/signing-key.pem product.mcpoffline
+npm run plugin -- install /absolute/product.mcpoffline http://127.0.0.1:9120
+```
+
+The CLI uses a complete locally built Docker image, runs tagless Docker save
+for the selected platform, and signs the image archive SHA-256, byte length,
+platform, portable OCI manifest digest and image config digest. The latter
+two are distinct because containerd and classic image stores can expose
+different immutable daemon IDs. The manifest field is runtime.offlineImage;
+runtime.image is the portable OCI manifest digest, not a registry tag.
+Docker 29 containerd image export/import was exercised; older image stores
+must produce the same supported single-image OCI layout, otherwise packaging
+or admission fails explicitly. The classic-store config-ID fallback is
+implemented but not separately tested on a classic-store daemon.
+
+Format: magic MCPBOX1 newline, four-byte big-endian JSON header length,
+signed JSON envelope (max 256 KiB), then the tagless Docker OCI tar
+(max 2 GiB; layers can already be compressed). This is not a ZIP archive
+or a generic archive extraction format. The signed envelope authenticates
+the archive hash and both identities. The SDK can be distributed as an
+ordinary npm tarball and needs Docker and tar on the publisher machine.
+
+Control Plane receives the file at POST /api/admin/plugin-packages/offline,
+authenticates the administrator, streams it to a private staging directory,
+and checks the signed header and immutable version before asking Runner
+to import. Runner independently opens the UUID-named file, verifies the
+trusted signature and archive hash, permits only a single tagless OCI image,
+checks every referenced config/manifest/layer digest and declared architecture,
+and streams the image into Docker load. It does not accept arbitrary paths,
+shell commands, tags, multiple images or installer scripts. The registry
+transaction happens only after a successful identity-checked image import;
+SQLite contains only the small signed release envelope. A failed registration
+after import can leave an unused verified image; it does not alter running
+containers and does not automatically delete host images.
+
+The managed Compose deployment sets MCP_CONTROL_OFFLINE_BUNDLE_DIR to
+/var/lib/mcp-control/offline-staging in the shared control-data volume.
+Control Plane and Runner must use the same private directory, owned by the
+runtime UID, mode 0700. One simultaneous staged upload/import is allowed;
+the server checks free space (bundle plus 64 MiB), limits upload idle time to
+30 seconds and the overall request to 30 minutes. Configure reverse proxy
+body size, buffering and timeout accordingly. Normal success/failure cleans
+the temporary file; after an abrupt process/host crash, an administrator
+may remove stale UUID.bundle files only after both services are stopped
+and ownership verified. Keep image bytes and staging volume capacity under
+operator supervision; the bound is on archive bytes, not uncompressed
+image disk usage. Keep the original offline bundle for recovery; daemon
+pruning of unused local images is not managed by this feature.
+
+Upload in the existing administration form, configure secrets/resources,
+then enable. Uploading a newer version imports its image without modifying
+the running version. Activate via the existing signed upgrade workflow.
+Duplicate exact bytes are idempotent; changed bytes for the same version
+are rejected. Successful install does not bypass license, permission,
+resource, or data compatibility checks at enable/upgrade.
+
+Verification:
+
+```sh
+MCP_SMOKE_OFFLINE_BROWSER=1 node scripts/smoke-plugin-offline.mjs
+```
+
+The isolated scratch fixture builds a static Linux service, creates an
+offline package, removes only its own test image, imports through a real
+independent Runner with no usable Docker socket in the control plane,
+makes a real MCP call, uploads a second complete bundle via Chromium,
+upgrades and rolls back. It rejects an unauthorized/tampered bundle before
+registration and image load. The unit test additionally covers signed
+tagged/mismatched blobs and malformed headers. This is a generic native
+plugin proof, not an OpenLayers/Cesium/Modra native migration acceptance.

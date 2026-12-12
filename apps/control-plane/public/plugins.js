@@ -6,6 +6,10 @@ const keyPath='/api/admin/plugin-keys';
 const manifestLimit=16*1024;
 const packageJsonLimit=Math.ceil(16*1024*1024*4/3)+16384;
 async function importSignedPlugin(state,file){
+  if(file.name.toLowerCase().endsWith('.mcpoffline')){
+    if(file.size>2*1024*1024*1024+256*1024+12)throw new Error('离线插件包超过大小限制');
+    return state.request('/api/admin/plugin-packages/offline','POST',file);
+  }
   if(file.size>packageJsonLimit)throw new Error('签名包文件超过大小限制');
   if(file.name.toLowerCase().endsWith('.mcpplug'))return state.request('/api/admin/plugin-packages/archive','POST',file);
   let pkg;try{pkg=JSON.parse(await file.text());}catch{throw new Error('签名包文件不是有效 JSON');}
@@ -181,7 +185,7 @@ export function pluginAdmin(root,text){
     const releaseList=element('div');
     const releaseRefresh=button('刷新版本',()=>void loadReleases(state,detail,record));
     const packageForm=element('form',{autocomplete:'off'});
-    const packageFile=element('input',{type:'file',accept:'.mcpplug,.json,application/json,application/vnd.mcp-suite.plugin+gzip',required:true});
+    const packageFile=element('input',{type:'file',accept:'.mcpoffline,.mcpplug,.json,application/json,application/vnd.mcp-suite.plugin+gzip,application/vnd.mcp-suite.offline',required:true});
     const packageLabel=text('label','签名插件包');
     const packageStatus=status();
     const packageSubmit=element('button',{textContent:'导入签名包'});

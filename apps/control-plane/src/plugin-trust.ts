@@ -1,5 +1,5 @@
 import {createHash,createPublicKey,verify} from 'node:crypto';
-import type {PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
+import {isImmutablePluginImage,type PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import {controlProducts} from '@mcp-suite/control-contracts';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
@@ -18,7 +18,7 @@ export function verifyReleaseProof(proof:ReleaseProof,keys=trustedPluginKeys()){
   try{key=createPublicKey({key:Buffer.from(proof.publicKey,'base64'),type:'spki',format:'der'});}catch{throw new Fault(503,'插件签名公钥无效');}
   if(key.asymmetricKeyType!=='ed25519'||createHash('sha256').update(key.export({type:'spki',format:'der'})).digest('hex')!==proof.signer||
       !/^[a-f0-9]{64}$/.test(proof.digest)||!verify(null,Buffer.from(canonical({manifest:proof.manifest,digest:proof.digest})),key,Buffer.from(proof.signature,'base64')))throw new Fault(403,'插件版本签名校验失败');
-  if(proof.manifest.runtime.kind==='container'&&!/@sha256:[a-f0-9]{64}$/.test(proof.manifest.runtime.image))throw new Fault(403,'生产容器必须固定镜像摘要');
+  if(proof.manifest.runtime.kind==='container'&&!isImmutablePluginImage(proof.manifest.runtime.image))throw new Fault(403,'生产容器必须固定镜像摘要');
 }
 
 export class PluginTrustPolicy {

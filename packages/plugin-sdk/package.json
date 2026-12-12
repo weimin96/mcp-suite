@@ -1,6 +1,6 @@
 {
   "name": "@mcp-suite/plugin-sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"
@@ -23,12 +23,16 @@
     "./release": {
       "types": "./src/release.d.ts",
       "import": "./src/release.mjs"
+    },
+    "./offline": {
+      "types": "./src/offline.d.ts",
+      "import": "./src/offline.mjs"
     }
   },
   "scripts": {
-    "build": "node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs && tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist ../control-contracts/src/plugin-manifest.ts && node --check src/release.mjs && node --check src/cli.mjs",
+    "build": "node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs && tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist ../control-contracts/src/plugin-manifest.ts && node --check src/release.mjs && node --check src/cli.mjs && node --check src/offline.mjs",
     "test": "node --test test/*.test.mjs",
-    "typecheck": "tsc --noEmit --skipLibCheck --module NodeNext --target ES2023 src/index.d.ts src/release.d.ts",
+    "typecheck": "tsc --noEmit --skipLibCheck --module NodeNext --target ES2023 src/index.d.ts src/release.d.ts src/offline.d.ts",
     "prepack": "npm run build"
   },
   "dependencies": {

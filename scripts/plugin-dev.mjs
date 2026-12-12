@@ -2,10 +2,10 @@
 // One workflow for JS MCP, native executables and WASI preview1 modules.
 import {gunzipSync} from 'node:zlib';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,statSync,readdirSync,rmSync} from 'node:fs';
+import {createReadStream,mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,statSync,readdirSync,rmSync} from 'node:fs';
 import {resolve,join,dirname,basename} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {validatePluginManifest} from '../packages/control-contracts/src/plugin-manifest.ts';
+import {validatePluginManifest,isImmutablePluginImage} from '../packages/control-contracts/src/plugin-manifest.ts';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const [command,path,...args]=process.argv.slice(2);
 const run=(bin,argv,cwd=root)=>execFileSync(bin,argv,{cwd,stdio:'inherit',timeout:300000});
@@ -82,7 +82,7 @@ if(command==='init'){
  const normalized=validatePluginManifest({...manifest,runtime:{...manifest.runtime,image:pinned}});
  const tmp=path+'.tmp';write(tmp,normalized);renameSync(tmp,path);console.log(pinned);
 }else if(command==='sign'){
- const manifest=read(dir);if(manifest.runtime.kind==='container'&&!/@sha256:[a-f0-9]{64}$/.test(manifest.runtime.image))throw Error('Build and pin the image digest before signing');
+ const manifest=read(dir);if(manifest.runtime.kind==='container'&&!isImmutablePluginImage(manifest.runtime.image))throw Error('Build and pin the image digest before signing');
  const [key,out]=args;if(!key||!out)throw Error('sign <dir> <private-key> <new-envelope>');
  run(process.execPath,[join(root,'scripts/plugin-package.mjs'),join(dir,'package'),resolve(key),resolve(out)]);
 }else if(command==='install'){
@@ -90,9 +90,16 @@ if(command==='init'){
  if(!gateway||!token)throw Error('install <signed-envelope> <control-origin>; set MCP_CONTROL_ADMIN_TOKEN');
  const endpoint=new URL(gateway);
  if(!['http:','https:'].includes(endpoint.protocol)||endpoint.username||endpoint.password||endpoint.pathname!=='/'||endpoint.hash||endpoint.search)throw Error('Invalid control origin');
- if(statSync(dir).size>24*1024*1024)throw Error('Package exceeds limit');
- const response=await fetch(new URL('/api/admin/plugin-packages',endpoint),{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({package:JSON.parse((dir.endsWith('.mcpplug')?gunzipSync(readFileSync(dir),{maxOutputLength:Math.ceil(16*1024*1024*4/3)+16384}):readFileSync(dir)).toString('utf8'))})});
- const result=await response.json();if(!response.ok)throw Error(result.error??'Install failed');console.log(JSON.stringify(result,null,2));
+ if(dir.endsWith('.mcpoffline')){
+  const size=statSync(dir).size;
+  if(size>2*1024*1024*1024+256*1024+12)throw Error('Offline package exceeds limit');
+  const response=await fetch(new URL('/api/admin/plugin-packages/offline',endpoint),{method:'POST',redirect:'error',signal:AbortSignal.timeout(30*60_000),headers:{authorization:'Bearer '+token,'content-type':'application/vnd.mcp-suite.offline','content-length':String(size)},body:createReadStream(dir),duplex:'half'});
+  const result=await response.json();if(!response.ok)throw Error(result.error??'Offline install failed');console.log(JSON.stringify(result,null,2));
+ }else{
+  if(statSync(dir).size>24*1024*1024)throw Error('Package exceeds limit');
+  const response=await fetch(new URL('/api/admin/plugin-packages',endpoint),{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({package:JSON.parse((dir.endsWith('.mcpplug')?gunzipSync(readFileSync(dir),{maxOutputLength:Math.ceil(16*1024*1024*4/3)+16384}):readFileSync(dir)).toString('utf8'))})});
+  const result=await response.json();if(!response.ok)throw Error(result.error??'Install failed');console.log(JSON.stringify(result,null,2));
+ }
 }else if(command==='publish'){
  // Publish a signed static registry directory, without any hidden network write.
  // The publisher can atomically deploy that directory on its own registry.

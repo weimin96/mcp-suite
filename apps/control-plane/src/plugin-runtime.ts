@@ -392,6 +392,12 @@ export class PluginRuntimeController {
     }
   }
 
+  get offlineImportConfigured(){return this.options.docker instanceof PluginRunnerClient;}
+  async importOfflineBundle(slot:string,signal:AbortSignal){
+    if(!(this.options.docker instanceof PluginRunnerClient))throw new Fault(503,'离线插件导入需要独立 Runner');
+    return this.options.docker.importOffline(slot,signal);
+  }
+
   get upgradeCheckpointConfigured(){return Boolean(this.options.upgradeBackupDir&&this.options.docker);}
 
   async checkpointUpgrade(id:string,operationId:string){
