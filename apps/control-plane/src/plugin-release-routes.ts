@@ -147,6 +147,8 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
   function compatible(current:PluginManifest,manifest:PluginManifest){
     if(canonical(current.resources??{})!==canonical(manifest.resources??{})||current.runtime.kind!==manifest.runtime.kind)throw new Fault(409,'版本资源或运行时不兼容');
     if(['product.modra','product.cesium','product.openlayers'].includes(current.id)&&canonical(current.runtime)!==canonical(manifest.runtime))throw new Fault(409,'内置产品运行地址由部署方维护');
+    if(canonical(current.permissions??{})!==canonical(manifest.permissions??{}))throw new Fault(409,'权限合同变更需要重新登记与授权');
+    if(current.runtime.kind==='container'&&manifest.runtime.kind==='container'&&current.runtime.engine!==manifest.runtime.engine)throw new Fault(409,'运行引擎不兼容');
     const contract=(fields:PluginManifest['config'])=>(fields??[]).map(({label:_label,...f})=>f).sort((a,b)=>a.key.localeCompare(b.key));
     if(canonical(contract(current.config))!==canonical(contract(manifest.config)))throw new Fault(409,'配置结构不兼容，拒绝切换');
   }

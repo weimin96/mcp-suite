@@ -4,7 +4,7 @@ export const MAX_PLUGIN_MANIFEST_BYTES = 16 * 1024;
 export type PluginCapability = 'mcp' | 'app';
 export type PluginRuntime =
   | {kind: 'remote'; url: string; appUrl?: string; healthUrl?: string}
-  | {kind: 'container'; image: string; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
+  | {kind: 'container'; image: string; engine?: 'binary' | 'wasm'; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
 export type PluginConfigValue = string | number | boolean;
 export const PLUGIN_UPSTREAM_TOKEN_KEY = 'MCP_UPSTREAM_TOKEN';
 export type PluginConfigField = {
@@ -33,6 +33,7 @@ export type PluginManifest = {
   runtime: PluginRuntime;
   config?: PluginConfigField[];
   resources?: PluginResources;
+  permissions?: {calls?: string[]; network?: 'private' | 'outbound'};
 };
 export type PluginDesiredState = 'disabled' | 'enabled';
 export type PluginObservedState = 'not_managed' | 'stopped' | 'starting' | 'ready' | 'stopping' | 'error';
@@ -89,7 +90,7 @@ const imageReference = new RegExp(
 );
 
 function readRuntime(value: unknown): PluginRuntime {
-  const runtime = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl', 'image', 'port', 'mcpPath', 'appPath', 'healthPath']);
+  const runtime = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine']);
   if (runtime.kind === 'remote') {
     const {url, appUrl, healthUrl} = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl']);
     return {
@@ -99,15 +100,16 @@ function readRuntime(value: unknown): PluginRuntime {
     };
   }
   if (runtime.kind === 'container') {
-    const {image, port, mcpPath, appPath, healthPath} = object(value, 'runtime', ['kind', 'image', 'port', 'mcpPath', 'appPath', 'healthPath']);
+    const {image, port, mcpPath, appPath, healthPath, engine} = object(value, 'runtime', ['kind', 'image', 'port', 'mcpPath', 'appPath', 'healthPath', 'engine']);
     if (typeof image !== 'string' || image.length > 512 || !imageReference.test(image)) {
       invalid('runtime.image', '须为带标签或 SHA-256 摘要的镜像引用');
     }
     if (port !== undefined && (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535)) {
       invalid('runtime.port', '须为 1–65535 的整数');
     }
+    if(engine!==undefined&&engine!=='binary'&&engine!=='wasm')invalid('runtime.engine','须为 binary 或 wasm');
     return {
-      kind: 'container', image, ...(port !== undefined && {port}),
+      kind: 'container', image, ...(engine!==undefined&&{engine}), ...(port !== undefined && {port}),
       ...(mcpPath !== undefined && {mcpPath: runtimePath(mcpPath, 'runtime.mcpPath')}),
       ...(appPath !== undefined && {appPath: runtimePath(appPath, 'runtime.appPath')}),
       ...(healthPath !== undefined && {healthPath: runtimePath(healthPath, 'runtime.healthPath')}),
@@ -209,8 +211,8 @@ function readResources(value: unknown): PluginResources {
 }
 
 export function validatePluginManifest(value: unknown): PluginManifest {
-  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources']);
-  const {schemaVersion, id, version, name, capabilities, runtime, config, resources} = input;
+  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions']);
+  const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions} = input;
   if (schemaVersion !== PLUGIN_MANIFEST_SCHEMA_VERSION) invalid('schemaVersion', '当前仅支持 1');
   if (!isPluginId(id)) invalid('id', '须为 1–96 位小写字母和数字，可用点、连字符或下划线分段');
   if (typeof version !== 'string' || version.length > 128 || !semver.test(version)) invalid('version', '须为语义化版本');
@@ -226,11 +228,22 @@ export function validatePluginManifest(value: unknown): PluginManifest {
   if (parsedRuntime.kind === 'remote' && (parsedResources?.services?.length || parsedResources?.storage)) {
     invalid('resources', '外部资源仅支持由容器运行时绑定');
   }
+  let parsedPermissions:PluginManifest['permissions'];
+  if(permissions!==undefined){
+    const {calls,network}=object(permissions,'permissions',['calls','network']);
+    if(calls!==undefined&&(!Array.isArray(calls)||calls.length>16||!calls.every(v=>isPluginId(v)&&v!==id)||new Set(calls).size!==calls.length))invalid('permissions.calls','须为至多 16 个其他插件 ID');
+    if(network!==undefined&&network!=='private'&&network!=='outbound')invalid('permissions.network','须为 private 或 outbound');
+    if(network!==undefined&&parsedRuntime.kind==='remote')invalid('permissions.network','远程运行时无法由平台实施网络隔离');
+    if(network==='private'&&parsedResources?.services?.length)invalid('permissions.network','私有网络暂不支持数据库服务绑定');
+    if(network==='private'&&Array.isArray(calls)&&calls.length)invalid('permissions','私有网络模式不支持跨插件出站调用');
+    parsedPermissions={...(calls!==undefined&&{calls:[...(calls as string[])]}),...(network!==undefined&&{network})};
+  }
   return {
     schemaVersion, id, version, ...(name !== undefined && {name}), capabilities: [...capabilities],
     runtime: parsedRuntime,
     ...(config !== undefined && {config: readConfig(config)}),
     ...(parsedResources !== undefined && {resources: parsedResources}),
+    ...(parsedPermissions!==undefined&&{permissions:parsedPermissions}),
   };
 }
 

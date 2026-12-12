@@ -50,9 +50,9 @@
     "test:ppt": "npm run test -w @mcp-suite/ppt-mcp",
     "typecheck:openlayers": "npm run build:viewer-ui && npm run build:map-connection && npm run typecheck -w @openlayers-mcp/contracts && npm run typecheck -w @openlayers-mcp/core && npm run typecheck -w @openlayers-mcp/openlayers-adapter && npm run typecheck -w @openlayers-mcp/runtime && npm run typecheck -w @openlayers-mcp/viewer",
     "typecheck:ppt": "npm run typecheck -w @mcp-suite/ppt-mcp",
-    "build:all": "npm run build:control-plane && npm run build:modra && npm run build:cesium && npm run build:openlayers && npm run build:ppt",
-    "test:all": "npm run test:share-contracts && npm run test:control-plane && npm run test:control-client && npm run test:viewer-ui && npm run test:map-connection && npm run test:modra && npm run test:cesium && npm run test:openlayers && npm run test:ppt",
-    "typecheck:all": "npm run typecheck:share-contracts && npm run typecheck:control-plane && npm run typecheck:control-client && npm run typecheck:viewer-ui && npm run typecheck:map-connection && npm run typecheck:modra && npm run typecheck:cesium && npm run typecheck:openlayers && npm run typecheck:ppt",
+    "build:all": "npm run build:control-plane && npm run build:modra && npm run build:cesium && npm run build:openlayers && npm run build:ppt && npm run build:plugin-sdk",
+    "test:all": "npm run test:share-contracts && npm run test:control-plane && npm run test:control-client && npm run test:viewer-ui && npm run test:map-connection && npm run test:modra && npm run test:cesium && npm run test:openlayers && npm run test:ppt && npm run test:plugin-sdk",
+    "typecheck:all": "npm run typecheck:share-contracts && npm run typecheck:control-plane && npm run typecheck:control-client && npm run typecheck:viewer-ui && npm run typecheck:map-connection && npm run typecheck:modra && npm run typecheck:cesium && npm run typecheck:openlayers && npm run typecheck:ppt && npm run typecheck:plugin-sdk",
     "build:control-client": "npm run build -w @mcp-suite/control-client",
     "typecheck:share-contracts": "npm run build:share-contracts && npm run typecheck -w @mcp-suite/share-contracts",
     "test:share-contracts": "npm run test -w @mcp-suite/share-contracts",
@@ -65,7 +65,11 @@
     "typecheck:control-plane": "npm run typecheck -w @mcp-suite/control-plane",
     "smoke:control": "node scripts/smoke-independent-control.mjs",
     "smoke:ppt": "node scripts/smoke-plugin-ppt.mjs",
-    "build:share-contracts": "npm run build -w @mcp-suite/share-contracts"
+    "build:share-contracts": "npm run build -w @mcp-suite/share-contracts",
+    "plugin": "node --import tsx scripts/plugin-dev.mjs",
+    "build:plugin-sdk": "npm run build -w @mcp-suite/plugin-sdk",
+    "test:plugin-sdk": "npm run test -w @mcp-suite/plugin-sdk",
+    "typecheck:plugin-sdk": "npm run typecheck -w @mcp-suite/plugin-sdk"
   },
   "packageManager": "npm@11.17.0",
   "devDependencies": {

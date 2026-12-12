@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {PluginResources,PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
+import {PrivateNetwork} from './plugin-private-network.js';
 import {PluginManagedResources,type ManagedImages,type ManagedResource} from './plugin-managed-resources.js';
 
 const OWNER = 'io.mcp-suite.runtime.owner';
@@ -90,7 +91,7 @@ export class PluginDockerDriver {
     return output;
   }
 
-  private async inspect(id: string, owner: string, port: number) {
+  private async inspect(id: string, owner: string, port: number, privateMode=false) {
     const format = '{{index .Config.Labels "' + OWNER + '"}} {{index .Config.Labels "' + REVISION +
       '"}} {{.State.Running}} {{json (index .NetworkSettings.Ports "' + port + '/tcp")}}';
     const proof = await this.command('无法核对插件容器状态', ['container','inspect','--format',format,id]);
@@ -101,7 +102,7 @@ export class PluginDockerDriver {
     const hostPort = binding?.HostIp === '127.0.0.1' && /^\d{1,5}$/.test(binding.HostPort)
       ? Number(binding.HostPort)
       : 0;
-    if (running === 'true' && !(hostPort >= 1 && hostPort <= 65535)) {
+    if (running === 'true' && !privateMode && !(hostPort >= 1 && hostPort <= 65535)) {
       throw new Fault(503, '插件容器没有有效的随机回环端口');
     }
     return {revision: Number(revision), running: running === 'true', hostPort};
@@ -160,15 +161,18 @@ export class PluginDockerDriver {
     return {sampledAt:new Date().toISOString(),volumes:volumes.map(({name,kind})=>({name,kind,size:sizes.get(name)??null}))};
   }
 
-  async stop(owner: string, assertCurrent: () => void) {
+  async stop(owner: string, assertCurrent: () => void, privateMode=false) {
+    const isolation=new PrivateNetwork(this.command.bind(this));
+    if(privateMode)await isolation.removeProxy(owner,assertCurrent);
     const id = await this.locate(owner);
-    if (!id) return;
+    if (!id){if(privateMode)await isolation.stop(owner,assertCurrent);return;}
     const label = await this.command('无法核对停止目标的归属', [
       'container','inspect','--format','{{index .Config.Labels "' + OWNER + '"}}',id,
     ]);
     if (label !== owner) throw new Fault(503, '插件容器归属校验失败');
     await this.remove(id, assertCurrent);
     if (await this.locate(owner)) throw new Fault(503, '插件容器尚未停止');
+    if(privateMode)await isolation.stop(owner,assertCurrent);
   }
 
   private async remove(id: string, assertCurrent: () => void) {
@@ -181,7 +185,7 @@ export class PluginDockerDriver {
 
   private async image(image: string) {
     const inspect = () => this.command('无法核对插件镜像', [
-      'image','inspect','--format','{{.Id}} {{json .Config.Volumes}}',image,
+      'image','inspect','--format','{{.Id}} {{json (index .Config "Volumes")}}',image,
     ]);
     let proof: string;
     try {
@@ -214,18 +218,26 @@ export class PluginDockerDriver {
 
   async ensure(
     owner: string, revision: number, runtime: ContainerRuntime, resources: PluginResources | undefined,
-    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void, network = 'bridge',
+    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void, network = 'bridge',privateMode=false,
   ) {
     if (!runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
     const {port} = runtime;
+    const isolation=new PrivateNetwork(this.command.bind(this));
+    if(privateMode){assertCurrent();markAttempted();network=await isolation.network(owner,assertCurrent);}
+    const privatePort=async(id:string)=>{
+      const proof=await this.command('无法核对应用网络',['container','inspect','--format','{{json .NetworkSettings.Networks}} {{json .HostConfig.PortBindings}}',id]);
+      const m=/^(\{.*\}) (.+)$/.exec(proof);
+      if(!m||Object.keys(JSON.parse(m[1])).join(',')!==network||Object.keys(JSON.parse(m[2])??{}).length)throw new Fault(503,'应用私有网络校验失败');
+      return isolation.ensureProxy(owner,revision,port,assertCurrent);
+    };
     let id = await this.locate(owner);
     let outdated: string | undefined;
     if (id) {
-      const found = await this.inspect(id, owner, port);
+      const found = await this.inspect(id, owner, port,privateMode);
       assertCurrent();
       markAttempted();
       if (found.revision === revision) {
-        if (found.running) return found.hostPort;
+        if (found.running) return privateMode?await privatePort(id):found.hostPort;
       } else {
         outdated = id;
         id = undefined;
@@ -235,7 +247,7 @@ export class PluginDockerDriver {
       const image = await this.image(runtime.image);
       const args = [
         'container','create','--name','mcp-plugin-'+owner,'--label',OWNER+'='+owner,'--label',REVISION+'='+revision,
-        '--publish','127.0.0.1::'+port+'/tcp','--network',network,'--restart','no','--pull','never',
+        ...(privateMode?[]:['--publish','127.0.0.1::'+port+'/tcp']),'--network',network,'--restart','no','--pull','never',
         '--cap-drop','ALL','--security-opt','no-new-privileges=true','--read-only','--no-healthcheck',
         '--log-driver','local','--log-opt','max-size=1m','--log-opt','max-file=3','--pids-limit','256',
       ];
@@ -248,7 +260,7 @@ export class PluginDockerDriver {
       const entries = Object.entries(env);
       const input = entries.length ? entries.map(([key, value]) => key + '=' + value).join('\n') + '\n' : undefined;
       if (input !== undefined) args.push('--env-file','/dev/stdin');
-      if (outdated) await this.remove(outdated, assertCurrent);
+      if (outdated){if(privateMode)await isolation.removeProxy(owner,assertCurrent);await this.remove(outdated, assertCurrent);}
       assertCurrent();
       markAttempted();
       id = await this.command('创建插件容器失败', [...args, image.id], input, 15_000);
@@ -256,8 +268,8 @@ export class PluginDockerDriver {
     }
     assertCurrent();
     await this.command('启动插件容器失败', ['container','start',id], undefined, 15_000);
-    const ready = await this.inspect(id, owner, port);
+    const ready = await this.inspect(id, owner, port,privateMode);
     if (!ready.running || ready.revision !== revision) throw new Fault(503, 'Docker 未确认插件容器已运行');
-    return ready.hostPort;
+    return privateMode?await privatePort(id):ready.hostPort;
   }
 }

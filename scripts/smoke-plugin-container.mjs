@@ -19,6 +19,8 @@ const token=randomBytes(32).toString('base64url');
 const logSecret=randomBytes(32).toString('hex');
 const pluginId='fixture.container';
 const managed=process.env.MCP_SMOKE_MANAGED_RESOURCES==='1';
+const isolated=process.env.MCP_SMOKE_PRIVATE_NETWORK==='1';
+if(managed&&isolated)throw Error('Separate managed and private fixtures');
 const docker=(args,opts={})=>execFileSync('docker',args,{encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe'],...opts}).trim();
 const socket=docker(['context','inspect','--format','{{.Endpoints.docker.Host}}']);
 let control,owner,origin;
@@ -70,7 +72,7 @@ const server=createServer(async(req,res)=>{
 }).listen(8080,'0.0.0.0');
 process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>process.exit(0));});`);
  docker(['build','--pull=false','-t',image,dir]);
- const baseManifest={schemaVersion:1,id:pluginId,name:'Docker fixture',version:'1.0.0',capabilities:['mcp'],config:[{key:'LOG_PROOF_TOKEN',type:'secret',required:true}],runtime:{kind:'container',image,port:8080,healthPath:'/health'},...(managed?{resources:{services:['postgres','redis']}}:{})};
+ const baseManifest={schemaVersion:1,id:pluginId,name:'Docker fixture',version:'1.0.0',capabilities:['mcp'],config:[{key:'LOG_PROOF_TOKEN',type:'secret',required:true}],runtime:{kind:'container',image,port:8080,healthPath:'/health'},...(managed?{resources:{services:['postgres','redis']}}:{}),...(isolated?{permissions:{network:'private'}}:{})};
  const packages=[];
  if(signed){
   await mkdir(join(dir,'package'));
@@ -94,6 +96,21 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
  const db=new DatabaseSync(path,{readOnly:true});try{owner=db.prepare('SELECT runtime_owner FROM mcp_plugins WHERE id=?').get(pluginId).runtime_owner;}finally{db.close();}
  await admin('plugins/'+pluginId+'/config','PUT',{values:{LOG_PROOF_TOKEN:logSecret}});
  await admin('plugins/'+pluginId+'/desired-state','PUT',{desiredState:'enabled'});await wait('ready');console.log('PASS initial Docker plugin ready');
+ if(isolated){
+  const info=JSON.parse(docker(['inspect','mcp-plugin-'+owner]));
+  assert.deepEqual(Object.keys(info[0].NetworkSettings.Networks),['mcp-private-'+owner]);
+  assert.equal(Object.keys(info[0].HostConfig.PortBindings??{}).length,0);
+  // Test against a deliberately created external bridge peer, not an internet service.
+  const peer='mcp-p2-peer-'+fixture;
+  try{
+   docker(['run','-d','--name',peer,'--network','bridge','node:22-bookworm','node','-e','require("http").createServer((q,r)=>r.end("external")).listen(8080,"0.0.0.0")']);
+   const ip=docker(['inspect','--format','{{.NetworkSettings.Networks.bridge.IPAddress}}',peer]);
+   assert.ok(ip);
+   const blocked=docker(['exec','mcp-plugin-'+owner,'node','-e','fetch("http://"+process.argv[1]+":8080",{signal:AbortSignal.timeout(1000)}).then(()=>{console.log("REACHED");process.exitCode=1}).catch(()=>console.log("BLOCKED"))',ip]);
+   assert.equal(blocked,'BLOCKED');
+  }finally{try{docker(['rm','-f',peer]);}catch{}}
+  console.log('PASS private application network, fixed inbound relay and blocked external bridge connection');
+ }
  const metrics=await admin('plugins/'+pluginId+'/metrics');
  assert.equal(metrics.containers.length,managed?3:1);
  for(const item of metrics.containers){assert.equal(item.state,'running');assert.match(item.cpu,/^\d+(?:\.\d+)?%$/);assert.match(item.memory,/\//);}
@@ -176,6 +193,10 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
    for(const name of docker(['volume','ls','-q','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['volume','rm',name]);
    for(const id of docker(['network','ls','-q','--filter','label=io.mcp-suite.resource.owner='+owner]).split(/\s+/).filter(Boolean))docker(['network','rm',id]);
   }
+ }
+ if(owner&&isolated){
+   for(const id of docker(['ps','-aq','--filter','label=io.mcp-suite.private.owner='+owner]).split(/\s+/).filter(Boolean))docker(['rm','-f',id]);
+   for(const id of docker(['network','ls','-q','--filter','label=io.mcp-suite.private.owner='+owner]).split(/\s+/).filter(Boolean))docker(['network','rm',id]);
  }
  for(const tag of [image,...extraImages])try{docker(['image','rm',tag])}catch{}
  await rm(dir,{recursive:true,force:true});

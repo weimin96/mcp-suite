@@ -3,6 +3,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import type {ControlGrant, ControlProduct} from '@mcp-suite/control-contracts';
 import {isControlUuid} from '@mcp-suite/control-contracts';
 import {isPluginId, type PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
+import {callCredential,checkCallGrant} from './plugin-call-grants.js';
 import {digest, Fault, nameOf} from './model.js';
 
 export type GatewayRegistration = {
@@ -87,11 +88,12 @@ export function revokePluginKey(store: PluginAccessStore, id: unknown) {
 }
 
 export type GatewayCredential =
-  | {kind: 'plugin'; id: string; hash: string; grants: ReadonlySet<string>}
+  | {kind: 'plugin'; id: string; hash: string; grants: ReadonlySet<string>; sourceId?:string}
   | {kind: 'legacy'; id: string; raw: string};
 
 export function gatewayCredential(store: PluginAccessStore, header: string | undefined): GatewayCredential {
   const raw = /^Bearer ([A-Za-z0-9_-]{1,128})$/i.exec(header ?? '')?.[1];
+  if(raw?.startsWith('mcpcall_')){const credential=callCredential(store,raw);if(credential)return credential;}
   if (raw?.startsWith(prefix)) {
     const hash = digest(raw);
     const access = store.pluginAccessRead(db => {
@@ -107,6 +109,7 @@ export function gatewayCredential(store: PluginAccessStore, header: string | und
 }
 
 export function hasPluginGrant(store: PluginAccessStore, credential: Extract<GatewayCredential, {kind: 'plugin'}>, id: string) {
+  if(credential.sourceId)return checkCallGrant(store,{...credential,sourceId:credential.sourceId},id);
   return store.pluginAccessRead(db => Boolean(db.prepare(`
     SELECT 1 FROM mcp_plugin_keys AS k JOIN mcp_plugin_key_grants AS g ON g.key_id=k.id
     WHERE k.id=? AND k.key_hash=? AND k.revoked_at IS NULL AND g.plugin_id=?

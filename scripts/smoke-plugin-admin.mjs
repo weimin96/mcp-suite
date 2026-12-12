@@ -17,18 +17,38 @@ const file=join(dir,'renew.json');await writeFile(file,JSON.stringify(next),{mod
 const env={PATH:process.env.PATH,AGENT_BROWSER_SESSION:session,AGENT_BROWSER_ARGS:'--use-mock-keychain'};
 const browser=(...args)=>execFileSync('agent-browser',args,{encoding:'utf8',timeout:25000,stdio:['ignore','pipe','pipe'],env:{...process.env,...env}}).trim();
 const dockerSocket=execFileSync('docker',['context','inspect','--format','{{.Endpoints.docker.Host}}'],{encoding:'utf8'}).trim();
+const entries=[{id:'fixture.admin',name:'管理验收插件',version:'1.0.0',capabilities:['mcp'],digest:'1'.repeat(64)},{id:'fixture.admin',name:'管理验收插件',version:'1.1.0',capabilities:['mcp'],digest:'2'.repeat(64)},{id:'fixture.catalog-web',name:'Web fixture',version:'1.0.0',capabilities:['app'],digest:'3'.repeat(64)}];
+const registry=spawn(process.execPath,['-e',`const entries=${JSON.stringify(entries)};const server=require('node:http').createServer((req,res)=>{if(req.url!=='/index.json'){res.writeHead(404);res.end();return;}res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({schemaVersion:1,entries}));});server.listen(0,'127.0.0.1',()=>console.log(server.address().port));`],{stdio:['ignore','pipe','pipe']});
+let registryOutput='';registry.stdout.on('data',b=>registryOutput+=b);
+for(let i=0;i<50&&!/^\d+\n$/.test(registryOutput);i++)await sleep(100);
+assert.match(registryOutput,/^\d+\n$/);const registryPort=Number(registryOutput);
 let output='',origin;
-const child=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:join(dir,'control.sqlite'),MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:dockerSocket,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(old),MCP_CONTROL_INSTALLATION_ID:session,MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:publicKey},stdio:['ignore','pipe','pipe']});
+const child=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:join(dir,'control.sqlite'),MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:dockerSocket,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(old),MCP_CONTROL_PLUGIN_REGISTRY_URL:'http://127.0.0.1:'+registryPort,MCP_CONTROL_INSTALLATION_ID:session,MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:publicKey},stdio:['ignore','pipe','pipe']});
 child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
 try{
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(output);if(m){origin=m[1];break;}await sleep(100);}
  assert.ok(origin,'control plane did not start');
  const api=async(path,method='GET',body)=>fetch(origin+'/api/admin/'+path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
- const r=await api('plugins','POST',{schemaVersion:1,id:'fixture.admin',version:'1.0.0',name:'管理验收插件',capabilities:['mcp'],runtime:{kind:'container',image:'node:22-bookworm',port:8080}});
+ const r=await api('plugins','POST',{schemaVersion:1,id:'fixture.admin',version:'1.0.0',name:'管理验收插件',capabilities:['mcp'],permissions:{calls:['fixture.call-target']},runtime:{kind:'container',image:'node:22-bookworm',port:8080}});
  assert.equal(r.status,201);
+ assert.equal((await api('plugins','POST',{schemaVersion:1,id:'fixture.call-target',version:'1.0.0',name:'调用目标',capabilities:['mcp'],runtime:{kind:'remote',url:'http://127.0.0.1:1/mcp'}})).status,201);
  browser('open',origin+'/admin/plugins');
  browser('fill','#token',token);browser('click','#login button');
  browser('wait','[data-part=detail] .plugin-monitor');
+ browser('wait','--text','Web fixture');
+ const count=()=>JSON.parse(browser('eval','document.querySelectorAll(".plugin-market-row").length'));
+ assert.equal(count(),2);
+ assert.equal(JSON.parse(browser('eval','document.querySelector(".plugin-market-row select").options.length')),2);
+ browser('fill','[data-part=catalog-search]','Web fixture');assert.equal(count(),1);
+ browser('fill','[data-part=catalog-search]','');
+ browser('select','[data-part=catalog-installed]','update');assert.equal(count(),1);
+ browser('select','[data-part=catalog-installed]','new');assert.equal(count(),1);
+ browser('select','[data-part=catalog-category]','mcp');assert.equal(count(),0);
+ browser('select','[data-part=catalog-category]','app');assert.equal(count(),1);
+ browser('wait','.plugin-call-grants');browser('click','.plugin-call-grants button:first-of-type');
+ browser('wait','--text','调用密钥（仅显示一次）');
+ assert.equal((await (await api('plugin-call-grants')).json()).length,1);
+ console.log('PASS real browser: grouped catalog versions, search, filters and scoped call grant');
  browser('click','.plugin-monitor button:first-of-type');
  browser('wait','--text','未创建');
  browser('upload','[data-part=license-file]',file);
@@ -44,5 +64,6 @@ try{
 }finally{
  try{browser('close')}catch{}
  if(child.exitCode===null){child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('close',r)),sleep(5000)]);if(child.exitCode===null)child.kill('SIGKILL');}
+ if(registry.exitCode===null){registry.kill('SIGTERM');await Promise.race([new Promise(r=>registry.once('close',r)),sleep(2000)]);}
  await rm(dir,{recursive:true,force:true});
 }

@@ -29,6 +29,8 @@ type Session = {
   initialized: boolean;
   channels: Map<string, Channel>;
   protocol?: string;
+  uiCapability?: Record<string,unknown>;
+  uiResources?:Map<string,{pluginId:string;uri:string;name:string}>;
   ready?: boolean;
 };
 

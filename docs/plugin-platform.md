@@ -108,3 +108,5 @@ node --import tsx --test test/plugin-integration-products.test.ts
 聚合网关支持 2025 Streamable HTTP 的工具发现和工具调用；Cesium 2026-07-28 的无状态协议通过受信任的单插件入口接入。P1 再处理更广的旧路由切换、聚合协议扩展、插件包发布及资源绑定等能力。
 
 P1 资源治理、签名版本、许可和离线交付见 [P1 操作手册](plugin-platform-p1.md)。
+
+P2 插件 SDK、执行引擎、权限和 MCP Apps 见 [P2 操作手册](plugin-platform-p2.md)。

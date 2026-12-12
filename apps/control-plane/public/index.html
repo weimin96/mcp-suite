@@ -22,7 +22,7 @@
   <p role="status" data-part="status"></p>
   <section class="plugin-license"><div class="row"><h3>平台许可</h3><button type="button" data-part="license-refresh">刷新</button></div><div data-part="license" role="status"></div><form data-part="license-renew" hidden><label>签名许可<input type="file" accept=".json,application/json" required data-part="license-file"></label><button>更新许可</button><p role="status" data-part="license-status"></p></form></section>
   <form data-part="signed-import" autocomplete="off"><label>签名插件包<input type="file" accept=".json,application/json" data-part="signed-file" required></label><button>安装签名插件</button><p data-part="signed-status" role="status"></p></form>
-  <section class="plugin-catalog"><div class="row"><h3>插件仓库</h3><button type="button" data-part="catalog-refresh">刷新</button></div><div data-part="catalog" role="status"></div></section>
+  <section class="plugin-catalog"><div class="row"><h3>插件仓库</h3><button type="button" data-part="catalog-refresh">刷新</button></div><div class="plugin-catalog-filters" data-part="catalog-filters" hidden><input data-part="catalog-search" type="search" placeholder="搜索插件或版本" aria-label="搜索插件"><select data-part="catalog-category" aria-label="插件类型"><option value="">全部类型</option><option value="mcp">MCP 工具</option><option value="app">Web 应用</option></select><select data-part="catalog-installed" aria-label="安装状态"><option value="">全部状态</option><option value="new">未安装</option><option value="update">可更新</option><option value="installed">已安装</option></select></div><div data-part="catalog" role="status"></div></section>
   <div data-part="mcp"></div>
   <div class="plugin-layout">
     <ul class="plugin-list" data-part="list" aria-label="插件列表"></ul>

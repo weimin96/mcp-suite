@@ -201,7 +201,7 @@ export class PluginRuntimeController {
           if (!updated) throw new Fault(409, '插件运行期望已变更');
         };
         if (desiredState === 'disabled') {
-          await docker.stop(owner, current);
+          await docker.stop(owner, current,manifest.permissions?.network==='private');
           const resources=this.config.managed(id,daemon,false,false);
           if(resources.length)await docker.stopResources(owner,resources,current);
           current();
@@ -218,7 +218,7 @@ export class PluginRuntimeController {
         const network=resources.length?await docker.ensureResources(owner,resources,current):undefined;
         current();
         hostPort = await docker.ensure(owner, revision, manifest.runtime, manifest.resources, configuration.env,
-          current, () => {if (!containerDaemon) mark(daemon);},network);
+          current, () => {if (!containerDaemon) mark(daemon);},network,manifest.permissions?.network==='private');
         current();
       }
       if(manifest.runtime.kind==='remote'&&desiredState==='enabled')configuration=this.config.runtime(id);

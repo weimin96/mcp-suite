@@ -10,6 +10,9 @@ export const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26'] as const;
 const MAX_TOOLS = 512;
 const MAX_PAGES = 8;
 const UPSTREAM_TIMEOUT = 15_000;
+const APP_MIME='text/html;profile=mcp-app';
+const APP_EXTENSION='io.modelcontextprotocol/ui';
+const uiUri=(value:unknown):value is string=>typeof value==='string'&&value.length<=1024&&/^ui:\/\/[^\s\u0000-\u001f]+$/.test(value);
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 type RpcId = string | number;
 type Rpc = Record<string, unknown>;
@@ -29,7 +32,7 @@ export function isInitialize(body: unknown) {
   return request?.jsonrpc === '2.0' && request.method === 'initialize' && rpcId(request.id);
 }
 
-function supported(value: unknown): value is typeof PROTOCOLS[number] {
+export function supported(value: unknown): value is typeof PROTOCOLS[number] {
   return PROTOCOLS.some(version => version === value);
 }
 
@@ -44,7 +47,7 @@ function decodeRpc(text: string, id: RpcId) {
   return value;
 }
 
-async function readRpc(response: globalThis.Response, id: RpcId) {
+export async function readRpc(response: globalThis.Response, id: RpcId) {
   const type = mediaType(response);
   if (!response.ok || !response.body || (type !== 'application/json' && type !== 'text/event-stream')) {
     throw new Fault(502, '上游 MCP 请求失败');
@@ -150,7 +153,7 @@ export async function aggregateMcp(
     }
     const channel: Channel = {target: {url: target.url, identity: target.identity}};
     const reply = await post(target, channel, {id: 1, method: 'initialize', params: {
-      protocolVersion: session.protocol, capabilities: {}, clientInfo: {name: 'mcp-suite-gateway', version: '1.0.0'},
+      protocolVersion: session.protocol, capabilities: session.uiCapability?{extensions:{[APP_EXTENSION]:session.uiCapability}}:{}, clientInfo: {name: 'mcp-suite-gateway', version: '1.0.0'},
     }});
     const version = object(reply?.result)?.protocolVersion;
     if (!supported(version)) throw new Fault(502, '上游 MCP 初始化失败或协议版本不兼容');
@@ -184,11 +187,13 @@ export async function aggregateMcp(
     }
     session.protocol = supported(params.protocolVersion) ? params.protocolVersion : PROTOCOLS[0];
     session.initialized = true;
+    const extension=object(object(params.capabilities)?.extensions)?.[APP_EXTENSION];
+    if(object(extension))session.uiCapability=object(extension);
     res.set('Mcp-Session-Id', session.id);
     return result({
-      protocolVersion: session.protocol, capabilities: {tools: {}},
+      protocolVersion: session.protocol, capabilities: {tools: {},...(session.uiCapability&&{resources:{}})},
       serverInfo: {name: 'mcp-suite-gateway', version: '1.0.0'},
-      instructions: '支持 tools/list、tools/call 和 ping。聚合接口不支持批处理、服务端推送、进度、任务或客户端能力回调。',
+      instructions: '支持 tools/list、tools/call、MCP Apps UI 资源和 ping。聚合接口不支持批处理、服务端推送、进度、任务或客户端能力回调。',
     });
   }
   const header = req.get('mcp-protocol-version');
@@ -202,11 +207,12 @@ export async function aggregateMcp(
   if (method === 'ping') return result({});
   if (!session.ready) return error(-32600, '会话尚未完成初始化');
   try {
-    if (method === 'tools/list') {
+    if (method === 'tools/list'||method==='resources/list') {
       if (params?.cursor !== undefined) return error(-32602, '聚合工具列表不接受游标');
       const tools: Rpc[] = [];
       const names = new Set<string>();
       let toolBytes = 0;
+      const uiResources=new Map<string,{pluginId:string;uri:string;name:string}>();
       for (const pluginId of await candidates()) {
         let cursor: string | undefined;
         for (let page = 0; page < MAX_PAGES; page++) {
@@ -224,7 +230,16 @@ export async function aggregateMcp(
               throw new Fault(502, '上游工具名称或定义不兼容');
             }
             if (tools.length >= MAX_TOOLS) throw new Fault(502, '聚合工具列表超过上限');
-            const namespaced = {...tool, name};
+            const namespaced:Rpc = {...tool, name};
+            const meta=object(tool._meta),ui=object(meta?.ui);
+            const uri=ui?.resourceUri??meta?.['ui/resourceUri'];
+            if(uri!==undefined){
+              if(!uiUri(uri))throw new Fault(502,'上游 MCP Apps 资源 URI 无效');
+              // A session-local mapping is both collision-free and capability-scoped.
+              const mapped='ui://mcp-suite/'+pluginId+'/'+Buffer.from(uri).toString('base64url');
+              uiResources.set(mapped,{pluginId,uri,name:String(tool.title??tool.name)});
+              namespaced._meta={...meta,ui:{...ui,resourceUri:mapped},'ui/resourceUri':mapped};
+            }
             toolBytes += Buffer.byteLength(JSON.stringify(namespaced)) + 1;
             if (toolBytes > MAX_RESPONSE_BYTES) throw new Fault(502, '聚合工具列表过大');
             names.add(name);
@@ -238,7 +253,22 @@ export async function aggregateMcp(
           cursor = list.nextCursor;
         }
       }
+      session.uiResources=uiResources;
+      if(method==='resources/list')return result({resources:[...uiResources].map(([uri,v])=>({uri,name:v.name,mimeType:APP_MIME}))});
       return result({tools});
+    }
+    if(method==='resources/read'){
+      const uri=params?.uri;
+      if(typeof uri!=='string')return error(-32602,'需要资源 URI');
+      const mapped=session.uiResources?.get(uri);
+      if(!mapped)return error(-32602,'资源未通过当前会话工具发现');
+      const reply=await rpc(mapped.pluginId,method,{uri:mapped.uri});
+      const payload=object(reply.result);
+      if(reply.error||!Array.isArray(payload?.contents)||payload.contents.length!==1)return error(-32000,'上游 UI 资源读取失败');
+      const content=object(payload.contents[0]);
+      if(!content||content.uri!==mapped.uri||content.mimeType!==APP_MIME||
+        (typeof content.text==='string')===(typeof content.blob==='string'))return error(-32000,'上游 UI 资源格式无效');
+      return result({...payload,contents:[{...content,uri}]});
     }
     if (method === 'tools/call') {
       const name = typeof params?.name === 'string' ? params.name : '';

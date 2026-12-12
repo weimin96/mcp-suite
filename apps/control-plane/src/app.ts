@@ -89,6 +89,11 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   app.get('/api/admin/monitor',async(_req,res)=>res.json(await store.monitor(configured)));
   const pub=fileURLToPath(new URL('../public/',import.meta.url));
   app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers','/admin/shares','/admin/plugins'],(_req,res)=>res.sendFile('index.html',{root:pub}));
+  // Opaque-origin sandbox shell: never serves arbitrary plugin HTML in the admin origin.
+  app.get('/plugin-app-frame',(_req,res)=>res.set({
+    'X-Frame-Options':'SAMEORIGIN',
+    'Content-Security-Policy':"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self' about:; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox allow-scripts",
+  }).sendFile('plugin-app-frame.html',{root:pub}));
   app.use('/assets',express.static(pub,{index:false,redirect:false,fallthrough:false}));
   app.use((_req,res)=>res.status(404).json({error:'未找到'}));
   const end:ErrorRequestHandler=(e,_req,res,_next)=>{

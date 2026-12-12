@@ -1,0 +1,19 @@
+{
+  "name": "@mcp-suite/plugin-sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {"node": ">=22.18.0"},
+  "files": ["src", "README.md"],
+  "exports": {
+    ".": {"types":"./src/index.d.ts","import":"./src/index.mjs"},
+    "./runner": "./src/runner.mjs"
+  },
+  "scripts": {"build":"node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs","test":"node --test test/*.test.mjs","typecheck":"tsc --noEmit --skipLibCheck --module NodeNext --target ES2023 src/index.d.ts"},
+  "dependencies": {
+    "@modelcontextprotocol/client": "^2.5.0",
+    "@modelcontextprotocol/server": "^2.5.0",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "zod": "^4.6.7"
+  }
+}

@@ -1,3 +1,4 @@
+import {mountAppPreview} from './plugin-apps.js';
 import {latestRead} from './latest-read.js';
 
 const pluginPath='/api/admin/plugins';
@@ -122,6 +123,8 @@ export function pluginAdmin(root,text){
       state.detail?.configRead.read?.abort();
     state.detail?.resourceRead?.read?.abort();
     state.detail?.releasesRead?.read?.abort();
+      state.detail?.disposePreview?.();
+      state.detail?.disposeCallGrants?.();
       state.detail=undefined;
       detail.hidden=true;
       detail.replaceChildren();
@@ -154,6 +157,8 @@ export function pluginAdmin(root,text){
     state.detail?.configRead.read?.abort();
     state.detail?.resourceRead?.read?.abort();
     state.detail?.releasesRead?.read?.abort();
+    state.detail?.disposePreview?.();
+    state.detail?.disposeCallGrants?.();
     const panel=state.parts.detail;
     const heading=element('h3',{tabIndex:-1});
     const info=element('div');
@@ -188,8 +193,12 @@ export function pluginAdmin(root,text){
       links.append(copyAddress(state,'/mcp/'+encodeURIComponent(detail.id),'插件 MCP 地址'));
     }
     if(record.manifest.capabilities.includes('app'))renderApplication(state,detail);
+    if(record.manifest.capabilities.includes('mcp')){
+      detail.disposePreview=mountAppPreview(links,{active:()=>current===state&&state.detail===detail,request:payload=>state.request(endpoint(detail.id)+'/mcp-preview','POST',payload)});
+    }
     if(record.manifest.config?.length)void loadConfig(state,detail,record.manifest.config);
     void loadReleases(state,detail,record);
+    renderCallGrants(state,detail,record);
     if(record.manifest.runtime.kind==='container')renderMonitor(state,detail);
     if(record.manifest.resources?.services?.length||record.manifest.resources?.storage)void loadResources(state,detail,record);
     packageForm.onsubmit=event=>{
@@ -299,34 +308,103 @@ export function pluginAdmin(root,text){
     });
   }
 
+  function renderCatalog(state){
+    const output=state.parts.catalog,entries=state.catalogEntries??[];
+    const search=state.parts['catalog-search'].value.trim().toLocaleLowerCase();
+    const category=state.parts['catalog-category'].value,installed=state.parts['catalog-installed'].value;
+    const groups=new Map();
+    for(const entry of entries){
+      if(category&&!entry.capabilities.includes(category))continue;
+      const group=groups.get(entry.id)??[];
+      group.push(entry);groups.set(entry.id,group);
+    }
+    const rows=[];
+    for(const versions of groups.values()){
+      versions.sort((a,b)=>compareVersions(b.version,a.version));
+      const latest=versions[0],currentVersion=latest.installedVersion;
+      const update=!!currentVersion&&versions.some(v=>compareVersions(v.version,currentVersion)>0);
+      if(installed==='new'&&currentVersion||installed==='installed'&&!currentVersion||installed==='update'&&!update)continue;
+      const matches=versions.filter(v=>!search||[v.id,v.name??'',v.version].some(value=>value.toLocaleLowerCase().includes(search)));
+      if(!matches.length)continue;
+      const row=element('div',{className:'plugin-release-row plugin-market-row'}),facts=element('div'),actions=element('div',{className:'plugin-market-actions'});
+      facts.append(text('strong',latest.name??latest.id),text('small',latest.id+' · '+latest.capabilities.map(c=>c==='app'?'Web 应用':'MCP').join(' / ')));
+      if(currentVersion)facts.append(text('small','已安装 '+currentVersion+(update?' · 有新版本':'')));
+      const select=element('select',{ariaLabel:'选择 '+latest.id+' 版本'});
+      for(const version of matches)select.append(element('option',{value:version.version,textContent:version.version+(version.version===currentVersion?'（当前）':'')}));
+      const outcome=status();
+      const install=button('安装',event=>void run(state,event.currentTarget,outcome,async()=>{
+        const entry=matches.find(v=>v.version===select.value);
+        if(!entry)return;
+        const result=await state.request('/api/admin/plugin-catalog/install','POST',{id:entry.id,version:entry.version,digest:entry.digest});
+        if(current!==state)return;
+        state.selectId=result.id;
+        await refreshPlugins(state);await loadCatalog(state);
+      }));
+      const updateAction=()=>{install.textContent=select.value===currentVersion?'已安装':currentVersion?'导入版本':'安装';install.disabled=select.value===currentVersion;};
+      select.onchange=updateAction;updateAction();
+      actions.append(select,install);facts.append(outcome);row.append(facts,actions);rows.push(row);
+    }
+    if(!rows.length){message(output,entries.length?'未找到符合条件的插件':'仓库暂无插件');return;}
+    output.replaceChildren(...rows);
+  }
+
   async function loadCatalog(state){
     const output=state.parts.catalog;
     const read=latestRead(state.catalogRead,()=>current===state);
     try{
       const result=await state.request('/api/admin/plugin-catalog','GET',undefined,read.signal);
       if(!read.active())return;
+      state.parts['catalog-filters'].hidden=!result.configured;
       if(!result.configured){message(output,'未配置私有仓库');return;}
       if(!Array.isArray(result.entries))throw new Error('仓库目录无效');
-      if(!result.entries.length){message(output,'仓库暂无插件');return;}
-      output.replaceChildren(...result.entries.map(entry=>{
-        const row=element('div',{className:'plugin-release-row'});
-        const facts=element('div');
-        facts.append(text('strong',(entry.name??entry.id)+' · '+entry.version),text('small',entry.id+(entry.installedVersion?' · 已安装 '+entry.installedVersion:'')));
-        const outcome=status();
-        const install=button(entry.installedVersion===entry.version?'已安装':entry.installedVersion?'导入版本':'安装',event=>void run(state,event.currentTarget,outcome,async()=>{
-          const result=await state.request('/api/admin/plugin-catalog/install','POST',{id:entry.id,version:entry.version,digest:entry.digest});
-          if(current!==state)return;
-          state.selectId=result.id;
-          await refreshPlugins(state);
-          await loadCatalog(state);
-        }));
-        install.disabled=entry.installedVersion===entry.version;
-        facts.append(outcome);
-        row.append(facts,install);
-        return row;
-      }));
+      state.catalogEntries=result.entries;
+      renderCatalog(state);
     }catch(error){if(read.active())message(output,'仓库加载失败：'+error.message);}
     finally{read.finish();}
+  }
+
+  function renderCallGrants(state,detail,record){
+    const targets=record.manifest.permissions?.calls??[];
+    if(!targets.length)return;
+    const root=element('section',{className:'plugin-call-grants'});
+    const statusNode=status(),list=element('div'),issued=element('div');
+    const select=element('select',{ariaLabel:'调用目标'});
+    for(const target of targets)select.append(element('option',{value:target,textContent:target}));
+    const active=()=>current===state&&state.detail===detail;
+    let keyInput;
+    const hide=()=>{if(keyInput)keyInput.value='';keyInput=undefined;issued.replaceChildren();};
+    const load=async()=>{
+      try{
+        const grants=await state.request('/api/admin/plugin-call-grants');
+        if(!active())return;
+        const rows=grants.filter(g=>g.sourceId===detail.id&&g.revokedAt===null);
+        list.replaceChildren(...rows.map(g=>{
+          const row=element('div',{className:'plugin-release-row'}),output=status();
+          const revoke=button('撤销',event=>void run(state,event.currentTarget,output,async()=>{
+            if(!confirm('撤销调用 '+g.targetId+' 的授权？'))return;
+            await state.request('/api/admin/plugin-call-grants/'+g.id,'DELETE');
+            hide();if(active())await load();
+          }));
+          const facts=element('div');facts.append(text('strong',g.targetId),text('small',g.keyHint),output);
+          row.append(facts,revoke);return row;
+        }));
+        if(!rows.length)list.append(text('p','暂无调用授权'));
+      }catch(error){if(active())message(statusNode,error.message);}
+    };
+    const issue=button('创建授权',event=>void run(state,event.currentTarget,statusNode,async()=>{
+      hide();
+      const targetId=select.value;
+      const result=await state.request('/api/admin/plugin-call-grants','POST',{sourceId:detail.id,targetId});
+      if(!active())return;
+      keyInput=element('input',{type:'password',value:result.key,readOnly:true,autocomplete:'off',ariaLabel:'调用密钥'});
+      const copy=button('复制密钥',async()=>{try{await navigator.clipboard.writeText(keyInput.value);message(statusNode,'已复制');}catch{keyInput.type='text';keyInput.focus();keyInput.select();}});
+      issued.replaceChildren(text('p','调用密钥（仅显示一次）'),keyInput,copy,button('已保存',hide));
+      await load();
+    }));
+    root.append(text('h4','跨插件调用权限'),select,issue,statusNode,issued,list);
+    detail.links.append(root);
+    detail.disposeCallGrants=hide;
+    void load();
   }
 
   function renderMonitor(state,detail){
@@ -440,9 +518,10 @@ export function pluginAdmin(root,text){
     const enabled=desiredState==='enabled';
     detail.heading.textContent=nameOf(manifest);
     detail.manifest.textContent=JSON.stringify(manifest,null,2);
-    const meta=text('p',manifest.id+' · '+manifest.version+' · '+manifest.capabilities.map(value=>value==='app'?'应用':'MCP').join(' / '));
+    const meta=text('p',manifest.id+' · '+manifest.version+' · '+(manifest.runtime.engine?manifest.runtime.engine.toUpperCase()+' · ':'')+manifest.capabilities.map(value=>value==='app'?'应用':'MCP').join(' / '));
     const runtime=text('p','期望状态：'+(enabled?'启用':'停用')+'　运行状态：'+(observedLabels[observedState]??observedState??'未知'));
     detail.info.replaceChildren(meta,runtime);
+    if(manifest.runtime.kind==='container')detail.info.append(text('p','网络：'+(manifest.permissions?.network==='private'?'私有隔离':'允许出站')+' · 根文件系统只读'));
     if(checkedAt){
       const date=new Date(checkedAt);
       detail.info.append(text('p','最近检查：'+(Number.isNaN(date.getTime())?checkedAt:date.toLocaleString())));
@@ -704,6 +783,8 @@ export function pluginAdmin(root,text){
       });
     };
     parts['catalog-refresh'].onclick=()=>void loadCatalog(state);
+    parts['catalog-search'].oninput=()=>renderCatalog(state);
+    parts['catalog-category'].onchange=parts['catalog-installed'].onchange=()=>renderCatalog(state);
     void loadCatalog(state);
     parts['signed-import'].onsubmit=event=>{
       event.preventDefault();
@@ -792,6 +873,8 @@ export function pluginAdmin(root,text){
   }
 
   function close(){
+    current?.detail?.disposePreview?.();
+    current?.detail?.disposeCallGrants?.();
     current?.controller.abort();
     current=undefined;
     for(const input of root.querySelectorAll('input[type=password], [data-part=issued] input'))input.value='';

@@ -1,3 +1,5 @@
+import {previewInput,previewMcp} from './plugin-app-preview.js';
+import {issueCallGrant,listCallGrants,revokeCallGrant} from './plugin-call-grants.js';
 import type {PluginLicense} from './plugin-license.js';
 import express, {type Express, type Request, type Response} from 'express';
 import {controlProducts, isControlProduct, type ControlProduct} from '@mcp-suite/control-contracts';
@@ -104,6 +106,15 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     res.set('Cache-Control', 'no-store').json(result);
   });
 
+  const callsPath='/api/admin/plugin-call-grants';
+  app.get(callsPath,(req,res)=>{admin(req);res.json(listCallGrants(store));});
+  app.post(callsPath,express.json({limit:'2kb',strict:true}),(req,res)=>{
+    admin(req);res.status(201).json(issueCallGrant(store,req.body?.sourceId,req.body?.targetId));
+  });
+  app.delete(callsPath+'/:id',(req,res)=>{
+    admin(req);const result=revokeCallGrant(store,req.params.id);sessions.revoke('plugin:'+result.id);res.json(result);
+  });
+
   function available(id: string, capability: 'mcp' | 'app') {
     license?.assertAllowed(id);
     return store.pluginAccessRead(db => {
@@ -132,6 +143,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     const {id, runtime} = registration.manifest;
     const product = legacyProduct(registration);
     if (credential.kind === 'plugin') {
+      if(credential.sourceId)license?.assertAllowed(credential.sourceId);
       if (product || !credential.grants.has(id) || !hasPluginGrant(store, credential, id)) {
         throw new Fault(403, '插件授权未通过');
       }
@@ -170,7 +182,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     if (product === 'openlayers') endpoint.searchParams.set('sessionId', selector ?? 'gateway-' + gatewayId);
     const token = credential.kind === 'legacy' ? credential.raw : runtime?.upstreamToken;
     if (token !== undefined && (!/^[!-~]{1,4096}$/.test(token) || token.includes(',') ||
-        credential.kind === 'plugin' && (controlTokens.has(token) || /^(?:mcpctl_|modra_sk_|mcpplug_)/.test(token)))) {
+        credential.kind === 'plugin' && (controlTokens.has(token) || /^(?:mcpctl_|modra_sk_|mcpplug_|mcpcall_)/.test(token)))) {
       throw new Fault(503, '插件上游凭据无效');
     }
     return {url: endpoint.href, token, identity: targetIdentity(version, endpoint.href, token)} satisfies Target;
@@ -194,6 +206,19 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     return ids;
   }
 
+  app.post('/api/admin/plugins/:pluginId/mcp-preview',express.json({limit:'256kb',strict:true}),async(req,res)=>{
+    admin(req);
+    const id=pluginId(req),input=previewInput(req.body);
+    let credential:GatewayCredential;
+    try{credential=gatewayCredential(store,'Bearer '+input.key);}
+    catch{throw new Fault(403,'预览插件密钥无效或已撤销');}
+    if(credential.kind!=='plugin'||credential.sourceId||!hasPluginGrant(store,credential,id))throw new Fault(403,'预览插件授权未通过');
+    const abort=new AbortController(),onClose=()=>{if(!res.writableFinished)abort.abort();};
+    res.once('close',onClose);
+    try{res.json(await previewMcp(sessions,'plugin:'+credential.id,id,sessionId=>targetFor(id,credential,sessionId),input,AbortSignal.any([abort.signal,AbortSignal.timeout(30000)])));}
+    finally{res.off('close',onClose);}
+  });
+
   const parser = express.json({limit: '1mb', strict: true});
   app.all(['/mcp', '/mcp/:pluginId'], (req, res, next) => {
     res.set({
@@ -208,6 +233,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     const credential: GatewayCredential = res.locals.pluginCredential;
     const aggregate = req.params.pluginId === undefined;
     const route = aggregate ? '' : pluginId(req);
+    if(aggregate&&credential.kind==='plugin'&&credential.sourceId)throw new Fault(403,'跨插件凭据仅支持明确目标的 MCP 地址');
     const method = req.method;
     const allow = aggregate ? 'POST, DELETE' : MCP_METHODS;
     if (!allow.split(', ').includes(method)) return res.set('Allow', allow).status(405).end();

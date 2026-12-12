@@ -1,0 +1,94 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {once} from 'node:events';
+import {randomBytes} from 'node:crypto';
+import {Store} from '../src/db.js';
+import {makeApp,config} from '../src/app.js';
+import {PluginRuntimeController} from '../src/plugin-runtime.js';
+import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
+import {startPlugin,callPlugin,z,registerAppResource,registerAppTool,RESOURCE_MIME_TYPE} from '@mcp-suite/plugin-sdk';
+import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
+
+test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforced through the real gateway',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'mcp-ecosystem-test-'));
+ const store=new Store(join(dir,'control.sqlite'));await store.init();
+ const controller=new PluginRuntimeController(store,{pollMs:50,masterKey:randomBytes(32)});
+ const admin='ecosystem-test-admin-token-123456';
+ const upstreamToken='ecosystem-test-upstream-token-123456';
+ // Two different servers deliberately use the same resource URI.
+ const uri='ui://fixture/shared';
+ async function upstream(label:string){
+  return startPlugin({name:label,version:'1.0.0',host:'127.0.0.1',port:0,token:upstreamToken,register(server){
+   registerAppResource(server,'view',uri,{mimeType:RESOURCE_MIME_TYPE},async()=>({contents:[{uri,mimeType:RESOURCE_MIME_TYPE,text:'<h1>'+label+'</h1>'}]}));
+   registerAppTool(server,'echo',{description:'Echo',inputSchema:z.object({text:z.string()}),_meta:{ui:{resourceUri:uri}}},async({text})=>({content:[{type:'text',text}],structuredContent:{text,label}}));
+  }});
+ }
+ const first=await upstream('first'),second=await upstream('second');
+ const server=makeApp(store,config({MCP_CONTROL_ADMIN_TOKEN:admin}),controller).listen(0,'127.0.0.1');await once(server,'listening');
+ const addr=server.address();assert.ok(addr&&typeof addr==='object');const base='http://127.0.0.1:'+addr.port;
+ const req=(path:string,method='GET',body?:unknown,key=admin)=>fetch(base+path,{method,headers:{authorization:'Bearer '+key,'content-type':'application/json',accept:'application/json, text/event-stream'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
+ const callGrant=(sourceId:string,targetId:string)=>req('/api/admin/plugin-call-grants','POST',{sourceId,targetId});
+ const invoke=(token:string,id='fixture.second')=>callPlugin({gateway:base,pluginId:id,token,tool:'echo',arguments:{text:'verified'},timeoutMs:3000});
+ const clients:Client[]=[];
+ try{
+  // Configure the shared fixture token without using production credentials.
+  for(const [id,runtime,allowed] of [['fixture.first',first,['fixture.second']],['fixture.second',second,['fixture.first']],['fixture.third',first,[]]] as const){
+   const manifest=validatePluginManifest({schemaVersion:1,id,version:'1.0.0',capabilities:['mcp'],runtime:{kind:'remote',url:runtime.origin+'/mcp',healthUrl:runtime.origin+'/health'},permissions:{calls:[...allowed]},config:[{key:'MCP_UPSTREAM_TOKEN',type:'secret',required:true}]});
+   assert.equal((await req('/api/admin/plugins','POST',manifest)).status,201);
+  }
+  for(const id of ['fixture.first','fixture.second','fixture.third']){
+   assert.equal((await req('/api/admin/plugins/'+id+'/config','PUT',{values:{MCP_UPSTREAM_TOKEN:upstreamToken}})).status,200);
+  }
+  controller.start();
+  for(const id of ['fixture.first','fixture.second','fixture.third']){controller.setDesiredState(id,'enabled');await controller.waitForState(id,'ready',3000);}
+  const issued=await callGrant('fixture.first','fixture.second');assert.equal(issued.status,201,await issued.clone().text());const {key,record}=await issued.json();
+  assert.equal((await callGrant('fixture.second','fixture.first')).status,409,'cycle rejected');
+  assert.equal((await callGrant('fixture.third','fixture.second')).status,403,'undeclared permission rejected');
+  assert.equal((await callGrant('fixture.first','fixture.second')).status,409,'duplicate grant rejected');
+  assert.deepEqual((await invoke(key) as any).structuredContent,{text:'verified',label:'second'});
+  await assert.rejects(invoke(key,'fixture.first'));
+  const raw=await req('/api/admin/plugin-call-grants','GET');assert.doesNotMatch(await raw.text(),new RegExp(key));
+  controller.setDesiredState('fixture.first','disabled');await controller.waitForState('fixture.first','stopped',3000);
+  await assert.rejects(invoke(key));
+  controller.setDesiredState('fixture.first','enabled');await controller.waitForState('fixture.first','ready',3000);
+  assert.deepEqual((await invoke(key) as any).structuredContent,{text:'verified',label:'second'});
+  assert.equal((await req('/api/admin/plugin-call-grants/'+record.id,'DELETE')).status,200);
+  await assert.rejects(invoke(key));
+  const created=await req('/api/admin/plugin-keys','POST',{name:'MCP Apps proof',grants:['fixture.first','fixture.second']});assert.equal(created.status,201);const access=(await created.json()).key;
+  const preview=(id:string,body:unknown)=>req('/api/admin/plugins/'+id+'/mcp-preview','POST',body);
+  const discovered=await preview('fixture.first',{action:'discover',key:access});
+  assert.equal(discovered.status,200);assert.equal((await discovered.json()).tools[0].name,'echo');
+  const opened=await preview('fixture.first',{action:'read',tool:'echo',key:access});
+  assert.equal(opened.status,200);assert.equal((await opened.json()).html,'<h1>first</h1>');
+  const called=await preview('fixture.second',{action:'call',tool:'echo',key:access,arguments:{text:'preview'}});
+  assert.equal(called.status,200);assert.deepEqual((await called.json()).result.structuredContent,{text:'preview',label:'second'});
+  assert.equal((await preview('fixture.third',{action:'discover',key:access})).status,403);
+  assert.equal((await preview('fixture.first',{action:'call',tool:'unlisted',key:access,arguments:{}})).status,404);
+  const sandbox=await req('/plugin-app-frame');assert.equal(sandbox.status,200);
+  assert.match(sandbox.headers.get('content-security-policy')??'',/sandbox allow-scripts/);
+  assert.match(sandbox.headers.get('content-security-policy')??'',/connect-src 'none'/);
+  assert.equal(sandbox.headers.get('x-frame-options'),'SAMEORIGIN');
+  const client=new Client({name:'apps-test',version:'1.0.0'},{versionNegotiation:{mode:'legacy'},capabilities:{extensions:{'io.modelcontextprotocol/ui':{mimeTypes:[RESOURCE_MIME_TYPE]}}}});
+  clients.push(client);
+  await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{authorization:'Bearer '+access}}}));
+  const tools=await client.listTools();
+  const a=(tools.tools.find(t=>t.name==='fixture.first--echo')?._meta as any).ui.resourceUri;
+  const b=(tools.tools.find(t=>t.name==='fixture.second--echo')?._meta as any).ui.resourceUri;
+  assert.notEqual(a,b);assert.match(a,/^ui:\/\/mcp-suite\//);
+  const readHtml=async(uri:string)=>{const content=(await client.readResource({uri})).contents[0];assert.ok('text' in content);return content.text;};
+  assert.equal(await readHtml(a),'<h1>first</h1>');
+  assert.equal(await readHtml(b),'<h1>second</h1>');
+  assert.deepEqual((await client.callTool({name:'fixture.second--echo',arguments:{text:'app'}})).structuredContent,{text:'app',label:'second'});
+  await assert.rejects(client.readResource({uri:'ui://fixture/shared'}));
+  controller.setDesiredState('fixture.first','disabled');await controller.waitForState('fixture.first','stopped',3000);
+  await assert.rejects(client.readResource({uri:a}));
+  assert.equal(await readHtml(b),'<h1>second</h1>');
+ }finally{
+  for(const c of clients)await c.close();
+  await controller.close();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));
+  await first.close();await second.close();await store.close();await rm(dir,{recursive:true,force:true});
+ }
+});
