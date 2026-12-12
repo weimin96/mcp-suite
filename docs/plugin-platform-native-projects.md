@@ -304,3 +304,13 @@ The fixture verifies actual signed offline upload, independent Runner,
 project creation, cross-Key MCP and HTTP denial, Chromium workbench,
 Rust GLB bytes, persistence after restart, and revocation of an active
 application SSE stream without revoking another Key.
+
+## Shared native Viewer identity contract
+
+SDK 0.4.1 exports the same audience-aware verification and Viewer entry
+helpers used by the three native products. They no longer construct
+application exchange URLs or duplicate the plugin audience check locally.
+A Viewer URL can be issued only from an unexpired request identity; product
+tickets use URL fragments, and the product still owns data and session
+authorization. This is shared identity plumbing, not a merged map/model
+Viewer or a replacement for product-specific authorization.

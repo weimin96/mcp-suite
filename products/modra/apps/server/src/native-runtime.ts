@@ -1,5 +1,5 @@
 import express from 'express';
-import {isScopedPluginSecret,verifyScopedPluginIdentity,signScopedPluginIdentity,type ScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity';
+import {isScopedPluginSecret,verifyPluginScope,createScopedViewerEntry,type ScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity';
 import {isAbsolute,join} from 'node:path';
 
 export function nativeConfig(env:NodeJS.ProcessEnv){
@@ -18,8 +18,8 @@ export function installNativeRuntime(app:express.Express,secret:string){
     const mcp=req.path==='/mcp';
     const auth=req.get('authorization');
     const raw=mcp?(auth?.startsWith('Bearer ')?auth.slice(7):undefined):req.get('x-mcp-suite-viewer-scope');
-    const proof=verifyScopedPluginIdentity(secret,raw,mcp?'request':'viewer-request');
-    if(!proof||proof.pluginId!=='modra.mcp'){
+    const proof=verifyPluginScope(secret,raw,mcp?'request':'viewer-request','modra.mcp');
+    if(!proof){
       res.set('Cache-Control','no-store').status(401).json({error:'Native plugin identity required'});return;
     }
     // The gateway authenticates the browser origin and signs each request.
@@ -39,6 +39,5 @@ export function installNativeRuntime(app:express.Express,secret:string){
   });
 }
 export function nativeWorkbenchUrl(secret:string,identity:ScopedPluginIdentity){
-  const proof=signScopedPluginIdentity(secret,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,instance:identity.instance,sessionId:identity.sessionId,appOrigin:identity.appOrigin});
-  return new URL('/__suite__/native/'+proof,identity.appOrigin).href;
+  return createScopedViewerEntry(secret,identity).href;
 }

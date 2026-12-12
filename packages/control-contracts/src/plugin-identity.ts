@@ -39,3 +39,19 @@ export function verifyScopedPluginIdentity(secret:string,token:unknown,kind:Scop
   if(received.length!==32||!timingSafeEqual(mac(secret,body),received))return;
   try{const value:unknown=JSON.parse(Buffer.from(body,'base64url').toString('utf8'));if(valid(value,now)&&value.kind===kind)return value;}catch{}
 }
+
+/** Validate purpose and audience at the receiving product boundary. */
+export function verifyPluginScope(secret:string,token:unknown,kind:ScopedPluginIdentity['kind'],pluginId:string,now=Date.now()){
+  const identity=verifyScopedPluginIdentity(secret,token,kind,now);
+  return identity?.pluginId===pluginId?identity:undefined;
+}
+
+/** Turn a verified MCP request scope into a one-use application entry.
+ * Product-specific Viewer tickets belong in the URL fragment, not its query. */
+export function createScopedViewerEntry(secret:string,identity:ScopedPluginIdentity,sessionId=identity.sessionId,fragment?:Record<string,string>,now=Date.now()){
+  if(identity.kind!=='request'||!valid(identity,now))throw Error('Invalid or expired request identity');
+  const proof=signScopedPluginIdentity(secret,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,instance:identity.instance,sessionId,appOrigin:identity.appOrigin},now);
+  const url=new URL('/__suite__/native/'+proof,identity.appOrigin);
+  if(fragment)url.hash=new URLSearchParams(fragment).toString();
+  return url;
+}

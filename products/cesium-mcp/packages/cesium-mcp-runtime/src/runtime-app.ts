@@ -28,7 +28,7 @@ import { resolveBrowserTarget } from './browser-session-router.js'
 import { BrowserCommandGateway, BrowserCommandNotDispatchedError } from './browser-command-gateway.js'
 import { createCesiumCatalogReader, type CesiumCatalogReader } from './default-layer-catalog.js'
 import { errorCauseOf } from './error-cause.js'
-import { signScopedPluginIdentity,verifyScopedPluginIdentity } from '@mcp-suite/control-contracts/plugin-identity'
+import { createScopedViewerEntry,verifyPluginScope } from '@mcp-suite/control-contracts/plugin-identity'
 import { bindNativeRequest,nativeViewerGrant,bindControlRequest, type ManagedRequestContext } from './map-control.js'
 import { createRuntimeHeartbeat, introspectControlKey } from '@mcp-suite/control-client'
 import { ManagedViewerAccess } from '@mcp-suite/map-connection/viewer-access'
@@ -534,10 +534,7 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
   function nativeViewerUrl():string|undefined{
     const scope=controlContext.getStore(),identity=scope?.identity
     if(!identity||!scope||!networkPolicy.nativeSecret)return
-    const proof=signScopedPluginIdentity(networkPolicy.nativeSecret,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,instance:identity.instance,sessionId:scope.sessionId,appOrigin:identity.appOrigin})
-    const url=new URL('/__suite__/native/'+proof,identity.appOrigin)
-    url.hash=new URLSearchParams({nativeTicket:scope.access.issue(scope.sessionId,scope.grant)}).toString()
-    return url.href
+    return createScopedViewerEntry(networkPolicy.nativeSecret,identity,scope.sessionId,{nativeTicket:scope.access.issue(scope.sessionId,scope.grant)}).href
   }
   const runtimeSpecialToolDependencies: RuntimeSpecialToolDependencies = {
     sendToBrowser,
@@ -1008,8 +1005,8 @@ export function createRuntimeApp(options: RuntimeAppOptions = {}) {
     const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname
     if(native){
       if(requestPath==='/health'&&req.method==='GET'){res.writeHead(200,{'Content-Type':'application/json'}).end('{"ok":true}');return}
-      const proof=verifyScopedPluginIdentity(networkPolicy.nativeSecret!,req.headers['x-mcp-suite-viewer-scope'],'viewer-request')
-      if(!proof||proof.pluginId!=='cesium.mcp'||!isControlSessionId(proof.sessionId)){res.writeHead(401).end();return}
+      const proof=verifyPluginScope(networkPolicy.nativeSecret!,req.headers['x-mcp-suite-viewer-scope'],'viewer-request','cesium.mcp')
+      if(!proof||!isControlSessionId(proof.sessionId)){res.writeHead(401).end();return}
       if(req.method==='GET'&&requestPath.startsWith('/cesium-static/')){
         const root=resolve(env.CESIUM_STATIC_DIR??'/suite/cesium-static')
         try{

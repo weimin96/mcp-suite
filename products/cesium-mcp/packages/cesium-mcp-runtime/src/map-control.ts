@@ -1,4 +1,4 @@
-import {verifyScopedPluginIdentity,type ScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity'
+import {verifyPluginScope,type ScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity'
 import type { IncomingMessage } from 'node:http'
 import { authorizeControlKey, ControlError, isControlKey, scopedSessionId } from '@mcp-suite/map-connection/server'
 import type { ManagedViewerAccess, ViewerGrant } from '@mcp-suite/map-connection/viewer-access'
@@ -22,14 +22,14 @@ export async function bindControlRequest(req: IncomingMessage, policy: NetworkPo
 }
 
 export function bindNativeRequest(req:IncomingMessage,policy:NetworkPolicy,access?:ManagedViewerAccess):ManagedRequestContext{
-  const proof=policy.nativeSecret&&verifyScopedPluginIdentity(policy.nativeSecret,requestCredential(req),'request')
-  if(!proof||proof.pluginId!=='cesium.mcp'||!access||req.headers['x-cesium-session-id']!==undefined||new URL(req.url??'/','http://localhost').search||/^ctl-[a-f0-9]{40}$/.test(proof.sessionId))throw new ControlError(401,'Native plugin identity required')
+  const proof=policy.nativeSecret&&verifyPluginScope(policy.nativeSecret,requestCredential(req),'request','cesium.mcp')
+  if(!proof||!access||req.headers['x-cesium-session-id']!==undefined||new URL(req.url??'/','http://localhost').search||/^ctl-[a-f0-9]{40}$/.test(proof.sessionId))throw new ControlError(401,'Native plugin identity required')
   const sessionId=scopedSessionId('cesium',proof.keyId,proof.sessionId)
   return {grant:{spaceId:proof.keyId},access,identity:proof,sessionId,threadId:sessionId,bound:true,source:'header'}
 }
 export function nativeViewerGrant(req:IncomingMessage,policy:NetworkPolicy,access:ManagedViewerAccess|undefined,sessionId:string,websocket=false){
-  const proof=policy.nativeSecret&&verifyScopedPluginIdentity(policy.nativeSecret,req.headers['x-mcp-suite-viewer-scope'],'viewer-request')
-  if(!proof||proof.pluginId!=='cesium.mcp'||proof.sessionId!==sessionId)return
+  const proof=policy.nativeSecret&&verifyPluginScope(policy.nativeSecret,req.headers['x-mcp-suite-viewer-scope'],'viewer-request','cesium.mcp')
+  if(!proof||proof.sessionId!==sessionId)return
   const grant=access?.grant(sessionId,requestCredential(req,websocket))
   if(grant?.spaceId===proof.keyId)return grant
 }

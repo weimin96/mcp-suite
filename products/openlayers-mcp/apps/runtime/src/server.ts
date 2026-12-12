@@ -1,4 +1,4 @@
-import {isScopedPluginSecret,verifyScopedPluginIdentity,signScopedPluginIdentity,type ScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity'
+import {isScopedPluginSecret,verifyPluginScope,createScopedViewerEntry,type ScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
@@ -236,8 +236,8 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   const sharePublicBase = configuredShareBase ?? viewerUrl.origin
   const viewerPort = viewerUrl.port || (viewerUrl.protocol === 'https:' ? '443' : '80')
   function gatewayScope(request:IncomingMessage,sessionId:string):boolean{
-    const proof=verifyScopedPluginIdentity(nativeSecret!,request.headers['x-mcp-suite-viewer-scope'],'viewer-request')
-    return Boolean(proof&&proof.pluginId==='openlayers.mcp'&&isControlSessionId(sessionId)&&broker.spaceOfSession(sessionId)===proof.keyId)
+    const proof=verifyPluginScope(nativeSecret!,request.headers['x-mcp-suite-viewer-scope'],'viewer-request','openlayers.mcp')
+    return Boolean(proof&&isControlSessionId(sessionId)&&broker.spaceOfSession(sessionId)===proof.keyId)
   }
   const broker = new MapCommandBroker({
     defaultLayers,
@@ -255,10 +255,7 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   const createMcpServer = (sessionId = defaultSessionId, grant?: ViewerGrant, identity?:ScopedPluginIdentity) =>
     createMapMcpServer(broker, sessionId, identity?.appOrigin??viewerUrl.origin, grant, identity?()=>{
       const ticket=broker.issueViewerTicket(sessionId,undefined,grant);
-      const proof=signScopedPluginIdentity(nativeSecret!,{kind:'viewer',pluginId:identity.pluginId,keyId:identity.keyId,instance:identity.instance,sessionId,appOrigin:identity.appOrigin});
-      const url=new URL('/__suite__/native/'+proof,identity.appOrigin);
-      url.hash=new URLSearchParams({ticket}).toString();
-      return url;
+      return createScopedViewerEntry(nativeSecret!,identity,sessionId,{ticket});
     }:undefined)
   // SDK factories run asynchronously for both protocol versions. Never trust a
   // client header (or fall back to a default) for this verified routing value.
@@ -278,8 +275,8 @@ export async function startRuntime(options: { port?: number; statePath?: string;
   async function serveMcp(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
     const authorization = request.headers.authorization
     const credential = /^Bearer ([^\s,]+)$/i.exec(authorization ?? '')?.[1]
-    const identity=native?verifyScopedPluginIdentity(nativeSecret!,credential,'request'):undefined
-    if(native&&(!identity||identity.pluginId!=='openlayers.mcp'||isControlSessionId(identity.sessionId)||url.search)){
+    const identity=native?verifyPluginScope(nativeSecret!,credential,'request','openlayers.mcp'):undefined
+    if(native&&(!identity||isControlSessionId(identity.sessionId)||url.search)){
       sendJson(response,401,{error:'Native plugin identity required'});return
     }
     const managed = credential !== undefined && isControlKey(credential)

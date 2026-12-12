@@ -156,3 +156,11 @@ x-mcp-suite-viewer-scope proof (kind viewer-request) as well as any
 product-owned Viewer ticket, and match the principal to the requested session.
 The platform revalidates grants, including active WebSocket connections.
 Cross-plugin service grants are not supported by scoped-v1 in this version.
+
+In SDK 0.4.1, prefer the common `verifyPluginScope(secret, token, kind, pluginId)`
+and `createScopedViewerEntry(secret, requestIdentity, internalSessionId, fragment)`
+helpers from `@mcp-suite/plugin-sdk/identity`. The verifier also checks the
+destination plugin ID. The entry helper only accepts a live request identity,
+preserves its instance and Key ID, signs the Viewer proof, and encodes optional
+product tickets in the fragment. Products remain responsible for the
+authorization of the selected internal session and its data.

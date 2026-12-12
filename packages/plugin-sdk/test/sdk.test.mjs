@@ -75,3 +75,23 @@ test('scoped plugin identity separates request and viewer proofs, rejects tamper
  assert.equal(verifyScopedPluginIdentity(secret,changed,'request',now),undefined);
  assert.throws(()=>signScopedPluginIdentity(secret,{...scope,appOrigin:'https://fixture.example/path'},now));
 });
+
+test('common scoped Viewer entry binds audience, purpose, session and expiry',async()=>{
+ const {signScopedPluginIdentity,verifyPluginScope,createScopedViewerEntry}=await import('../dist/plugin-identity.js');
+ const secret='ab'.repeat(32),now=1700000000000;
+ const scope={kind:'request',pluginId:'fixture.scope',keyId:'11111111-1111-4111-8111-111111111111',instance:'a'.repeat(64),sessionId:'external-map',appOrigin:'https://fixture.apps.example.test'};
+ const token=signScopedPluginIdentity(secret,scope,now);
+ const identity=verifyPluginScope(secret,token,'request','fixture.scope',now);
+ assert.ok(identity);
+ assert.equal(verifyPluginScope(secret,token,'request','fixture.other',now),undefined);
+ const url=createScopedViewerEntry(secret,identity,'internal-map',{ticket:'a&b'},now+1);
+ assert.equal(url.origin,scope.appOrigin);
+ assert.equal(url.search,'');
+ assert.equal(new URLSearchParams(url.hash.slice(1)).get('ticket'),'a&b');
+ const viewer=verifyPluginScope(secret,url.pathname.split('/').at(-1),'viewer','fixture.scope',now+1);
+ assert.equal(viewer.sessionId,'internal-map');
+ assert.equal(viewer.keyId,scope.keyId);
+ assert.equal(viewer.instance,scope.instance);
+ assert.throws(()=>createScopedViewerEntry(secret,identity,undefined,undefined,now+60001));
+ assert.throws(()=>createScopedViewerEntry(secret,viewer,undefined,undefined,now+2));
+});
