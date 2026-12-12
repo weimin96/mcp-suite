@@ -15,7 +15,7 @@ const MAX_TTL = 30 * 60_000;
 const SESSION_ID = /^[!-~]{1,256}$/;
 
 export type Target = {url: string; token?: string; identity: string};
-export type Channel = {target: Omit<Target, 'token'>; upstreamId?: string; protocol?: string};
+export type Channel = {target: Omit<Target, 'token'>; upstreamId?: string; protocol?: string;capabilities?:Record<string,unknown>};
 export class PluginUnavailable extends Fault {
   constructor() { super(503, '插件 MCP 未就绪'); }
 }
@@ -31,6 +31,7 @@ type Session = {
   protocol?: string;
   uiCapability?: Record<string,unknown>;
   uiResources?:Map<string,{pluginId:string;uri:string;name:string}>;
+  resources?:Map<string,{pluginId:string;uri:string}>;
   ready?: boolean;
   discovery?:Map<string,{identity:string;expiresAt:number;tools:Record<string,unknown>[];bytes:number}>;
 };

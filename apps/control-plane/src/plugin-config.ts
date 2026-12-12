@@ -127,6 +127,23 @@ export class PluginConfig {
     });
   }
 
+  // Called inside the same SQLite transaction as the manifest switch.
+  // Secrets are bound to owner and field name by AEAD, so a rename must
+  // decrypt and re-encrypt rather than copying ciphertext between fields.
+  migrateKeys(db:DatabaseSync,id:string,owner:string,rename:ReadonlyMap<string,string>){
+    if(!rename.size)return;
+    const current=rows(db,id);
+    const changes:[string,string,boolean][]=[];
+    for(const [from,to] of rename){
+      const row=current.get(from);
+      if(!row)continue;
+      const value=row.secret?this.seal(owner,to,this.open(owner,from,row.value)):row.value;
+      changes.push([to,value,row.secret]);
+    }
+    for(const from of rename.keys())db.prepare('DELETE FROM mcp_plugin_config WHERE plugin_id=? AND key=?').run(id,from);
+    for(const [to,value,secret] of changes)db.prepare('INSERT INTO mcp_plugin_config(plugin_id,key,value,is_secret) VALUES(?,?,?,?)').run(id,to,value,Number(secret));
+  }
+
   redactLog(id:string,text:string){
     const secrets=this.store.pluginAccessRead(db=>{
       const {owner}=new PluginRepository(db).runtime(id);
@@ -216,7 +233,7 @@ export class PluginConfig {
           env[field.key] = String(value);
         }
       }
-      const resources = db.prepare('SELECT kind,endpoint,secret FROM mcp_plugin_resources WHERE runtime_owner=?').all(owner);
+      const resources = db.prepare('SELECT r.kind,r.endpoint,r.secret,p.namespace FROM mcp_plugin_resources r LEFT JOIN mcp_plugin_resource_pool p ON p.slot_id=r.resource_id AND p.assigned_owner=r.runtime_owner WHERE r.runtime_owner=?').all(owner);
       const declared = manifest.resources;
       for (const required of declared?.services ?? []) {
         if (!resources.some(resource => resource.kind === required)) throw new Fault(503, '插件缺少已绑定的 ' + required + ' 资源');
@@ -229,6 +246,7 @@ export class PluginConfig {
         const variable = kind === 'postgres' ? 'MCP_RESOURCE_POSTGRES_URL' : 'MCP_RESOURCE_REDIS_URL';
         if(!declared?.services?.includes(kind))throw new Fault(503,'插件资源声明不匹配');
         env[variable] = resourceConnection(kind,resource.endpoint,credential);
+        if(kind==='redis'&&typeof resource.namespace==='string')env.MCP_RESOURCE_REDIS_PREFIX=resource.namespace;
       }
       if (declared?.storage) env.MCP_RESOURCE_DATA_DIR = declared.storage.mountPath;
       return {env, upstreamToken: tokenField && env[tokenField.key]};

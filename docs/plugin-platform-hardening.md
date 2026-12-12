@@ -84,3 +84,44 @@ MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin
 重定向和禁用边界。客户域名、TLS 和完整原有产品浏览器业务链路须在部署环境
 单独验收。共享资源池自动分配、配置/数据迁移协议、独立高权限 Runner、异机恢复
 和完整 MCP 聚合 Tasks/Progress 尚不在本次交付范围。
+
+## P1 资源池、可逆迁移与恢复点（schema 15）
+
+- `MCP_CONTROL_RESOURCE_POOL_KINDS=postgres,redis` 启用选定类型的共享池。通过管理员 API
+  `POST /api/admin/plugin-resource-pool` 登记已经由 DBA 创建的独立账户：
+  PostgreSQL 使用独立数据库与角色；Redis 需要独立 ACL 用户及 `namespace`
+  （例如 `p_12345678:`），插件通过 `MCP_RESOURCE_REDIS_PREFIX` 获得键前缀。
+  请求字段为 kind、endpoint、credential、namespace（仅 Redis）。endpoint 不包含密码。
+  平台不持有共享实例的超级管理员凭据，不创建外部账户，也不验证任意外部实例的完整 ACL
+  策略；部署方必须禁用不安全的默认账户并校验最小权限、禁止 Redis 全局命令和跨库连接。
+  `GET /api/admin/plugin-resource-pool` 返回脱敏池清单。账户在同一事务中分配，
+  池耗尽失败关闭，不自动切换到独立实例。注销后的账户保留归属，不自动回收或删除数据。
+  池管理目前使用管理员 API，插件资源详情识别共享池绑定。
+- 签名清单可声明 `configMigration: {fromVersion: "1.0.0", rename: {OLD_KEY: "NEW_KEY"}}`。
+  只支持一对一、保持类型/约束/默认值的可逆字段迁移，禁止重命名平台保留凭据字段。
+  切换和配置迁移位于同一 SQLite 事务中；密钥重新加密，回滚执行逆映射。
+- 托管 Compose 默认设置 `MCP_CONTROL_UPGRADE_BACKUP_DIR=/var/lib/mcp-control/checkpoints`；
+  直接启动时需显式配置私有绝对目录。升级停止旧容器后，在切换签名版本前生成带
+  SHA-256 的冷备份，恢复点目录记录在升级状态；备份失败不切换版本。外部/共享数据库
+  需要部署方独立备份及迁移，当前自动备份不覆盖它们，启用此策略时拒绝相应自动升级。
+  版本回滚不自动覆盖业务数据卷，避免删除新产生的数据；恢复需显式执行。恢复点由
+  管理员按存储容量及留存策略维护，不自动删除。
+- `plugin-data-backup restore-portable <registry.sqlite> <plugin-id> <directory>`
+  用于恢复复制到另一宿主机的同一登记实例。先停用源插件及控制面，生成数据卷备份与
+  SQLite 快照，安全迁移主密钥、对应镜像及签名许可配置。目标不得存在该实例容器或
+  数据卷，数据库中的原 daemon 身份必须与备份匹配。所有数据卷校验与恢复完成后才
+  事务更新资源的 daemon 身份和运行 revision。外部/共享资源不支持物理迁移。
+  实际测试使用真实 Docker 数据卷、模拟不同源 daemon 身份，尚需异机部署验收。
+- 聚合 MCP 新增标准静态资源和 Prompts 的独立发现及调用，按插件命名空间隔离，
+  校验来源与授权；MCP Apps UI 资源保持兼容。仍不支持聚合资源模板、Progress、
+  Tasks 或通用服务端推送。
+- 运行协调拆出 ContainerReconciler。Docker Socket 权限尚未拆到独立 Runner；
+  当前 private/outbound 模式不提供逐目标出口白名单。
+
+专项命令：
+
+```sh
+node --import tsx scripts/smoke-plugin-pool.mts
+node --import tsx scripts/smoke-plugin-resources.mts
+MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin-container.mjs
+```

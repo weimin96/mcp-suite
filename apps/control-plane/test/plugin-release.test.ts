@@ -143,7 +143,7 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
   const {setTimeout:sleep}=await import('node:timers/promises');
   const dir=mkdtempSync(join(tmpdir(),'plugin-auto-upgrade-'));
   const store=new Store(join(dir,'control.sqlite'));await store.init();
-  const controller=new PluginRuntimeController(store,{pollMs:50,retryDelaysMs:[20,40],healthTimeoutMs:1000});
+  const controller=new PluginRuntimeController(store,{pollMs:50,retryDelaysMs:[20,40],healthTimeoutMs:1000,masterKey:Buffer.alloc(32,77)});
   const admin='fixture-auto-upgrade-admin-123456';
   let permitBadHealth:()=>void=()=>{},enteredBadHealth:()=>void=()=>{};
   const badGate=new Promise<void>(resolve=>permitBadHealth=resolve);
@@ -160,7 +160,9 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
   process.env.MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS=JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')]);
   mkdirSync(join(dir,'package'));
   function envelope(version:string,path:string){
-    const current={...manifest,version,runtime:{kind:'remote',url:origin+path}};
+    const keys=version==='1.0.0'?['OLD_CONFIG','OLD_SECRET']:version==='1.1.0'?['NEW_CONFIG','NEW_SECRET']:['BAD_CONFIG','BAD_SECRET'];
+    const current={...manifest,version,runtime:{kind:'remote',url:origin+path},config:[{key:keys[0],type:'string',required:true},{key:keys[1],type:'secret',required:true}],
+      ...(version==='1.0.0'?{}:{configMigration:{fromVersion:version==='1.1.0'?'1.0.0':'1.1.0',rename:version==='1.1.0'?{OLD_CONFIG:'NEW_CONFIG',OLD_SECRET:'NEW_SECRET'}:{NEW_CONFIG:'BAD_CONFIG',NEW_SECRET:'BAD_SECRET'}}})};
     writeFileSync(join(dir,'package','plugin-manifest.json'),JSON.stringify(current));
     const archive=execFileSync('tar',['--format','ustar','-czf','-','-C',dir,'package']);
     const digest=createHash('sha256').update(archive).digest('hex');
@@ -172,6 +174,8 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
     for(const [version,endpoint] of [['1.0.0','/old'],['1.1.0','/new'],['1.2.0','/bad']]){
       assert.equal((await request('plugin-packages','POST',{package:envelope(version,endpoint)})).status,201);
     }
+    assert.equal((await request(path+'/config','PUT',{values:{OLD_CONFIG:'configuration-proof',OLD_SECRET:'secret-proof'}})).status,200);
+    const oldCipher=store.pluginAccessRead(db=>db.prepare("SELECT value FROM mcp_plugin_config WHERE key='OLD_SECRET'").get()?.value);
     controller.start();
     controller.setDesiredState(manifest.id,'enabled');
     await controller.waitForState(manifest.id,'ready',3000);
@@ -180,6 +184,9 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
     const upgraded=await request(path+'/releases/upgrade','POST',{version:'1.1.0',confirmBackwardCompatible:true});
     assert.equal(upgraded.status,200,await upgraded.clone().text());
     assert.equal((await upgraded.json()).status,'succeeded');
+    assert.deepEqual(controller.config.get(manifest.id),{values:{NEW_CONFIG:'configuration-proof'},secrets:['NEW_SECRET']});
+    const newCipher=store.pluginAccessRead(db=>db.prepare("SELECT value FROM mcp_plugin_config WHERE key='NEW_SECRET'").get()?.value);
+    assert.notEqual(oldCipher,newCipher);assert.doesNotMatch(String(newCipher),/secret-proof/);
     assert.equal((await controller.resolve(manifest.id)).mcpUrl,origin+'/new');
     const failing=request(path+'/releases/upgrade','POST',{version:'1.2.0',confirmBackwardCompatible:true});
     await Promise.race([entered,sleep(4000).then(()=>{throw Error('upgrade did not probe target');})]);
@@ -192,6 +199,8 @@ test('automatic upgrade gates traffic, rejects concurrent mutations, and rolls b
     const rolled=await failing;
     assert.equal(rolled.status,503);
     assert.equal((await rolled.json()).status,'rolled_back');
+    assert.deepEqual(controller.config.get(manifest.id),{values:{NEW_CONFIG:'configuration-proof'},secrets:['NEW_SECRET']});
+    assert.ok(store.pluginAccessRead(db=>!db.prepare("SELECT 1 FROM mcp_plugin_config WHERE key LIKE 'BAD_%'").get()));
     assert.equal(store.getPluginRuntime(manifest.id).owner,owner);
     assert.equal((await controller.resolve(manifest.id)).mcpUrl,origin+'/new');
     // Persist a deliberately interrupted operation and simulate process restart.

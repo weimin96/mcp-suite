@@ -44,9 +44,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10||version===11||version===12||version===13||version===14)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10||version===11||version===12||version===13||version===14||version===15)) {
           this.checkState();
-          if(version===14)return;
+          if(version===15)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -67,7 +67,8 @@ export class Store {
         if(version<12)db.exec(readFileSync(new URL('../sql/012-plugin-calls.sql',import.meta.url),'utf8'));
         if(version<13)db.exec(readFileSync(new URL('../sql/013-plugin-release-proof.sql',import.meta.url),'utf8'));
         if(version<14)db.exec(readFileSync(new URL('../sql/014-plugin-runtime-history.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=14');
+        if(version<15)db.exec(readFileSync(new URL('../sql/015-plugin-resource-pool.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=15');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -135,7 +136,7 @@ export class Store {
   pluginAccessRead<T>(fn:(db:DatabaseSync)=>T):T{return this.tx(()=>fn(this.db),true);}
   pluginAccessWrite<T>(fn:(db:DatabaseSync)=>T):T{return this.write(()=>fn(this.db));}
   pluginUpgrade(id:string){
-    return this.pluginAccessRead(db=>db.prepare('SELECT operation_id AS operationId,from_version AS fromVersion,to_version AS toVersion,status,phase,error,updated_at AS updatedAt FROM mcp_plugin_upgrades WHERE plugin_id=?').get(id)??null);
+    return this.pluginAccessRead(db=>db.prepare('SELECT operation_id AS operationId,from_version AS fromVersion,to_version AS toVersion,status,phase,error,checkpoint,updated_at AS updatedAt FROM mcp_plugin_upgrades WHERE plugin_id=?').get(id)??null);
   }
   assertNoPluginUpgrade(id:string){
     if(this.pluginUpgrade(id)?.status==='running')throw new Fault(409,'插件正在升级');

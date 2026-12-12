@@ -8,6 +8,8 @@ import {resourceAddress,type ResourceKind} from './plugin-resource-address.js';
 
 export function mountPluginResources(app:Express,store:Store,controller:PluginRuntimeController){
   const base='/api/admin/plugins/:pluginId/resources';
+  app.get('/api/admin/plugin-resource-pool',(_req,res)=>res.json({kinds:controller.pool.kinds,slots:controller.pool.list()}));
+  app.post('/api/admin/plugin-resource-pool',express.json({limit:'8kb',strict:true}),(req,res)=>res.status(201).json(controller.pool.add(req.body)));
   // Inventory includes retained allocations after unregistration; no credentials
   // or destructive cleanup operations are exposed.
   app.get('/api/admin/plugin-resources',(req,res)=>{
@@ -25,13 +27,13 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
   });
   app.get(base+'/policy',(req,res)=>{
     store.getPlugin(String(req.params.pluginId));
-    res.json({autoAllocate:controller.managesResources});
+    res.json({autoAllocate:controller.managesResources||controller.pool.kinds.length>0,managedKinds:controller.managesResources?['postgres','redis']:[],poolKinds:controller.pool.kinds});
   });
   app.get(base,(req,res)=>{
     const id=String(req.params.pluginId);
     res.json(store.pluginAccessRead(db=>{
       const {owner,registration:{manifest}}=new PluginRepository(db).runtime(id);
-      const rows=db.prepare('SELECT kind,resource_id AS resourceId,endpoint,mode,created_at AS createdAt FROM mcp_plugin_resources WHERE runtime_owner=? ORDER BY kind').all(owner);
+      const rows=db.prepare("SELECT r.kind,r.resource_id AS resourceId,r.endpoint,CASE WHEN p.slot_id IS NOT NULL THEN 'pool' ELSE r.mode END AS mode,r.created_at AS createdAt,p.namespace FROM mcp_plugin_resources r LEFT JOIN mcp_plugin_resource_pool p ON p.slot_id=r.resource_id AND p.assigned_owner=r.runtime_owner WHERE r.runtime_owner=? ORDER BY r.kind").all(owner);
       return [...rows,...(manifest.resources?.storage?[{kind:'storage',mountPath:manifest.resources.storage.mountPath,managed:true}]:[])];
     }));
   });
@@ -55,6 +57,8 @@ export function mountPluginResources(app:Express,store:Store,controller:PluginRu
       if(!manifest.resources?.services?.includes(kind))throw new Fault(400,'插件未声明此资源类型');
       if(desiredState!=='disabled'||containerDaemon)throw new Fault(409,'请先停用插件并等待停止后再绑定资源');
       const existing=db.prepare('SELECT resource_id,account_identity,mode FROM mcp_plugin_resources WHERE runtime_owner=? AND kind=?').get(owner,kind);
+      if(existing&&db.prepare('SELECT 1 FROM mcp_plugin_resource_pool WHERE account_identity=?').get(existing.account_identity))throw new Fault(409,'池账户凭据由平台保留，不能手工覆盖');
+      if(db.prepare('SELECT 1 FROM mcp_plugin_resource_pool WHERE account_identity=?').get(identity))throw new Fault(409,'资源账户已由共享池保留');
       if(existing?.mode==='managed')throw new Fault(409,'托管资源凭据由平台管理，不能手工覆盖');
       // Binding may rotate a credential but cannot silently discard an allocation.
       if(existing&&existing.account_identity!==identity)throw new Fault(409,'资源账户已绑定；不允许覆盖为其他账户');

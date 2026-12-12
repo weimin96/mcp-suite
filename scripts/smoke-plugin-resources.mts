@@ -90,14 +90,24 @@ try{
   await writeFile(archivePath,corrupted);
   await assert.rejects(pluginDataBackup('restore',join(dir,'control.sqlite'),plugin,backupDir,backupEnv),/校验失败/);
   await writeFile(archivePath,original);
-  assert.equal((await pluginDataBackup('restore',join(dir,'control.sqlite'),plugin,backupDir,backupEnv)).volumes,3);
+  // Exercise a copied source registry/manifest with a different source daemon
+  // identity, using the real local Docker service as the recovery target.
+  // This tests rebind and physical contents, not a second Docker host.
+  const sourceDaemon='fixture-source-daemon';
+  const metaPath=join(backupDir,'manifest.json');
+  const meta=JSON.parse(await readFile(metaPath,'utf8'));meta.daemon=sourceDaemon;
+  await writeFile(metaPath,JSON.stringify(meta));
+  store.pluginAccessWrite(db=>db.prepare("UPDATE mcp_plugin_resources SET daemon=? WHERE runtime_owner=? AND mode='managed'").run(sourceDaemon,owner));
+  await assert.rejects(pluginDataBackup('restore',join(dir,'control.sqlite'),plugin,backupDir,backupEnv),/守护进程/);
+  assert.equal((await pluginDataBackup('restore-portable',join(dir,'control.sqlite'),plugin,backupDir,backupEnv)).volumes,3);
+  assert.ok(store.pluginAccessRead(db=>db.prepare("SELECT daemon FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed'").all(owner)).every(r=>r.daemon===daemon));
   store.setPluginDesiredState(plugin,'enabled');
   await start(plugin,owner);
   assert.equal(pg(owner,get(a,'postgres'),'SELECT value FROM proof;'),'alpha');
   assert.equal(redis(owner,get(a,'redis'),'GET','proof'),'alpha');
   assert.equal(docker(['run','--rm','--network','none','--mount','type=volume,src='+fileVolume+',dst=/data,readonly','node:22-bookworm','cat','/data/report.txt']),'fixture-document');
   assert.equal(pg(owners[1],get(b,'postgres'),"SELECT to_regclass('public.proof') IS NULL;"),'t');
-  console.log('PASS real cold backup, tamper rejection, no overwrite, restore PostgreSQL, Redis and file contents');
+  console.log('PASS real cold backup, tamper rejection, no overwrite, portable daemon rebind (simulated source identity), restore PostgreSQL, Redis and file contents');
 
 }finally{
   driver.close();await store.close();

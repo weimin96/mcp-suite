@@ -23,6 +23,8 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
  async function upstream(label:string){
   return startPlugin({name:label,version:'1.0.0',host:'127.0.0.1',port:0,token:upstreamToken,register(server){
    registerAppResource(server,'view',uri,{mimeType:RESOURCE_MIME_TYPE},async()=>({contents:[{uri,mimeType:RESOURCE_MIME_TYPE,text:'<h1>'+label+'</h1>'}]}));
+   server.registerResource('text','file:///shared.txt',{mimeType:'text/plain'},async()=>({contents:[{uri:'file:///shared.txt',mimeType:'text/plain',text:label+' resource'}]}));
+   server.registerPrompt('greeting',{description:'Greeting'},async()=>({messages:[{role:'user',content:{type:'text',text:label+' prompt'}}]}));
    registerAppTool(server,'echo',{description:'Echo',inputSchema:z.object({text:z.string()}),_meta:{ui:{resourceUri:uri}}},async({text})=>({content:[{type:'text',text}],structuredContent:{text,label}}));
   }});
  }
@@ -93,7 +95,20 @@ test('plugin instance grants, SDK invocation, and namespaced MCP Apps are enforc
   const a=(tools.tools.find(t=>t.name==='fixture.first--echo')?._meta as any).ui.resourceUri;
   const b=(tools.tools.find(t=>t.name==='fixture.second--echo')?._meta as any).ui.resourceUri;
   assert.notEqual(a,b);assert.match(a,/^ui:\/\/mcp-suite\//);
-  const resources=await client.listResources();assert.deepEqual(resources.resources.map(r=>r.uri).sort(),[a,b].sort());
+  const resources=await client.listResources();
+  assert.deepEqual(resources.resources.filter(r=>r.uri.startsWith('ui:')).map(r=>r.uri).sort(),[a,b].sort());
+  const plain=resources.resources.filter(r=>r.uri.startsWith('mcp-suite://resource/'));
+  assert.equal(plain.length,2);
+  for(const item of plain){
+    const content=(await client.readResource({uri:item.uri})).contents[0];
+    assert.ok('text' in content);assert.equal(content.text,item.uri.includes('fixture.first')?'first resource':'second resource');
+  }
+  const prompts=await client.listPrompts();
+  assert.deepEqual(prompts.prompts.map(p=>p.name).sort(),['fixture.first--greeting','fixture.second--greeting']);
+  const greeting=await client.getPrompt({name:'fixture.second--greeting'});
+  assert.deepEqual(greeting.messages,[{role:'user',content:{type:'text',text:'second prompt'}}]);
+  await assert.rejects(client.getPrompt({name:'fixture.third--greeting'}));
+  await assert.rejects(client.readResource({uri:'file:///shared.txt'}));
   const readHtml=async(uri:string)=>{const content=(await client.readResource({uri})).contents[0];assert.ok('text' in content);return content.text;};
   assert.equal(await readHtml(a),'<h1>first</h1>');
   assert.equal(await readHtml(b),'<h1>second</h1>');

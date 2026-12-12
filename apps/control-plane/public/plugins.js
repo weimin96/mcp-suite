@@ -258,7 +258,7 @@ export function pluginAdmin(root,text){
       }));
       const labels={running:'升级中',succeeded:'升级成功',rolled_back:'升级失败，已回滚',failed:'升级失败，插件已停用',interrupted:'升级中断，插件已停用'};
       const phases={stopping:'停止旧版本',switching:'切换版本',starting:'等待新版本就绪',rolling_back:'正在回滚'};
-      message(detail.releaseStatus,operation?[labels[operation.status],operation.status==='running'?phases[operation.phase]:null,operation.error].filter(Boolean).join(' · '):'');
+      message(detail.releaseStatus,operation?[labels[operation.status],operation.status==='running'?phases[operation.phase]:null,operation.error,operation.checkpoint?'已创建升级恢复点':null].filter(Boolean).join(' · '):'');
     }catch(error){
       if(read.active())message(detail.releaseStatus,'版本加载失败：'+error.message);
     }finally{read.finish();}
@@ -508,9 +508,11 @@ export function pluginAdmin(root,text){
         const resource=rows.find(row=>row.kind===kind);
         const section=element('div',{className:'plugin-resource-row'});
         section.append(text('strong',kind==='postgres'?'PostgreSQL':'Redis'));
-        section.append(text('p',resource?resource.mode==='managed'?'平台托管 · 已分配':'外部绑定 · 已分配':policy.autoAllocate?'未分配 · 启用时自动创建':'未分配 · 请绑定外部资源'));
+        section.append(text('p',resource?resource.mode==='pool'?'共享资源池 · 已分配':resource.mode==='managed'?'平台托管 · 已分配':'外部绑定 · 已分配':policy.poolKinds?.includes(kind)?'未分配 · 启用时从共享池分配':policy.managedKinds?.includes(kind)?'未分配 · 启用时自动创建':'未分配 · 请绑定外部资源'));
         if(resource?.endpoint)section.append(text('code',resource.endpoint));
-        if(resource?.mode!=='managed'){
+        if(resource?.namespace)section.append(text('code',resource.namespace));
+        if(resource?.mode==='pool'){ /* Pool credentials cannot be overwritten by individual plugins. */ }
+        else if(resource?.mode!=='managed'){
           const form=element('form',{autocomplete:'off'});
           const address=element('input',{required:true,autocomplete:'off',value:resource?.endpoint??'',placeholder:kind==='postgres'?'postgresql://plugin@db:5432/database':'redis://plugin@cache:6379/0'});
           const credential=element('input',{type:'password',required:true,autocomplete:'new-password'});

@@ -36,6 +36,7 @@ export type PluginManifest = {
   resources?: PluginResources;
   permissions?: {calls?: string[]; network?: 'private' | 'outbound'};
   artifacts?: {path:string;keyHeader?:string};
+  configMigration?: {fromVersion:string;rename:Record<string,string>};
 };
 export type PluginDesiredState = 'disabled' | 'enabled';
 export type PluginObservedState = 'not_managed' | 'stopped' | 'starting' | 'ready' | 'stopping' | 'error';
@@ -213,8 +214,8 @@ function readResources(value: unknown): PluginResources {
 }
 
 export function validatePluginManifest(value: unknown): PluginManifest {
-  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions','artifacts']);
-  const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions,artifacts} = input;
+  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions','artifacts','configMigration']);
+  const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions,artifacts,configMigration} = input;
   if (schemaVersion !== PLUGIN_MANIFEST_SCHEMA_VERSION) invalid('schemaVersion', '当前仅支持 1');
   if (!isPluginId(id)) invalid('id', '须为 1–96 位小写字母和数字，可用点、连字符或下划线分段');
   if (typeof version !== 'string' || version.length > 128 || !semver.test(version)) invalid('version', '须为语义化版本');
@@ -250,10 +251,22 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     if(keyHeader!==undefined&&(typeof keyHeader!=='string'||!/^x-[a-z0-9-]{1,32}-artifact-key$/.test(keyHeader)))invalid('artifacts.keyHeader','须为 x-*-artifact-key');
     parsedArtifacts={path:prefix,...(keyHeader!==undefined&&{keyHeader})};
   }
+  const parsedConfig=config===undefined?undefined:readConfig(config);
+  let parsedMigration:PluginManifest['configMigration'];
+  if(configMigration!==undefined){
+    const {fromVersion,rename}=object(configMigration,'configMigration',['fromVersion','rename']);
+    if(typeof fromVersion!=='string'||fromVersion.length>128||!semver.test(fromVersion)||fromVersion===version)invalid('configMigration.fromVersion','须为不同的来源版本');
+    if(!rename||typeof rename!=='object'||Object.getPrototypeOf(rename)!==Object.prototype)invalid('configMigration.rename','须为配置键映射');
+    const entries=Object.entries(rename);
+    const validKey=(key:unknown):key is string=>typeof key==='string'&&/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)&&key!=='constructor'&&key!==PLUGIN_UPSTREAM_TOKEN_KEY&&!key.startsWith('MCP_RESOURCE_');
+    if(!entries.length||entries.length>32||entries.some(([from,to])=>!validKey(from)||!validKey(to)||from===to||!parsedConfig?.some(f=>f.key===to))||new Set(entries.map(([,to])=>to)).size!==entries.length)invalid('configMigration.rename','须为一对一的有效配置键映射');
+    parsedMigration={fromVersion,rename:Object.fromEntries(entries) as Record<string,string>};
+  }
   return {
     schemaVersion, id, version, ...(name !== undefined && {name}), capabilities: [...capabilities],
     runtime: parsedRuntime,
-    ...(config !== undefined && {config: readConfig(config)}),
+    ...(parsedConfig!==undefined&&{config:parsedConfig}),
+    ...(parsedMigration!==undefined&&{configMigration:parsedMigration}),
     ...(parsedResources !== undefined && {resources: parsedResources}),
     ...(parsedPermissions!==undefined&&{permissions:parsedPermissions}),
     ...(parsedArtifacts!==undefined&&{artifacts:parsedArtifacts}),

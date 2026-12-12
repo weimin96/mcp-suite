@@ -156,7 +156,17 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
     if(canonical(current.permissions??{})!==canonical(manifest.permissions??{}))throw new Fault(409,'权限合同变更需要重新登记与授权');
     if(current.runtime.kind==='container'&&manifest.runtime.kind==='container'&&current.runtime.engine!==manifest.runtime.engine)throw new Fault(409,'运行引擎不兼容');
     const contract=(fields:PluginManifest['config'])=>(fields??[]).map(({label:_label,...f})=>f).sort((a,b)=>a.key.localeCompare(b.key));
-    if(canonical(contract(current.config))!==canonical(contract(manifest.config)))throw new Fault(409,'配置结构不兼容，拒绝切换');
+    const before=contract(current.config),after=contract(manifest.config);
+    if(canonical(before)===canonical(after))return new Map<string,string>();
+    const forward=manifest.configMigration?.fromVersion===current.version?manifest.configMigration.rename:undefined;
+    const backward=current.configMigration?.fromVersion===manifest.version?current.configMigration.rename:undefined;
+    if(!forward&&!backward)throw new Fault(409,'配置结构不兼容，缺少签名的可逆迁移合同');
+    const rename=new Map<string,string>(forward?Object.entries(forward):Object.entries(backward!).map(([from,to])=>[to,from]));
+    const beforeKeys=new Set(before.map(f=>f.key));
+    if([...rename.keys()].some(key=>!beforeKeys.has(key)))throw new Fault(409,'配置迁移来源键不存在');
+    const transformed=before.map(f=>({...f,key:rename.get(f.key)??f.key})).sort((a,b)=>a.key.localeCompare(b.key));
+    if(new Set(transformed.map(f=>f.key)).size!==transformed.length||canonical(transformed)!==canonical(after))throw new Fault(409,'配置迁移必须保持类型、默认值及约束，且可逆');
+    return rename;
   }
   function verifyCurrent(db:DatabaseSync,current:PluginManifest){
     if(canonical(loadRelease(db,current.id,current.version))!==canonical(current))throw new Fault(409,'当前版本与签名包不一致，不能安全回滚');
@@ -175,9 +185,10 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
       const version=requested??state?.previous_version;
       if(typeof version!=='string')throw new Fault(409,'没有可回滚的插件版本');
       const manifest=loadRelease(db,id,version);
-      compatible(current,manifest);
+      const rename=compatible(current,manifest);
       if(current.version===version){if(canonical(current)!==canonical(manifest))throw new Fault(409,'当前版本内容不同');return {id,version,desiredState:'disabled'};}
       verifyCurrent(db,current);
+      controller.config.migrateKeys(db,id,fresh.owner,rename);
       const now=nextPluginUpdate(fresh.registration.updatedAt);
       db.prepare('UPDATE mcp_plugins SET manifest=?,runtime_revision=runtime_revision+1,updated_at=? WHERE id=?').run(JSON.stringify(manifest),now,id);
       db.prepare('INSERT INTO mcp_plugin_release_state(plugin_id,current_version,previous_version,updated_at) VALUES(?,?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET current_version=excluded.current_version,previous_version=excluded.previous_version,updated_at=excluded.updated_at').run(id,version,current.version,now);
@@ -204,7 +215,7 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
       verifyCurrent(db,registration.manifest);
       compatible(registration.manifest,loadRelease(db,id,version));
       db.prepare(`INSERT INTO mcp_plugin_upgrades(plugin_id,operation_id,runtime_owner,from_version,to_version,status,phase,error,updated_at)
-        VALUES(?,?,?,?,?,'running','stopping',NULL,?) ON CONFLICT(plugin_id) DO UPDATE SET operation_id=excluded.operation_id,runtime_owner=excluded.runtime_owner,from_version=excluded.from_version,to_version=excluded.to_version,status='running',phase='stopping',error=NULL,updated_at=excluded.updated_at`)
+        VALUES(?,?,?,?,?,'running','stopping',NULL,?) ON CONFLICT(plugin_id) DO UPDATE SET operation_id=excluded.operation_id,runtime_owner=excluded.runtime_owner,from_version=excluded.from_version,to_version=excluded.to_version,status='running',phase='stopping',error=NULL,checkpoint=NULL,updated_at=excluded.updated_at`)
         .run(id,operationId,owner,registration.manifest.version,version,new Date().toISOString());
       return registration.manifest.version;
     });
@@ -223,6 +234,11 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
     const reason=(e:unknown)=>e instanceof Fault?e.message:'插件升级操作失败';
     try{
       await stop();
+      const checkpoint=await controller.checkpointUpgrade(id,operationId);
+      if(checkpoint?.directory)store.pluginAccessWrite(db=>{
+        if(db.prepare("UPDATE mcp_plugin_upgrades SET checkpoint=? WHERE plugin_id=? AND operation_id=? AND status='running'").run(checkpoint.directory,id,operationId).changes!==1)throw new Fault(409,'升级操作已变更');
+        db.prepare("INSERT INTO mcp_plugin_events(plugin_id,event,detail) VALUES(?,?,?)").run(id,'upgrade_checkpoint',operationId);
+      });
       phase('switching');
       activate(id,version,operationId);
       phase('starting');

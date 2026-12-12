@@ -99,3 +99,31 @@ test('resource API binds one account to one registration, rotates only its secre
   assert.throws(()=>controller.config.runtime('resource.alpha'),{status:503});
   assert.equal((await req(resource+'/postgres','PUT',body)).status,409);
 });
+
+test('shared pool assigns all required accounts atomically, retains ownership and does not leak secrets',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'mcp-pool-test-'));
+  const store=new Store(join(dir,'control.sqlite'));await store.init();
+  const controller=new PluginRuntimeController(store,{masterKey:randomBytes(32),poolKinds:['postgres','redis']});
+  t.after(async()=>{await controller.close();await store.close();await rm(dir,{recursive:true,force:true});});
+  const pool=controller.pool;
+  const a='pool.fixture.a',b='pool.fixture.b';
+  for(const id of [a,b])store.registerPlugin(validatePluginManifest({schemaVersion:1,id,version:'1.0.0',capabilities:['mcp'],runtime:{kind:'container',image:'fixture/plugin:1',port:8080},resources:{services:['postgres','redis']}}));
+  const pg=pool.add({kind:'postgres',endpoint:'postgresql://slot_a@pg.example:5432/db_a',credential:'fixture-secret-a'});
+  assert.throws(()=>pool.add({kind:'postgres',endpoint:'postgresql://slot_b@pg.example:5432/db_a',credential:'other'}),{status:409});
+  store.setPluginDesiredState(a,'enabled');
+  const allocate=(id:string)=>{const r=store.getPluginRuntime(id);pool.allocate(id,r.owner,r.revision);};
+  assert.throws(()=>allocate(a),/资源池无可用/);
+  assert.equal(pool.list()[0].assignedOwner,null);
+  assert.throws(()=>controller.config.runtime(a),{status:503});
+  assert.throws(()=>pool.add({kind:'redis',endpoint:'redis://slot_a@redis.example:6379/0',credential:'fixture-secret-redis'}),{status:400});
+  pool.add({kind:'redis',endpoint:'redis://slot_a@redis.example:6379/0',credential:'fixture-secret-redis',namespace:'p_12345678:'});
+  assert.throws(()=>pool.add({kind:'redis',endpoint:'redis://slot_b@redis.example:6379/1',credential:'other',namespace:'p_12345678:'}),{status:409});
+  allocate(a);allocate(a);
+  assert.match(controller.config.runtime(a).env.MCP_RESOURCE_POSTGRES_URL,/fixture-secret-a/);
+  assert.equal(controller.config.runtime(a).env.MCP_RESOURCE_REDIS_PREFIX,'p_12345678:');
+  assert.doesNotMatch(JSON.stringify(pool.list()),/fixture-secret/);
+  assert.equal(pool.list().find(s=>s.slotId===pg.slotId)?.assignedOwner,store.getPluginRuntime(a).owner);
+  store.setPluginDesiredState(b,'enabled');assert.throws(()=>allocate(b),/无可用账户/);
+  store.setPluginDesiredState(a,'disabled');controller.unregister(a);
+  assert.throws(()=>allocate(b),/无可用账户/);
+});

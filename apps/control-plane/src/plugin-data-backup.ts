@@ -1,4 +1,4 @@
-import {execFileSync,spawnSync} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
 import {createHash,randomBytes} from 'node:crypto';
 import {createReadStream,mkdirSync,mkdtempSync,openSync,closeSync,readFileSync,writeFileSync,rmSync,lstatSync,constants} from 'node:fs';
 import {join,resolve,isAbsolute} from 'node:path';
@@ -15,12 +15,13 @@ const hashPattern=/^[a-f0-9]{64}$/;
 const sha=async(path:string)=>{const h=createHash('sha256');for await(const c of createReadStream(path))h.update(c);return h.digest('hex');};
 const fail=(message:string):never=>{throw Error(message);};
 
-export async function pluginDataBackup(action:'backup'|'restore',database:string,id:string,directory:string,env:NodeJS.ProcessEnv=process.env){
-  if(!isAbsolute(database)||!isAbsolute(directory)||!isPluginId(id))throw Error('必须提供绝对数据库路径、插件 ID 和绝对备份目录');
+export async function pluginDataBackup(action:'backup'|'restore'|'restore-portable',database:string|Store,id:string,directory:string,env:NodeJS.ProcessEnv=process.env,upgrade?:{operationId:string;signal:AbortSignal}){
+  const internal=typeof database!=='string';
+  if((!internal&&!isAbsolute(database))||!isAbsolute(directory)||!isPluginId(id)||internal!==Boolean(upgrade)||(internal&&action!=='backup'))throw Error('必须提供绝对数据库路径、插件 ID 和绝对备份目录');
   const socket=env.MCP_CONTROL_PLUGIN_DOCKER_HOST??'unix:///var/run/docker.sock';
   if(!/^unix:\/\/\/[^\s?#]+$/.test(socket))throw Error('必须使用本机 Docker Unix socket');
-  const store=new Store(database,{mustExist:true});
-  await store.init();
+  const store=typeof database==='string'?new Store(database,{mustExist:true}):database;
+  if(!internal)await store.init();
   let release:(()=>void)|undefined;
   const configDir=mkdtempSync(join(tmpdir(),'mcp-backup-docker-'));
   const args=['--config',configDir,'--host',socket];
@@ -43,27 +44,37 @@ export async function pluginDataBackup(action:'backup'|'restore',database:string
   try{
     // The lock must be obtained from the actual registry, not a copied snapshot.
     // This prevents the normal controller from restarting a volume during backup.
-    release=store.acquirePluginRuntime();
+    if(internal){
+      if(upgrade!.signal.aborted||store.pluginUpgrade(id)?.status!=='running'||store.pluginUpgrade(id)?.operationId!==upgrade!.operationId)fail('升级备份上下文已失效');
+    }else release=store.acquirePluginRuntime();
     const record=store.getPluginRuntime(id);
     if(record.registration.manifest.runtime.kind!=='container'||record.registration.desiredState!=='disabled'||record.containerDaemon)fail('请先停用容器插件并确认停止，再停止控制面');
-    store.assertNoPluginUpgrade(id);
+    if(!internal)store.assertNoPluginUpgrade(id);
     const owner=record.owner;
     if(!ownerPattern.test(owner))fail('插件归属无效');
     const daemon=docker(['info','--format','{{.ID}}']);
+    const portable=action==='restore-portable';
+    const external=store.pluginAccessRead(db=>db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='external' LIMIT 1").get(owner));
+    if((portable||internal)&&external)fail('外部或共享资源需要独立备份与恢复，拒绝物理迁移');
     const allocations=store.pluginAccessRead(db=>db.prepare("SELECT kind,daemon FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='managed'").all(owner));
-    if(allocations.some(row=>row.daemon!==daemon))fail('当前 Docker 守护进程与资源记录不一致');
+    if(!portable&&allocations.some(row=>row.daemon!==daemon))fail('当前 Docker 守护进程与资源记录不一致');
     if(docker(['container','ls','--quiet','--filter','label='+runtimeLabel+'='+owner])||
        docker(['container','ls','--quiet','--filter','label='+resourceLabel+'='+owner]))fail('插件或业务资源仍在运行');
     // Use a pinned local helper image ID, never pull implicitly.
     const image=docker(['image','inspect','--format','{{.Id}}',env.MCP_CONTROL_BACKUP_IMAGE??'node:22-bookworm']);
     if(!/^sha256:[a-f0-9]{64}$/.test(image))fail('备份辅助镜像无效');
-    const archive=(volume:Volume,path:string,restore:boolean)=>{
+    const archive=async(volume:Volume,path:string,restore:boolean)=>{
       const fd=openSync(path,(restore?constants.O_RDONLY:constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL)|constants.O_NOFOLLOW,0o600);
       const name='mcp-data-backup-'+randomBytes(12).toString('hex');
       try{
         const command=['run','--rm','--pull','never','--name',name,'--network','none','--read-only','--cap-drop','ALL','--cap-add','DAC_OVERRIDE','--cap-add','CHOWN','--cap-add','FOWNER','--security-opt','no-new-privileges=true','--pids-limit','64','--user','0:0','--mount','type=volume,src='+volume.name+',dst=/data'+(restore?'':',readonly'),'-i',image,'tar','--numeric-owner','-C','/data',restore?'-xpf':'-cpf','-',...(restore?[]:['.'])];
-        const result=spawnSync('docker',[...args,...command],{stdio:restore?[fd,'ignore','pipe']:['ignore',fd,'pipe'],timeout:30*60*1000,killSignal:'SIGKILL',maxBuffer:128*1024,env:{PATH:process.env.PATH}});
-        if(result.status!==0||result.error)fail('数据卷归档操作失败；检查辅助容器与磁盘容量');
+        await new Promise<void>((resolve,reject)=>{
+          const child=spawn('docker',[...args,...command],{stdio:restore?[fd,'ignore','ignore']:['ignore',fd,'ignore'],signal:upgrade?.signal,timeout:30*60*1000,killSignal:'SIGKILL',env:{PATH:process.env.PATH}});
+          let failed=false;
+          child.once('error',()=>{failed=true;});
+          child.once('close',code=>{if(failed||code!==0)reject(Error('数据卷归档失败或已取消'));else resolve();});
+        });
+
       }finally{
         closeSync(fd);
         // A timed-out CLI must not leave an archiver using the data volume.
@@ -87,13 +98,15 @@ export async function pluginDataBackup(action:'backup'|'restore',database:string
           proof(v,owner);volumes.push(v);
         }
       }
+      if(!volumes.length&&internal)return {volumes:0,directory:null};
       if(!volumes.length||volumes.length>10)fail('没有可备份数据卷或数量超过限制');
       for(const allocation of allocations)if(!volumes.some(v=>v.kind===allocation.kind))fail('托管资源卷缺失');
       mkdirSync(directory,{mode:0o700});
       // Write manifest last. An interrupted backup is never accepted as a complete restore source.
       for(const v of volumes){
         const path=join(directory,v.file);
-        archive(v,path,false);
+        if(upgrade?.signal.aborted)fail('升级备份已取消');
+        await archive(v,path,false);
         v.bytes=lstatSync(path).size;
         v.sha256=await sha(path);
       }
@@ -104,8 +117,10 @@ export async function pluginDataBackup(action:'backup'|'restore',database:string
     const meta=join(directory,'manifest.json');
     if(!lstatSync(meta).isFile()||lstatSync(meta).size>64*1024)fail('备份清单无效');
     const manifest=JSON.parse(readFileSync(meta,'utf8')) as Backup;
-    if(manifest.schemaVersion!==1||manifest.pluginId!==id||manifest.owner!==owner||manifest.daemon!==daemon||
+    if(manifest.schemaVersion!==1||manifest.pluginId!==id||manifest.owner!==owner||(!portable&&manifest.daemon!==daemon)||
       manifest.pluginVersion!==record.registration.manifest.version||!Array.isArray(manifest.volumes)||!manifest.volumes.length||manifest.volumes.length>10)fail('备份与当前插件实例、版本或 Docker 守护进程不匹配');
+    if(portable&&(!/^[A-Za-z0-9:_-]{1,128}$/.test(manifest.daemon)||manifest.daemon===daemon||allocations.some(row=>row.daemon!==manifest.daemon)))fail('便携恢复要求源守护进程身份一致且与目标不同');
+    if(portable&&(docker(['container','ls','--all','--quiet','--filter','label='+runtimeLabel+'='+owner])||docker(['container','ls','--all','--quiet','--filter','label='+resourceLabel+'='+owner])))fail('目标存在插件或业务容器，拒绝便携恢复');
     if(new Set(manifest.volumes.map(v=>v.name)).size!==manifest.volumes.length)fail('备份包含重复数据卷');
     for(const allocation of allocations)if(!manifest.volumes.some(v=>v.kind===allocation.kind))fail('备份缺少托管资源卷');
     // Preflight all archives before creating any volume. Refuse existing targets;
@@ -126,8 +141,16 @@ export async function pluginDataBackup(action:'backup'|'restore',database:string
         const labels=['--label',v.label+'='+owner,...(v.kind?['--label',kindLabel+'='+v.kind]:[])];
         docker(['volume','create','--driver','local',...labels,v.name]);
         created.push(v);proof(v,owner);
-        archive(v,join(directory,v.file),true);
+        await archive(v,join(directory,v.file),true);
       }
+      if(portable)store.pluginAccessWrite(db=>{
+        const current=db.prepare("SELECT runtime_owner,runtime_revision,desired_state,container_daemon FROM mcp_plugins WHERE id=?").get(id);
+        if(!current||current.runtime_owner!==owner||current.runtime_revision!==record.revision||current.desired_state!=='disabled'||current.container_daemon)fail('恢复过程中插件登记发生变化');
+        const updated=db.prepare("UPDATE mcp_plugin_resources SET daemon=? WHERE runtime_owner=? AND mode='managed' AND daemon=?").run(daemon,owner,manifest.daemon);
+        if(Number(updated.changes)!==allocations.length)fail('恢复过程中资源登记发生变化');
+        db.prepare("UPDATE mcp_plugins SET runtime_revision=runtime_revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?").run(id);
+        db.prepare("INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,event,detail) VALUES(?,?,?,?)").run(id,owner,'portable_restored',String(manifest.createdAt).slice(0,64));
+      });
     }catch(error){
       // Only volumes created by this invocation are candidates for cleanup.
       // The original backup remains untouched, even if cleanup cannot complete.
@@ -135,12 +158,12 @@ export async function pluginDataBackup(action:'backup'|'restore',database:string
       throw error;
     }
     return {volumes:manifest.volumes.length,directory};
-  }finally{release?.();await store.close();rmSync(configDir,{recursive:true,force:true});}
+  }finally{release?.();if(!internal)await store.close();rmSync(configDir,{recursive:true,force:true});}
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const [action,database,id,directory,...extra]=process.argv.slice(2);
-  if((action!=='backup'&&action!=='restore')||!database||!id||!directory||extra.length){
-    console.error('用法：plugin-data-backup <backup|restore> <registry.sqlite> <plugin-id> <directory>');process.exitCode=1;
+  if((action!=='backup'&&action!=='restore'&&action!=='restore-portable')||!database||!id||!directory||extra.length){
+    console.error('用法：plugin-data-backup <backup|restore|restore-portable> <registry.sqlite> <plugin-id> <directory>');process.exitCode=1;
   }else pluginDataBackup(action,database,id,directory).then(result=>console.log(JSON.stringify(result))).catch(error=>{console.error(error instanceof Error?error.message:'数据备份/恢复失败');process.exitCode=1;});
 }

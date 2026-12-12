@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {randomBytes,generateKeyPairSync,createHash,sign} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
-import {mkdtemp, mkdir, writeFile, rm} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -91,7 +91,7 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   }
  }
  let log='';
- control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...(licenseTest?{MCP_CONTROL_INSTALLATION_ID:fixture,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(makeLicense([pluginId],Date.now()-5000)),MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:licenseKeys.publicKey.export({type:'spki',format:'pem'}).toString()}:{}),...(signed?{MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:'1',MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
+ control=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',MCP_CONTROL_SQLITE_PATH:path,MCP_CONTROL_ADMIN_TOKEN:token,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...(licenseTest?{MCP_CONTROL_INSTALLATION_ID:fixture,MCP_CONTROL_PLUGIN_LICENSE:JSON.stringify(makeLicense([pluginId],Date.now()-5000)),MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY:licenseKeys.publicKey.export({type:'spki',format:'pem'}).toString()}:{}),...(signed?{MCP_CONTROL_UPGRADE_BACKUP_DIR:join(dir,'checkpoints'),MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:'1',MCP_CONTROL_PLUGIN_OFFLINE:'1',MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([pair.publicKey.export({type:'spki',format:'der'}).toString('base64')])}:{}),...(managed?{MCP_CONTROL_MANAGED_RESOURCES:'1',MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex')}:{})},stdio:['ignore','pipe','pipe']});
  control.stdout.on('data',b=>log+=b);control.stderr.on('data',b=>log+=b);
  for(let i=0;i<100;i++){const m=/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(log);if(m){origin=m[1];break;}if(control.exitCode!==null)break;await sleep(100);}
  assert.ok(origin,log);
@@ -178,8 +178,10 @@ process.once('SIGTERM',()=>{server.closeAllConnections();server.close(()=>proces
   const upgrade='plugins/'+pluginId+'/releases/upgrade';
   const updated=await admin(upgrade,'POST',{version:'1.1.0',confirmBackwardCompatible:true});
   assert.equal(updated.status,'succeeded');assert.equal(await count(),'4');
+  assert.ok(updated.checkpoint);const checkpoint=JSON.parse(await readFile(join(updated.checkpoint,'manifest.json'),'utf8'));assert.equal(checkpoint.pluginVersion,'1.0.0');assert.equal(checkpoint.owner,owner);assert.ok(checkpoint.volumes.length>0);
   const rolled=await admin(upgrade,'POST',{version:'1.2.0',confirmBackwardCompatible:true},503);
   assert.equal(rolled.status,'rolled_back');
+  assert.ok(rolled.checkpoint&&rolled.checkpoint!==updated.checkpoint);
   assert.equal((await admin('plugins/'+pluginId)).manifest.version,'1.1.0');
   assert.equal(await count(),'6');
   console.log('PASS signed container update and automatic health-failure rollback preserve volume and key');

@@ -155,6 +155,7 @@ export async function aggregateMcp(
       if(!refresh)sameTarget(existing,target);
       session.channels.delete(pluginId);
       session.discovery?.delete(pluginId);
+      for(const map of [session.uiResources,session.resources])if(map)for(const [uri,entry] of map)if(entry.pluginId===pluginId)map.delete(uri);
     }
     const channel: Channel = {target: {url: target.url, identity: target.identity}};
     const reply = await post(pluginId,target, channel, {id: 1, method: 'initialize', params: {
@@ -163,6 +164,7 @@ export async function aggregateMcp(
     const version = object(reply?.result)?.protocolVersion;
     if (!supported(version)) throw new Fault(502, '上游 MCP 初始化失败或协议版本不兼容');
     channel.protocol = version;
+    channel.capabilities=object(object(reply?.result)?.capabilities)??{};
     // Recheck revocation/state after the upstream handshake before sending its next request.
     const admitted = await targetOf(pluginId);
     sameTarget(channel, admitted);
@@ -177,7 +179,7 @@ export async function aggregateMcp(
   }
 
   const rpc = async (pluginId: string, method: string, params: Rpc = {}) => {
-    const channel = await channelFor(pluginId,method==='tools/list');
+    const channel = await channelFor(pluginId,method.endsWith('/list'));
     const target = await targetOf(pluginId);
     sameTarget(channel, target);
     const response = await post(pluginId,target, channel, {id: 2, method, params});
@@ -185,6 +187,49 @@ export async function aggregateMcp(
     sameTarget(channel,await targetOf(pluginId));
     return response;
   };
+
+  async function discoverCapability(kind:'resources'|'prompts'){
+    const ids=await candidates(),lists=new Map<string,Rpc[]>();
+    const failures:{pluginId:string;reason:string}[]=[];
+    let next=0,count=0,bytes=0;
+    const worker=async()=>{
+      while(next<ids.length){
+        const pluginId=ids[next++]!;
+        try{
+          const channel=await channelFor(pluginId,true);
+          if(!Object.hasOwn(channel.capabilities??{},kind))continue;
+          const entries:Rpc[]=[];let cursor:string|undefined;
+          for(let page=0;page<MAX_PAGES;page++){
+            const reply=await rpc(pluginId,kind+'/list',cursor?{cursor}:{});
+            const payload=object(reply.result);
+            if(!Array.isArray(payload?.[kind]))throw new Fault(502,'上游 '+kind+' 列表无效');
+            for(const item of payload[kind] as unknown[]){
+              const entry=object(item);
+              if(!entry||typeof entry.name!=='string'||!entry.name||entry.name.length>512)throw new Fault(502,'上游 '+kind+' 定义无效');
+              if(kind==='resources'&&(typeof entry.uri!=='string'||!entry.uri||entry.uri.length>2048||!URL.canParse(entry.uri)))throw new Fault(502,'上游资源 URI 无效');
+              if(kind==='prompts'&&!TOOL_NAME.test(pluginId+'--'+entry.name))throw new Fault(502,'上游提示词名称无效');
+              if(++count>MAX_TOOLS||(bytes+=Buffer.byteLength(JSON.stringify(entry))+1)>MAX_RESPONSE_BYTES)throw new Fault(413,'聚合 '+kind+' 超过上限');
+              entries.push(entry);
+            }
+            if(payload.nextCursor===undefined)break;
+            if(typeof payload.nextCursor!=='string'||!payload.nextCursor||payload.nextCursor===cursor||payload.nextCursor.length>2048||page===MAX_PAGES-1)throw new Fault(502,'上游列表分页无效');
+            cursor=payload.nextCursor;
+          }
+          sameTarget(channel,await targetOf(pluginId));
+          lists.set(pluginId,entries);
+        }catch(failure){
+          if(!(failure instanceof Fault)||![429,502,503,504].includes(failure.status))throw failure;
+          failures.push({pluginId,reason:failure instanceof PluginUnavailable?'未就绪':'发现失败'});
+        }
+      }
+    };
+    const outcomes=await Promise.allSettled(Array.from({length:Math.min(4,ids.length)},worker));
+    const rejected=outcomes.find(o=>o.status==='rejected');
+    if(rejected?.status==='rejected')throw rejected.reason;
+    const entries:{pluginId:string;entry:Rpc}[]=[];
+    for(const pluginId of ids)for(const entry of lists.get(pluginId)??[])entries.push({pluginId,entry});
+    return {entries,failures};
+  }
 
   if (method === 'initialize' && isInitialize(request)) {
     if (session.initialized) return error(-32600, '会话已初始化');
@@ -197,9 +242,9 @@ export async function aggregateMcp(
     if(object(extension))session.uiCapability=object(extension);
     res.set('Mcp-Session-Id', session.id);
     return result({
-      protocolVersion: session.protocol, capabilities: {tools: {},...(session.uiCapability&&{resources:{}})},
+      protocolVersion: session.protocol, capabilities: {tools: {},resources:{},prompts:{}},
       serverInfo: {name: 'mcp-suite-gateway', version: '1.0.0'},
-      instructions: '支持 tools/list、tools/call、MCP Apps UI 资源和 ping。聚合接口不支持批处理、服务端推送、进度、任务或客户端能力回调。',
+      instructions: '支持工具、静态资源、MCP Apps UI 资源、提示词及 ping。聚合接口不支持资源模板、批处理、服务端推送、进度、任务或客户端能力回调。',
     });
   }
   const header = req.get('mcp-protocol-version');
@@ -213,7 +258,50 @@ export async function aggregateMcp(
   if (method === 'ping') return result({});
   if (!session.ready) return error(-32600, '会话尚未完成初始化');
   try {
-    if (method === 'tools/list'||method==='resources/list') {
+    if(method==='prompts/list'){
+      if(params?.cursor!==undefined)return error(-32602,'聚合提示词列表不接受游标');
+      const {entries,failures}=await discoverCapability('prompts');
+      const names=new Set<string>(),prompts:Rpc[]=[];
+      for(const {pluginId,entry} of entries){
+        const name=pluginId+'--'+entry.name;
+        if(names.has(name))throw new Fault(502,'上游提示词名称重复');
+        names.add(name);prompts.push({...entry,name});
+      }
+      return result({prompts,...(failures.length&&{_meta:{'mcp-suite/discoveryFailures':failures}})});
+    }
+    if(method==='prompts/get'){
+      const name=params?.name;
+      if(typeof name!=='string'||!TOOL_NAME.test(name)||!name.includes('--'))return error(-32602,'无效的聚合提示词名称');
+      const separator=name.indexOf('--'),pluginId=name.slice(0,separator),local=name.slice(separator+2);
+      if(!pluginId||!local||(params?.arguments!==undefined&&(!object(params.arguments)||Object.values(params.arguments as Rpc).some(v=>typeof v!=='string'))))return error(-32602,'无效的提示词参数');
+      const channel=await channelFor(pluginId);
+      if(!Object.hasOwn(channel.capabilities??{},'prompts'))return error(-32601,'上游未声明提示词能力');
+      const reply=await rpc(pluginId,method,{name:local,...(params?.arguments!==undefined&&{arguments:params.arguments})});
+      return reply.error?error(-32000,'上游提示词读取失败'):result(reply.result);
+    }
+    if(method==='resources/list'){
+      if(params?.cursor!==undefined)return error(-32602,'聚合资源列表不接受游标');
+      const {entries,failures}=await discoverCapability('resources');
+      const mapping=new Map<string,{pluginId:string;uri:string}>();
+      const resources=new Map<string,Rpc>();
+      const eligible=new Set(await candidates());
+      for(const [uri,v] of session.uiResources??[]){
+        if(!eligible.has(v.pluginId))continue;
+        try{await channelFor(v.pluginId);resources.set(uri,{uri,name:v.name,mimeType:APP_MIME});}
+        catch(failure){if(!(failure instanceof Fault)||![404,429,502,503,504].includes(failure.status))throw failure;}
+      }
+      for(const {pluginId,entry} of entries){
+        const source=String(entry.uri),isUi=uiUri(source);
+        const uri=(isUi?'ui://mcp-suite/':'mcp-suite://resource/')+pluginId+'/'+Buffer.from(source).toString('base64url');
+        if(mapping.has(uri))throw new Fault(502,'上游资源 URI 重复');
+        mapping.set(uri,{pluginId,uri:source});
+        resources.set(uri,{...entry,uri});
+      }
+      if(resources.size>MAX_TOOLS||Buffer.byteLength(JSON.stringify([...resources.values()]))>MAX_RESPONSE_BYTES)throw new Fault(413,'聚合资源列表超过上限');
+      session.resources=mapping;
+      return result({resources:[...resources.values()],...(failures.length&&{_meta:{'mcp-suite/discoveryFailures':failures}})});
+    }
+    if (method === 'tools/list') {
       if (params?.cursor !== undefined) return error(-32602, '聚合工具列表不接受游标');
       const tools:Rpc[]=[];
       const names=new Set<string>();
@@ -233,6 +321,8 @@ export async function aggregateMcp(
         cache.delete(pluginId);
         const finish=budget.discovery(target.identity);
         try{
+        const channel=await channelFor(pluginId,true);
+        if(!Object.hasOwn(channel.capabilities??{},'tools')){finish(true);return {tools:[],identity:target.identity};}
         const list:Rpc[]=[];let cursor:string|undefined,bytes=0;
         for(let page=0;page<MAX_PAGES;page++){
           const reply=await rpc(pluginId,'tools/list',cursor?{cursor}:{});
@@ -299,21 +389,24 @@ export async function aggregateMcp(
       }
       const diagnostic=failures.length?{_meta:{'mcp-suite/discoveryFailures':failures.sort((a,b)=>a.pluginId.localeCompare(b.pluginId))}}:{};
       session.uiResources=uiResources;
-      if(method==='resources/list')return result({resources:[...uiResources].map(([uri,v])=>({uri,name:v.name,mimeType:APP_MIME})),...diagnostic});
       return result({tools,...diagnostic});
     }
     if(method==='resources/read'){
       const uri=params?.uri;
       if(typeof uri!=='string')return error(-32602,'需要资源 URI');
-      const mapped=session.uiResources?.get(uri);
-      if(!mapped)return error(-32602,'资源未通过当前会话工具发现');
+      const mapped=session.uiResources?.get(uri)??session.resources?.get(uri);
+      if(!mapped)return error(-32602,'资源未通过当前会话发现');
       const reply=await rpc(mapped.pluginId,method,{uri:mapped.uri});
-      const payload=object(reply.result);
-      if(reply.error||!Array.isArray(payload?.contents)||payload.contents.length!==1)return error(-32000,'上游 UI 资源读取失败');
-      const content=object(payload.contents[0]);
-      if(!content||content.uri!==mapped.uri||content.mimeType!==APP_MIME||
-        (typeof content.text==='string')===(typeof content.blob==='string'))return error(-32000,'上游 UI 资源格式无效');
-      return result({...payload,contents:[{...content,uri}]});
+      const payload=object(reply.result),ui=uiUri(mapped.uri);
+      if(reply.error||!Array.isArray(payload?.contents)||!payload.contents.length||(ui&&payload.contents.length!==1))return error(-32000,'上游资源读取失败');
+      const contents:Rpc[]=[];
+      for(const item of payload.contents){
+        const content=object(item);
+        if(!content||content.uri!==mapped.uri||(ui&&content.mimeType!==APP_MIME)||
+          (typeof content.text==='string')===(typeof content.blob==='string'))return error(-32000,'上游资源格式无效');
+        contents.push({...content,uri});
+      }
+      return result({...payload,contents});
     }
     if (method === 'tools/call') {
       const name = typeof params?.name === 'string' ? params.name : '';

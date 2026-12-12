@@ -1,3 +1,6 @@
+import {isAbsolute,join} from 'node:path';
+import {mkdirSync,lstatSync} from 'node:fs';
+import {pluginDataBackup} from './plugin-data-backup.js';
 import {setTimeout as sleep} from 'node:timers/promises';
 import type {
   PluginDesiredState, PluginManifest, PluginObservedState, PluginRegistration,
@@ -6,11 +9,17 @@ import type {Store} from './db.js';
 import {Fault} from './model.js';
 import {PluginConfig,pluginMasterKey} from './plugin-config.js';
 import type {PluginTrustPolicy} from './plugin-trust.js';
+import {ContainerReconciler} from './plugin-container-reconciler.js';
+import {PluginResourcePool,resourcePoolKinds} from './plugin-resource-pool.js';
+import type {ResourceKind} from './plugin-resource-address.js';
 import {PluginDockerDriver} from './plugin-docker.js';
 
 export type PluginTarget = {mcpUrl?: string; appUrl?: string; upstreamToken?: string};
 export type PluginRuntimeOptions = {
   masterKey?: Buffer;
+  poolKinds?:readonly ResourceKind[];
+  upgradeBackupDir?:string;
+  backupEnv?:NodeJS.ProcessEnv;
   docker?: PluginDockerDriver;
   pollMs?: number;
   healthTimeoutMs?: number;
@@ -31,8 +40,12 @@ export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptio
   const managed=env.MCP_CONTROL_MANAGED_RESOURCES;
   if(managed!==undefined&&managed!=='0'&&managed!=='1')throw new Error('MCP_CONTROL_MANAGED_RESOURCES 须为 0 或 1');
   if(managed==='1'&&enabled!=='1')throw new Error('托管资源需要启用 Docker');
+  const upgradeBackupDir=env.MCP_CONTROL_UPGRADE_BACKUP_DIR||undefined;
+  if(upgradeBackupDir&&!isAbsolute(upgradeBackupDir))throw Error('升级备份目录须为绝对路径');
   return {
+    upgradeBackupDir,backupEnv:env,
     masterKey: pluginMasterKey(env),
+    poolKinds: resourcePoolKinds(env.MCP_CONTROL_RESOURCE_POOL_KINDS),
     docker: enabled === '1'
       ? new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock',undefined,managed==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined,offline==='1')
       : undefined,
@@ -87,8 +100,11 @@ async function probe(url: string, target: PluginTarget, signal: AbortSignal) {
 
 export class PluginRuntimeController {
   readonly config: PluginConfig;
+  readonly pool:PluginResourcePool;
+  private readonly container:ContainerReconciler;
   private readonly observations = new Map<string, Observation>();
   private readonly jobs = new Map<string, Promise<void>>();
+  private readonly checkpoints=new Set<Promise<unknown>>();
   private readonly maxJobs=8;
   private schedulingCursor=0;
   private readonly pollMs: number;
@@ -100,6 +116,8 @@ export class PluginRuntimeController {
 
   constructor(private readonly store: Store, private readonly options: PluginRuntimeOptions = {}) {
     this.config = new PluginConfig(store, options.masterKey);
+    this.pool=new PluginResourcePool(store,this.config,options.poolKinds??[]);
+    this.container=new ContainerReconciler(store,this.config,this.pool,options.docker);
     this.pollMs = options.pollMs ?? 5000;
     this.healthTimeoutMs = options.healthTimeoutMs ?? 2000;
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000, 10_000];
@@ -127,7 +145,7 @@ export class PluginRuntimeController {
     if (!this.shutdown || this.shutdown.signal.aborted) return;
     this.shutdown.abort();
     try {
-      await Promise.all(this.jobs.values());
+      await Promise.allSettled([...this.jobs.values(),...this.checkpoints]);
       this.options.docker?.close();
     } finally {
       this.release?.();
@@ -202,7 +220,7 @@ export class PluginRuntimeController {
     const current = () => {
       if (signal.aborted || !same(record, this.store.getPluginRuntime(id))) throw new Fault(409, '插件运行期望已变更');
     };
-    const {registration: {manifest, desiredState}, owner, revision, containerDaemon} = record;
+    const {registration: {manifest, desiredState}, owner, revision} = record;
     const docker = this.options.docker;
     try {
       let hostPort: number | undefined;
@@ -220,36 +238,15 @@ export class PluginRuntimeController {
         if(!this.store.notePluginObservation(id,owner,revision,phase,observed.failures))throw new Fault(409,'插件运行期望已变更');
       }
       let configuration:ReturnType<PluginConfig['runtime']>|undefined;
-      if (manifest.runtime.kind === 'container' && docker) {
-        const daemon = await docker.daemon();
-        current();
-        if (containerDaemon && containerDaemon !== daemon) throw new Fault(503, '当前 Docker 守护进程与登记记录不一致');
-        const mark = (identity: string | null) => {
-          const updated = this.store.notePluginContainer(id, owner, revision, identity);
-          if (!updated) throw new Fault(409, '插件运行期望已变更');
-        };
-        if (desiredState === 'disabled'||blocked) {
-          await docker.stop(owner, current,manifest.permissions?.network==='private');
-          const resources=this.config.managed(id,daemon,false,false);
-          if(resources.length)await docker.stopResources(owner,resources,current);
-          current();
-          if (containerDaemon) mark(null);
+      if(manifest.runtime.kind==='container'&&docker){
+        const outcome=await this.container.reconcile(record,current,Boolean(blocked));
+        if(outcome.state==='stopped'){
           if(blocked)throw blocked;
           if(!this.store.notePluginObservation(id,owner,revision,'stopped',0))throw new Fault(409,'插件运行期望已变更');
-          Object.assign(observed, {state: 'stopped', checked: Date.now(), error: undefined});
+          Object.assign(observed,{state:'stopped',checked:Date.now(),error:undefined});
           return;
         }
-        // Bind the daemon before the first managed side effect; the stop path must
-        // confirm both the application and resources before clearing this fence.
-        const resources=this.config.managed(id,daemon,docker.managesResources===true);
-        if(resources.length&&!containerDaemon)mark(daemon);
-        current();
-        configuration=this.config.runtime(id);
-        const network=resources.length?await docker.ensureResources(owner,resources,current):undefined;
-        current();
-        hostPort = await docker.ensure(owner, revision, manifest.runtime, manifest.resources, configuration.env,
-          current, () => {if (!containerDaemon) mark(daemon);},network,manifest.permissions?.network==='private');
-        current();
+        hostPort=outcome.hostPort;configuration=outcome.configuration;
       }
       if(manifest.runtime.kind==='remote'&&desiredState==='enabled')configuration=this.config.runtime(id);
       const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort);
@@ -387,6 +384,20 @@ export class PluginRuntimeController {
       try{await sleep(100,undefined,{signal});}catch{throw new Fault(409,'插件运行控制器已停止');}
       this.schedule(id);
     }
+  }
+
+  async checkpointUpgrade(id:string,operationId:string){
+    const root=this.options.upgradeBackupDir;
+    if(!root||this.store.getPlugin(id).manifest.runtime.kind!=='container')return null;
+    if(!this.shutdown||this.shutdown.signal.aborted||!this.release)throw new Fault(503,'运行控制器未启动');
+    if(!/^[a-f0-9-]{36}$/.test(operationId))throw new Fault(400,'升级操作 ID 无效');
+    mkdirSync(root,{recursive:true,mode:0o700});
+    const stat=lstatSync(root);
+    if(!stat.isDirectory()||(stat.mode&0o077)!==0)throw new Fault(503,'升级备份目录必须是仅所有者可访问的目录');
+    const task=pluginDataBackup('backup',this.store,id,join(root,operationId),this.options.backupEnv??process.env,{operationId,signal:this.shutdown.signal});
+    this.checkpoints.add(task);
+    try{return await task;}catch{throw new Fault(503,'升级前冷备份失败，未切换插件版本');}
+    finally{this.checkpoints.delete(task);}
   }
 
   async restart(id: string) {
