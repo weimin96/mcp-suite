@@ -42,10 +42,18 @@ export type PluginManifest = {
   artifacts?: {path:string;keyHeader?:string};
   configMigration?: {fromVersion:string;rename:Record<string,string>};
   dataSchema?: {writeVersion:number;readVersions:number[]};
+  readiness?: {
+    requiredTools?:string[];
+    uiResources?:string[];
+    selfTest?:{method:'GET';path:string;readOnly:true};
+  };
 };
 export type PluginDesiredState = 'disabled' | 'enabled';
 export type PluginObservedState = 'not_managed' | 'stopped' | 'starting' | 'ready' | 'stopping' | 'error';
 export type PluginRegistration = {
+  /** Management snapshot, independent of the runtime generation. */
+  owner:string;
+  configRevision:number;
   manifest: PluginManifest;
   desiredState: PluginDesiredState;
   observedState: PluginObservedState;
@@ -161,7 +169,7 @@ function readConfig(value: unknown): PluginConfigField[] {
     const field = `config[${index}]`;
     const {key, type, required, label, default: initial, min, max, options} =
       object(entry, field, ['key', 'type', 'required', 'label', 'default', 'min', 'max', 'options']);
-    if (typeof key !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || key === 'constructor' || key.startsWith('MCP_RESOURCE_') || seen.has(key)) {
+    if (typeof key !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || key === 'constructor' || key.startsWith('MCP_RESOURCE_') || key.startsWith('MCP_WORKLOAD_') || seen.has(key)) {
       invalid(`${field}.key`, '须为唯一且有效的配置键');
     }
     if (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'secret') {
@@ -225,8 +233,34 @@ function readResources(value: unknown): PluginResources {
   return result;
 }
 
+function readReadiness(value:unknown, hasMcp:boolean):NonNullable<PluginManifest['readiness']> {
+  const fields = object(value,'readiness',['requiredTools','uiResources','selfTest']);
+  const result:NonNullable<PluginManifest['readiness']>={};
+  for(const key of ['requiredTools','uiResources'] as const){
+    const list=fields[key];
+    if(list===undefined)continue;
+    const tools=key==='requiredTools';
+    if(!hasMcp || !Array.isArray(list) || !list.length || list.length>(tools?128:16) ||
+      new Set(list).size!==list.length || !Array.from(list).every(item=>typeof item==='string' &&
+        (tools?/^[A-Za-z0-9_.-]{1,128}$/.test(item):item.length<=1024 && /^ui:\/\/[^\s\u0000-\u001f\u007f]+$/.test(item)))) {
+      invalid('readiness.'+key,'须为支持 MCP 的插件声明唯一有效的就绪检查项');
+    }
+    result[key]=[...list];
+  }
+  if(fields.selfTest!==undefined){
+    const {method,path,readOnly}=object(fields.selfTest,'readiness.selfTest',['method','path','readOnly']);
+    const absolute=runtimePath(path,'readiness.selfTest.path');
+    if(method!=='GET'||readOnly!==true||!absolute.startsWith('/')||absolute==='/') {
+      invalid('readiness.selfTest','只支持插件内明确声明只读的 GET 自检路径');
+    }
+    result.selfTest={method,path:absolute,readOnly};
+  }
+  if(!Object.keys(result).length)invalid('readiness','须声明至少一项就绪条件');
+  return result;
+}
+
 export function validatePluginManifest(value: unknown): PluginManifest {
-  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions','artifacts','configMigration','dataSchema']);
+  const input = object(value, 'manifest', ['schemaVersion', 'id', 'version', 'name', 'capabilities', 'runtime', 'config', 'resources', 'permissions','artifacts','configMigration','dataSchema','readiness']);
   const {schemaVersion, id, version, name, capabilities, runtime, config, resources, permissions,artifacts,configMigration,dataSchema} = input;
   if (schemaVersion !== PLUGIN_MANIFEST_SCHEMA_VERSION) invalid('schemaVersion', '当前仅支持 1');
   if (!isPluginId(id)) invalid('id', '须为 1–96 位小写字母和数字，可用点、连字符或下划线分段');
@@ -271,7 +305,7 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     if(typeof fromVersion!=='string'||fromVersion.length>128||!semver.test(fromVersion)||fromVersion===version)invalid('configMigration.fromVersion','须为不同的来源版本');
     if(!rename||typeof rename!=='object'||Object.getPrototypeOf(rename)!==Object.prototype)invalid('configMigration.rename','须为配置键映射');
     const entries=Object.entries(rename);
-    const validKey=(key:unknown):key is string=>typeof key==='string'&&/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)&&key!=='constructor'&&key!==PLUGIN_UPSTREAM_TOKEN_KEY&&!key.startsWith('MCP_RESOURCE_');
+    const validKey=(key:unknown):key is string=>typeof key==='string'&&/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)&&key!=='constructor'&&key!==PLUGIN_UPSTREAM_TOKEN_KEY&&!key.startsWith('MCP_RESOURCE_')&&!key.startsWith('MCP_WORKLOAD_');
     if(!entries.length||entries.length>32||entries.some(([from,to])=>!validKey(from)||!validKey(to)||from===to||!parsedConfig?.some(f=>f.key===to))||new Set(entries.map(([,to])=>to)).size!==entries.length)invalid('configMigration.rename','须为一对一的有效配置键映射');
     parsedMigration={fromVersion,rename:Object.fromEntries(entries) as Record<string,string>};
   }
@@ -285,6 +319,7 @@ export function validatePluginManifest(value: unknown): PluginManifest {
   return {
     schemaVersion, id, version, ...(name !== undefined && {name}), capabilities: [...capabilities],
     runtime: parsedRuntime,
+    ...(input.readiness!==undefined&&{readiness:readReadiness(input.readiness,capabilities.includes('mcp'))}),
     ...(parsedConfig!==undefined&&{config:parsedConfig}),
     ...(parsedMigration!==undefined&&{configMigration:parsedMigration}),
     ...(parsedDataSchema!==undefined&&{dataSchema:parsedDataSchema}),

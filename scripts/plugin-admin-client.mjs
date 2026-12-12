@@ -1,3 +1,4 @@
+import {pluginManagementTag} from '../packages/plugin-sdk/src/index.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {setTimeout as sleep} from 'node:timers/promises';
 
@@ -20,10 +21,10 @@ export function adminClient(base, token) {
     throw new Error('MCP_PLUGIN_CONTROL_URL 须显式指定 loopback 控制面地址和端口');
   }
   if (!token) throw new Error('请设置 MCP_CONTROL_ADMIN_TOKEN');
-  return async (path, method = 'GET', body, accepted = []) => {
+  return async (path, method = 'GET', body, accepted = [], expected) => {
     const res = await fetch(url.origin + path, {
       method, redirect: 'error', signal: AbortSignal.timeout(5_000),
-      headers: {authorization: `Bearer ${token}`, ...(body !== undefined && {'content-type': 'application/json'})},
+      headers: {...(expected && {'If-Match':pluginManagementTag(expected)}), authorization: `Bearer ${token}`, ...(body !== undefined && {'content-type': 'application/json'})},
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const json = await res.json().catch(() => undefined);
@@ -53,8 +54,9 @@ export async function registerPlugin(admin, manifest) {
   return record;
 }
 
-export async function setPluginState(admin, id, desiredState) {
-  return (await admin(`${plugins}/${id}/desired-state`, 'PUT', {desiredState})).json;
+export async function setPluginState(admin, id, desiredState, expected) {
+  const snapshot=expected??(await admin(plugins+'/'+id)).json;
+  return (await admin(`${plugins}/${id}/desired-state`, 'PUT', {desiredState}, [], snapshot)).json;
 }
 
 export async function waitForPlugin(admin, id, timeoutMs = 30_000) {

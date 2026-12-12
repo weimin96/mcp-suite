@@ -11,7 +11,8 @@ import {RegistryRepository} from './registry.js';
 import {RuntimeObservationRepository} from './runtime-observations.js';
 import {ShareRepository} from './shares.js';
 
-const APP_ID=0x4d435053; // MCPS. Do not initialize or migrate an unrelated SQLite database.
+import {CONTROL_APPLICATION_ID as APP_ID,CONTROL_SCHEMA_VERSION,supportedControlSchema} from './control-schema.js';
+import type {PluginPrecondition} from './plugin-preconditions.js';
 export function sqlitePath(env:NodeJS.ProcessEnv):string {
   if(env.MCP_CONTROL_DATABASE_URL)
     throw new Error('请用旧版本导出注册表，移除旧数据库 URL，设置 MCP_CONTROL_SQLITE_PATH 并导入快照');
@@ -44,9 +45,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8||version===9||version===10||version===11||version===12||version===13||version===14||version===15||version===16||version===17||version===18)) {
+        if(owner===APP_ID && supportedControlSchema(version)) {
           this.checkState();
-          if(version===18)return;
+          if(version===CONTROL_SCHEMA_VERSION)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -71,7 +72,8 @@ export class Store {
         if(version<16)db.exec(readFileSync(new URL('../sql/016-plugin-call-leases.sql',import.meta.url),'utf8'));
         if(version<17)db.exec(readFileSync(new URL('../sql/017-plugin-archive-verification.sql',import.meta.url),'utf8'));
         if(version<18)db.exec(readFileSync(new URL('../sql/018-plugin-key-space.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=18');
+        if(version<19)db.exec(readFileSync(new URL('../sql/019-plugin-management.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version='+CONTROL_SCHEMA_VERSION);
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -174,12 +176,13 @@ export class Store {
       events:db.prepare('SELECT seq,event,runtime_owner AS owner,runtime_revision AS revision,detail,occurred_at AS occurredAt FROM mcp_plugin_events WHERE plugin_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(id,before,limit)}));
   }
   getPluginRuntime(id:string){return this.plugins.runtime(id);}
-  restartPlugin(id:string){return this.write(()=>this.plugins.restart(id));}
+  listPluginRuntimes(window?:{limit:number;offset:number}){return this.plugins.runtimes(window);}
+  restartPlugin(id:string,expected?:PluginPrecondition){return this.write(()=>this.plugins.restart(id,expected));}
   listPlugins(){return this.plugins.list();}
   getPlugin(id:string){return this.plugins.get(id);}
   registerPlugin(manifest:PluginManifest){return this.write(()=>this.plugins.register(manifest));}
-  setPluginDesiredState(id:string,state:PluginDesiredState){return this.write(()=>this.plugins.setDesiredState(id,state));}
-  unregisterPlugin(id:string,owner?:string,revision?:number){return this.write(()=>this.plugins.unregister(id,owner,revision));}
+  setPluginDesiredState(id:string,state:PluginDesiredState,expected?:PluginPrecondition){return this.write(()=>this.plugins.setDesiredState(id,state,expected));}
+  unregisterPlugin(id:string,owner?:string,revision?:number,expected?:PluginPrecondition){return this.write(()=>this.plugins.unregister(id,owner,revision,expected));}
 
   private get observations(){return new RuntimeObservationRepository(this.db);}
   async heartbeat(product:ControlProduct,heartbeat:RuntimeHeartbeat){

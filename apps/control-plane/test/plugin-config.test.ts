@@ -1,3 +1,4 @@
+import {CONTROL_SCHEMA_VERSION} from '../src/control-schema.js';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {chmod,mkdtemp,readFile,rm} from 'node:fs/promises';
@@ -52,6 +53,7 @@ test('configuration is transactional, frozen writes are rejected, and secrets re
   store.registerPlugin(manifest);
   store.registerPlugin({...manifest,id:'second.plugin'});
   assert.notEqual(store.getPluginRuntime(manifest.id).owner,store.getPluginRuntime('second.plugin').owner);
+  assert.deepEqual(store.listPluginRuntimes({limit:1,offset:1}),[{...store.getPluginRuntime('second.plugin'),hasManaged:false}]);
   const secret = randomBytes(24).toString('hex');
   const masterKey = randomBytes(32);
   assert.deepEqual(pluginMasterKey({MCP_CONTROL_PLUGIN_MASTER_KEY:masterKey.toString('hex')}), masterKey);
@@ -83,7 +85,7 @@ test('configuration is transactional, frozen writes are rejected, and secrets re
   assert.throws(() => new PluginConfig(restored,randomBytes(32)).runtime(manifest.id), /无法解密/);
 });
 
-test('v6 and v7 SQLite snapshots preserve manifests and migrate to v10', async t => {
+test('v6 and v7 SQLite snapshots preserve manifests and migrate to the current schema', async t => {
   const dir = await mkdtemp(join(tmpdir(),'mcp-plugin-upgrade-'));
   t.after(() => rm(dir,{recursive:true,force:true}));
   for (const version of [6,7]) {
@@ -109,8 +111,19 @@ test('v6 and v7 SQLite snapshots preserve manifests and migrate to v10', async t
       assert.equal(store.getPlugin('legacy').desiredState,'enabled');
       assert.deepEqual(store.getPlugin('legacy').manifest.runtime,{kind:'container',image:'sample:1'});
       assert.match(store.getPluginRuntime('legacy').owner,/^[a-f0-9]{32}$/);
-      assert.equal(store.pluginAccessRead(db=>db.prepare('PRAGMA user_version').get()?.user_version),18);
+      assert.equal(store.pluginAccessRead(db=>db.prepare('PRAGMA user_version').get()?.user_version),CONTROL_SCHEMA_VERSION);
       assert.equal(store.pluginAccessRead(db=>db.prepare('SELECT count(*) AS count FROM mcp_plugin_keys').get()?.count),0);
     } finally {await store.close();}
   }
+});
+
+test('readiness is a bounded MCP contract or an explicit plugin-local read-only check',()=>{
+  const readiness={requiredTools:['reports.read'],uiResources:['ui://reports/index.html'],selfTest:{method:'GET',path:'/ready',readOnly:true}};
+  assert.deepEqual(validatePluginManifest({...input,readiness}).readiness,readiness);
+  for(const candidate of [{},{requiredTools:[]},{requiredTools:['a','a']},{uiResources:['https://example.test']},
+    {selfTest:{method:'GET',path:'/',readOnly:true}},{selfTest:{method:'POST',path:'/ready',readOnly:true}},
+    {selfTest:{method:'GET',path:'/ready'}},{selfTest:{method:'GET',path:'/ready?mode=all',readOnly:true}}]){
+    assert.throws(()=>validatePluginManifest({...input,readiness:candidate}),/readiness/);
+  }
+  assert.throws(()=>validatePluginManifest({...input,config:[{key:'MCP_WORKLOAD_IDENTITY',type:'secret'}]}),/config/);
 });

@@ -1,3 +1,4 @@
+export declare function pluginManagementTag(snapshot:{owner:string;configRevision:number}):string;
 import {McpServer} from '@modelcontextprotocol/server';
 export {McpServer};
 export {z} from 'zod';

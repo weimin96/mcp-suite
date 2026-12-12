@@ -10,6 +10,10 @@ export {z} from 'zod';
 const tokenPattern=/^[!-~]{1,4096}$/;
 const idPattern=/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
 const digest=value=>createHash('sha256').update(value).digest();
+export function pluginManagementTag({owner,configRevision}){
+  if(typeof owner!=='string'||!/^[a-f0-9]{32}$/.test(owner)||!Number.isSafeInteger(configRevision)||configRevision<1)throw Error('Invalid plugin management snapshot');
+  return '"'+owner+':'+configRevision+'"';
+}
 export function configFromEnv(env=process.env){
   const raw=env.PLUGIN_PORT??'8080',port=Number(raw),token=env.MCP_UPSTREAM_TOKEN;
   if(!/^\d{1,5}$/.test(raw)||port>65535||!token||!tokenPattern.test(token)||token.includes(','))throw Error('PLUGIN_PORT or MCP_UPSTREAM_TOKEN is invalid');
