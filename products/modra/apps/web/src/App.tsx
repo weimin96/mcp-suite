@@ -445,6 +445,7 @@ export function App(){
   const [listError,setListError]=useState('');
   const [inspectorOpen,setInspectorOpen]=useState(window.innerWidth>900);
   const [authRequired,setAuthRequired]=useState(false);
+  const [nativeMode,setNativeMode]=useState(false);
   const [authToken,setAuthToken]=useState('');
   const active=useRef<string|null>(null);
   // Project ID alone cannot distinguish overlapping refreshes of the same
@@ -639,6 +640,11 @@ export function App(){
     let cancelled=false;
     (async()=>{
       try{
+        const health=await fetch('/api/health',{cache:'no-store'});
+        if(!health.ok)throw new Error('无法读取服务状态');
+        const mode=(await health.json()).management==='native';
+        if(cancelled)return;
+        setNativeMode(mode);
         let items=await api.list();
         if(!items.length){await api.create('我的第一个模型');items=await api.list();}
         if(cancelled)return;
@@ -1025,13 +1031,13 @@ export function App(){
             </div>
           </div>
           <IconButton label="精确 CAD 特征" onClick={()=>setExactCadOpen(true)} disabled={loading||busy||nativeBusy||!project}><DraftingCompass size={17}/></IconButton>
-          <IconButton label="分享当前版本" onClick={()=>setShareOpen(true)}
+          {!nativeMode&&<IconButton label="分享当前版本" onClick={()=>setShareOpen(true)}
             disabled={loading||!project||nativeBusy||Boolean(project?.ifcReferences?.length)}>
             <Share2 size={18}/>
-          </IconButton>
-          <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}>
+          </IconButton>}
+          {!nativeMode&&<IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}>
             <Code2 size={18}/>
-          </IconButton>
+          </IconButton>}
           <div className="menu-anchor">
             <button type="button" className="primary-button native-topbar-export"
               disabled={loading||!project||nativeBusy||artifactBusy} aria-expanded={exportOpen}
@@ -1110,13 +1116,13 @@ export function App(){
           onClick={()=>setNativeWorkbenchOpen(true)} disabled={!project||editDisabled||Boolean(pendingPreview)}>
           <Link2 size={16}/>共享实例
         </button>
-        <button type="button" className="quality-trigger" title={
+        {!nativeMode&&<button type="button" className="quality-trigger" title={
           project?.ifcReferences?.length?'包含 IFC 参考模型的项目暂不支持匿名分享':undefined}
           onClick={()=>setShareOpen(true)} disabled={!project||editDisabled||Boolean(pendingPreview)||
             Boolean(project.ifcReferences?.length)}>
           <Share2 size={16}/>分享
-        </button>
-        <IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}><Code2 size={18}/></IconButton>
+        </button>}
+        {!nativeMode&&<IconButton label="MCP 连接" onClick={()=>setMcpOpen(true)}><Code2 size={18}/></IconButton>}
         <div className="menu-anchor">
           <button className="primary-button" onClick={()=>setExportOpen(!exportOpen)} disabled={!project||Boolean(pendingPreview)||artifactBusy}>
             <Download size={16}/>导出<ChevronDown size={14}/>

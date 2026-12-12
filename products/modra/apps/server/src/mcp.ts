@@ -31,10 +31,10 @@ export type ShareToolContext={product:ProductShareService;request:Request};
 const compactTools=new Set(['project_list','project_create','model_execute','model_agent_inspect',
   'model_validate','model_describe']);
 export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,shareContext?:ShareToolContext,
-  compact=false){
+  compact=false,openWorkbench?:()=>string){
   const server=new McpServer({name:'modra',version:'0.1.0'});
   const tool=<T extends Record<string,z.ZodTypeAny>>(name:string,description:string,inputSchema:T,handler:(args:z.infer<z.ZodObject<T>>)=>ToolValue|Promise<ToolValue>)=>{
-    if(compact&&!compactTools.has(name))return;
+    if(compact&&!compactTools.has(name)&&name!=='open_workbench')return;
     const shape:Record<string,z.ZodTypeAny>=inputSchema;
     server.registerTool(name,{description,inputSchema:shape},async (args):Promise<CallToolResult>=>{
       const values=args as z.infer<z.ZodObject<T>>;
@@ -72,6 +72,7 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
     const p=await service.commit(projectId,baseRevision,'mcp',{commands});
     return {projectId,revision:p.revision,objects:p.objects.length};
   };
+  if(openWorkbench)tool('open_workbench','打开当前授权空间的 Modra 建模工作台（一次性应用入口）',{},()=>({viewerUrl:openWorkbench()}));
   tool('project_list','列出全部可用建模项目',{},async()=>
     (await service.list()).map(p=>({id:p.id,name:p.name,revision:p.revision,updatedAt:p.updatedAt})));
   tool('project_create','创建参数化 3D 项目，初始包含一个立方体',{name:z.string().min(1).max(120).default('未命名项目')},
@@ -97,7 +98,7 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
     return {work:workContract(head,service.spaceId),version:workVersionContract(project,
       versions.find(item=>item.revision===revision)),project};
   });
-  tool('work_share_create','为固定项目 revision 创建匿名只读分享链接。快照独立于项目后续修改；明文 token 只在本次响应返回一次，不写入日志',{
+  if(!openWorkbench)tool('work_share_create','为固定项目 revision 创建匿名只读分享链接。快照独立于项目后续修改；明文 token 只在本次响应返回一次，不写入日志',{
     workId:z.string().uuid().describe('作品 ID（等于项目 ID）'),
     revision:z.number().int().positive().optional().describe('要分享的已保存版本，默认当前版本'),
     title:z.string().trim().min(1).max(120).optional(),
@@ -563,9 +564,9 @@ export function mcpServer(service:ScopedModraService,monitor?:RuntimeMonitor,sha
 
 // SDK-provided Streamable HTTP transport; no custom JSON-RPC implementation.
 // Stateless requests share the durable project store, not protocol sessions.
-export async function handleMcp(service:ScopedModraService,req:Request,res:Response,monitor?:RuntimeMonitor,shareContext?:ShareToolContext){
+export async function handleMcp(service:ScopedModraService,req:Request,res:Response,monitor?:RuntimeMonitor,shareContext?:ShareToolContext,openWorkbench?:()=>string){
   const compact=req.body?.method==='tools/list'&&req.get('x-modra-tool-profile')==='compact';
-  const server=mcpServer(service,monitor,shareContext,compact);
+  const server=mcpServer(service,monitor,shareContext,compact,openWorkbench);
   const transport=new StreamableHTTPServerTransport({
     sessionIdGenerator:undefined,
     enableJsonResponse:true

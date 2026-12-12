@@ -20,6 +20,7 @@ import {encodeMeshBinary,towerLayerKinds} from '@modra/shared';
 
 import {ControlError,readControlConfig} from '@mcp-suite/control-client';
 import {asAsync,authorizePath} from './http-auth.js';
+import {nativeConfig,installNativeRuntime,nativeWorkbenchUrl} from './native-runtime.js';
 import {installManagedRuntime} from './managed-runtime.js';
 import {installStandaloneManagement} from './standalone-management.js';
 import {ProductShareService} from './share-service.js';
@@ -42,20 +43,22 @@ const shareSessionSecret=(()=>{
   if(secret!==undefined&&secret.length<24)throw new Error('MODRA_SHARE_SESSION_SECRET 至少需要 24 个字符');
   return secret??randomBytes(32).toString('hex');
 })();
-const pool=createRemoteService({workerCount,projectRoot:process.env.MODRA_PROJECT_ROOT});
+const native=nativeConfig(process.env);
+const pool=createRemoteService({workerCount,projectRoot:native?.projectRoot??process.env.MODRA_PROJECT_ROOT});
 const controlConfig=readControlConfig(process.env);
 const shares=new ProductShareService(controlConfig,sharePublicOrigin);
 const monitor=new RuntimeMonitor();
 app.disable('x-powered-by');
 const startHeartbeat=controlConfig?installManagedRuntime(app,controlConfig):null;
-if(!controlConfig)installStandaloneManagement(app,pool,monitor,host);
+if(native)installNativeRuntime(app,native.secret);
+else if(!controlConfig)installStandaloneManagement(app,pool,monitor,host);
 const revisionSchema=z.number().int().positive();
 const formats=z.enum(['glb','obj','stl']);
 const projectId=(req:express.Request)=>z.string().uuid().parse(req.params.id);
 const modelRoute=(handler:(service:ScopedModraService,req:express.Request,res:express.Response)=>unknown)=>
   asAsync((req,res)=>handler(pool.forSpace(requestSpace(res)),req,res));
 
-app.get('/api/health',(_req,res)=>res.json({status:'ok',engine:'rust-modra-kernel',management:controlConfig?'central':'local'}));
+app.get('/api/health',(_req,res)=>res.json({status:'ok',engine:'rust-modra-kernel',management:native?'native':controlConfig?'central':'local'}));
 app.get('/api/projects',modelRoute(async(service,_req,res)=>res.json(await service.list())));
 app.post('/api/projects',modelRoute(async(service,req,res)=>res.status(201).json(await service.create(z.string().max(120).optional().parse(req.body?.name)))));
 app.get('/api/projects/:id',modelRoute(async(service,req,res)=>res.json(await service.get(projectId(req)))));
@@ -499,14 +502,15 @@ app.get('/api/projects/:id/events',modelRoute((service,req,res)=>
   streamRevisions(service,req,res,'project')));
 
 app.post('/mcp',modelRoute((service,req,res)=>handleMcp(service,req,res,
-  controlConfig?undefined:monitor,
-  controlConfig?{product:shares,request:req}:undefined)));
+  controlConfig||native?undefined:monitor,
+  controlConfig?{product:shares,request:req}:undefined,
+  native?()=>nativeWorkbenchUrl(native.secret,res.locals.modraNativeIdentity):undefined)));
 app.get('/mcp',(_req,res)=>res.set('Allow','POST').status(405).send('Method Not Allowed'));
 app.delete('/mcp',(_req,res)=>res.set('Allow','POST').status(405).send('Method Not Allowed'));
 
 // Anonymous share API. Mounted before the SPA catch-all and excluded from the
 // normal product auth middleware; it can only read fixed share snapshots.
-installShareRoutes(app,pool,shares,{sessionSecret:shareSessionSecret});
+if(!native)installShareRoutes(app,pool,shares,{sessionSecret:shareSessionSecret});
 
 const webDist=resolve(process.cwd(),'../web/dist');
 if(existsSync(webDist)){

@@ -20,7 +20,7 @@ FROM workspace AS runtime-deps
 RUN npm ci --no-audit --no-fund --omit=dev --workspace @modra/server \
     && mkdir -p products/modra/apps/server/node_modules
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim AS runtime
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3211
 WORKDIR /app
 COPY --from=runtime-deps /suite/node_modules ./node_modules
@@ -33,5 +33,13 @@ RUN mkdir -p /app/data && chown -R node:node /app/data
 USER node
 WORKDIR /app/apps/server
 EXPOSE 3211
-VOLUME ["/app/data"]
 CMD ["node","dist/index.js"]
+
+FROM runtime AS native
+USER root
+RUN install -d -o node -g node -m 0700 /data
+ENV MODRA_NATIVE_PLUGIN=1
+USER node
+
+FROM runtime AS standard
+VOLUME ["/app/data"]

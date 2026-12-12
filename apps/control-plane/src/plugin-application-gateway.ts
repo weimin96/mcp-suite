@@ -197,8 +197,8 @@ export class PluginApplicationGateway {
     const release=this.acquire(entry.id);
     try{
       await new Promise<void>((resolve,reject)=>{
-        let finished=false;
-        const done=(error?:unknown)=>{if(finished)return;finished=true;clearTimeout(timer);req.off('aborted',abort);res.off('close',abort);error?reject(error):resolve();};
+        let finished=false,watch:NodeJS.Timeout|undefined;
+        const done=(error?:unknown)=>{if(finished)return;finished=true;clearTimeout(timer);clearTimeout(watch);req.off('aborted',abort);res.off('close',abort);error?reject(error):resolve();};
         const abort=()=>{if(res.writableFinished)return;upstream.destroy();done(new Fault(502,'应用连接已关闭'));};
         const timer=setTimeout(()=>{upstream.destroy();done(new Fault(504,'应用请求超时'));},60_000);
         const upstream=(url.protocol==='https:'?httpsRequest:httpRequest)(url,{method:req.method,headers},response=>{
@@ -217,6 +217,16 @@ export class PluginApplicationGateway {
               const cookies=this.responseCookies(response.headers['set-cookie']);if(cookies.length)res.set('Set-Cookie',cookies);
               if(Number(response.headers['content-length']??0)>MAX_RESPONSE)throw new Fault(413,'应用响应超过大小限制');
               const fresh=await this.resolve(entry.id);if(fresh.identity!==entry.identity||entry.keyId&&!this.activeKey(entry.id,entry.keyId))throw new Fault(401,'插件运行状态已变更');
+              if(entry.keyId&&String(response.headers['content-type']??'').startsWith('text/event-stream')){
+                const keyId=entry.keyId;
+                const check=async()=>{
+                  try{
+                    if(entry.expires<=Date.now()||!this.activeKey(entry.id,keyId)||(await this.resolve(entry.id)).identity!==entry.identity)throw new Fault(401,'应用授权已失效');
+                    if(!finished)watch=setTimeout(()=>void check(),5000).unref();
+                  }catch{response.destroy();upstream.destroy();res.destroy();done();}
+                };
+                watch=setTimeout(()=>void check(),5000).unref();
+              }
               res.status(status);
               await pipeline(response,async function*(chunks){let size=0;for await(const chunk of chunks){size+=chunk.length;if(size>MAX_RESPONSE)throw new Fault(413,'应用响应超过大小限制');yield chunk;}},res);
               done();

@@ -268,3 +268,39 @@ Uses a disposable signed release and control DB, an independent Runner,
 a real Chromium Viewer, scoped MCP map mutation, wrong-Key rejection,
 work restore, restart and Key revocation. Does not migrate existing
 production data or validate customer DNS/reverse-proxy configuration.
+
+## Modra native plugin (0.2.0)
+
+Build the native target and pack the complete image:
+
+```sh
+docker build --target native -f products/modra/Dockerfile -t mcp-suite/modra:0.2.0 .
+mcp-plugin pack-offline products/modra/plugin/plugin-manifest.json /secure/signing-key.pem modra.mcpoffline
+```
+
+Upload, configure a unique 32-byte hex MCP_UPSTREAM_TOKEN and optionally
+MODRA_WORKERS, then enable. Native mode uses platform /data/projects and
+/data/spaces/<Key ID>/projects; the default standalone image still uses
+/app/data. A Key granted modra.mcp can use /mcp/modra.mcp and invoke
+open_workbench to obtain the one-use application URL. The gateway signs
+MCP and Viewer requests separately, and the runtime assigns storage
+ownership only from the verified Key ID. The Viewer uses the gateway
+session, not a second login or raw API key. Native application SSE
+subscriptions are rechecked for revocation and instance changes.
+
+The native build includes the Rust geometry kernel and Web workbench.
+Anonymous share creation, external Control adapters and old Space/Key
+migration remain unsupported in this mode; legacy deployments are unchanged.
+Optional external CAD/IFC engines still need their own configured binaries.
+The original native install creates a fresh volume and never mounts
+legacy production data.
+
+Acceptance:
+```sh
+MCP_SMOKE_MODRA_IMAGE=mcp-suite/modra:0.2.0 node scripts/smoke-plugin-modra-native.mjs
+```
+
+The fixture verifies actual signed offline upload, independent Runner,
+project creation, cross-Key MCP and HTTP denial, Chromium workbench,
+Rust GLB bytes, persistence after restart, and revocation of an active
+application SSE stream without revoking another Key.
