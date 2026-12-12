@@ -1,0 +1,121 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdirSync,readFileSync,writeFileSync,realpathSync,symlinkSync,existsSync} from 'node:fs';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Store} from '../apps/control-plane/src/db.ts';
+import {snapshot} from '../apps/control-plane/src/snapshot.ts';
+import {snapshotOpenLayers} from './openlayers-snapshot.mjs';
+import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
+import {issuePluginKey,revokePluginKey} from '../apps/control-plane/src/plugin-access.ts';
+import {SessionStore} from '../products/openlayers-mcp/apps/runtime/src/session-store.ts';
+import {WorkStore} from '../products/cesium-mcp/packages/cesium-mcp-runtime/src/work-store.ts';
+import {FileAssetStore,MemoryAssetStore} from '../products/cesium-mcp/packages/cesium-mcp-runtime/src/asset-store.ts';
+import {MapSessionManager} from '../products/cesium-mcp/packages/cesium-mcp-runtime/src/map-session.ts';
+import {ProjectRepository} from '../products/modra/apps/server/src/repository.ts';
+import {NativeInstanceRepository} from '../products/modra/apps/server/src/native-instance-repository.ts';
+import {newProject} from '../products/modra/apps/server/src/domain.ts';
+import {plan,stage,verifyStage} from './native-plugin-migration.mts';
+
+test('native staging preserves product histories, verifies immutable content and rejects unauthorized mapping',async t=>{
+ const root=realpathSync(await mkdtemp(join(tmpdir(),'native-migration-fixture-')));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const controlPath=join(root,'registry.sqlite'),control=new Store(controlPath);
+ await control.init();
+ const space=await control.createSpace('Legacy space'),other=await control.createSpace('Unselected space');
+ const legacy=await control.create('legacy key',['modra','cesium','openlayers'],space.id);
+ await control.create('second legacy key',['modra'],space.id);
+ await control.create('other key',['modra','cesium','openlayers'],other.id);
+ const targets:Record<string,string>={};
+ const rawKeys=[legacy.key];
+ for(const product of ['modra','cesium','openlayers']){
+  const pluginId=product+'.mcp';
+  control.registerPlugin(validatePluginManifest({schemaVersion:1,id:pluginId,version:'1.0.0',capabilities:['mcp','app'],runtime:{kind:'container',image:'fixture/'+product+'@sha256:'+'a'.repeat(64),port:8080,identity:'scoped-v1'},config:[{key:'MCP_UPSTREAM_TOKEN',type:'secret',required:true}],resources:{storage:{mountPath:'/data'}}}));
+  const issued=issuePluginKey(control,product,[pluginId]);targets[product]=issued.record.id;rawKeys.push(issued.key);
+ }
+ const revoked=issuePluginKey(control,'revoked',['modra.mcp']);revokePluginKey(control,revoked.record.id);
+ const registry=join(root,'control-snapshot.sqlite');await snapshot(controlPath,registry);await control.close();
+ const base={sourceControl:registry,targetControl:registry};
+
+ // Real Modra stores, two legacy revisions and an activated native v2 branch.
+ const modra=join(root,'modra-source');mkdirSync(modra);
+ const repo=new ProjectRepository(join(modra,'spaces',space.id,'projects'));
+ const project=newProject('Migrated model');repo.save(project,'create');
+ const edited={...project,revision:2,name:'Renamed model'};repo.save(edited,'edit');
+ const branch=new NativeInstanceRepository(repo).create(edited);repo.activatePrimaryV2(project.id,2);
+ new ProjectRepository(join(modra,'spaces',other.id,'projects')).save(newProject('Excluded project'),'create');
+ const modraCfg={...base,product:'modra',sourceData:modra,mappings:[{sourceSpaceId:space.id,targetKeyId:targets.modra}]};
+ const preflight=plan(modraCfg);
+ assert.equal(preflight.mappings[0].activeKeys,2);assert.deepEqual(preflight.unmappedAuthorizedSpaces,[other.id]);
+ assert.equal(preflight.inventory.mappings[0].works,1);
+ assert.throws(()=>plan({...modraCfg,mappings:[{sourceSpaceId:space.id,targetKeyId:targets.cesium}]}),/授权/);
+ assert.throws(()=>plan({...modraCfg,mappings:[{sourceSpaceId:space.id,targetKeyId:revoked.record.id}]}),/撤销/);
+ assert.throws(()=>plan({...modraCfg,mappings:[...modraCfg.mappings,{sourceSpaceId:other.id,targetKeyId:targets.modra}]}),/一对一/);
+ const modelStage=join(root,'modra-stage');assert.equal(stage(modraCfg,modelStage).works,1);
+ assert.equal(verifyStage(modelStage).versions,3);
+ assert.equal(verifyStage(modelStage,modraCfg).registryRechecked,true);
+ assert.throws(()=>verifyStage(modelStage,{...modraCfg,mappings:[{sourceSpaceId:space.id,targetKeyId:revoked.record.id}]}),/撤销/);
+ const resultRepo=new ProjectRepository(join(modelStage,'data','spaces',targets.modra,'projects'));
+ assert.deepEqual(resultRepo.getVersion(project.id,1),project);
+ assert.deepEqual(resultRepo.getVersion(project.id,2),edited);
+ assert.equal(resultRepo.primaryMode(project.id),'v2');
+ assert.deepEqual(new NativeInstanceRepository(resultRepo).read(project.id),branch);
+ assert.equal(existsSync(join(modelStage,'data','spaces',other.id)),false);
+ assert.equal(repo.get(project.id).name,'Renamed model');
+ assert.throws(()=>stage(modraCfg,modelStage),/EEXIST/);
+ symlinkSync(join(repo.root,project.id,'project.json'),join(repo.root,project.id,'versions','3.json'));
+ assert.throws(()=>stage(modraCfg,join(root,'invalid-model-stage')),/常规文件/);
+ assert.throws(()=>verifyStage(join(root,'invalid-model-stage')),/未完成/);
+
+ // Real OpenLayers saved work: two committed versions, another unselected
+ // tenant and a live session that must not appear in the new database.
+ const ol=join(root,'ol.sqlite'),olStore=new SessionStore(ol);
+ const snapshotOf=(name:string)=>({version:1 as const,view:{center:[114.05,22.54] as [number,number],zoom:10,rotation:0},layers:[{id:'plan',name,type:'geojson' as const,visible:true,style:{color:'#2563eb'},data:{type:'FeatureCollection' as const,features:[]}}]});
+ olStore.commit('fixture',0,'seed',snapshotOf('first'));
+ const ow=olStore.saveWork({spaceId:space.id,sessionId:'fixture',title:'Saved map',source:'manual'});
+ olStore.commit('fixture',1,'edit',snapshotOf('second'));
+ const second=olStore.saveWork({spaceId:space.id,sessionId:'fixture',workId:ow.work.workId,source:'ai'});
+ olStore.saveWork({spaceId:other.id,sessionId:'fixture',title:'Excluded work',source:'manual'});
+ const olSnapshot=join(root,'ol-snapshot.sqlite');await snapshotOpenLayers(ol,olSnapshot);olStore.close();
+ const olCfg={...base,product:'openlayers',sourceData:olSnapshot,mappings:[{sourceSpaceId:space.id,targetKeyId:targets.openlayers}]};
+ const olPlan=plan(olCfg);assert.equal(olPlan.inventory.excludedLiveSessions,1);
+ const olStage=join(root,'ol-stage');assert.equal(stage(olCfg,olStage).versions,2);assert.equal(verifyStage(olStage).works,1);
+ const migratedOl=new SessionStore(join(olStage,'data','openlayers.sqlite'));
+ assert.equal(migratedOl.listWorks(other.id).length,0);
+ assert.equal(migratedOl.listWorks(space.id).length,0);
+ assert.equal(migratedOl.readWorkVersion(ow.work.workId,2,targets.openlayers)?.digest,second.version.digest);
+ const reopened=migratedOl.openWork(ow.work.workId,1,targets.openlayers,'new-map');
+ assert.ok(reopened);assert.equal(migratedOl.load('new-map').snapshot?.layers[0].name,'first');
+ assert.equal(migratedOl.load('fixture').snapshot,null);
+ migratedOl.close();
+
+ // Real Cesium immutable asset snapshot with two revisions.
+ const cesium=join(root,'cesium-source'),assets=new FileAssetStore({directory:join(cesium,'assets')});
+ const map=new MapSessionManager({ttlMs:86400000});
+ const sid='fixture-cesium',asset=assets.createGeoJsonArtifact({sessionId:sid,fileName:'fixture.geojson',geoJson:{type:'FeatureCollection',features:[{type:'Feature',properties:{name:'fixture'},geometry:{type:'Point',coordinates:[114,22]}}]}});
+ map.registerVisualizationLayer(sid,'asset_fixture',{assetId:asset.assetId,name:asset.name,format:asset.format,mimeType:asset.mimeType,size:asset.size,metadata:asset.metadata},{id:'layer',name:'Layer',type:'GeoJSON',visible:true,color:'#2563EB',dataRefId:asset.assetId});
+ const workStore=new WorkStore({directory:join(cesium,'works'),assetStore:assets});
+ const cw=workStore.save({spaceId:space.id,sessionId:sid,state:map.get(sid)!,title:'Saved scene',source:'manual'});
+ map.upsertLayer(sid,{id:'layer',visible:false});
+ const cv=workStore.save({spaceId:space.id,sessionId:sid,state:map.get(sid)!,workId:cw.work.workId,source:'ai'});
+ workStore.save({spaceId:other.id,sessionId:sid,state:map.get(sid)!,title:'Excluded scene',source:'manual'});
+ const ceCfg={...base,product:'cesium',sourceData:cesium,mappings:[{sourceSpaceId:space.id,targetKeyId:targets.cesium}]};
+ const ceStage=join(root,'cesium-stage');assert.equal(stage(ceCfg,ceStage).versions,2);assert.equal(verifyStage(ceStage).works,1);
+ const destAssets=new MemoryAssetStore(),migratedCe=new WorkStore({directory:join(ceStage,'data','works'),assetStore:destAssets});
+ const detail=migratedCe.get(cw.work.workId,2,targets.cesium);
+ assert.equal(detail.version.snapshotDigest,cv.version.snapshotDigest);
+ assert.equal(detail.version.snapshotRef,`cesium-work/${targets.cesium}/${cw.work.workId}/v2`);
+ assert.equal(migratedCe.materializeAssets(detail,'restored').size,1);
+ assert.equal(migratedCe.list(space.id).length,0);assert.equal(migratedCe.list(other.id).length,0);
+ assert.equal(workStore.get(cw.work.workId,2,space.id).version.snapshotRef,cv.version.snapshotRef);
+ const report=readFileSync(join(ceStage,'migration-report.json'),'utf8');
+ for(const raw of rawKeys)assert.ok(!report.includes(raw));
+ writeFileSync(join(ceStage,'data','works','spaces',targets.cesium,cw.work.workId,'versions','2','snapshot.json'),'corrupt');
+ assert.throws(()=>verifyStage(ceStage),/摘要/);
+ const sourceAssetPath=join(cesium,'works','spaces',space.id,cw.work.workId,'versions','1','assets',asset.assetId,'source.bin');
+ writeFileSync(sourceAssetPath,'tampered fixture');
+ const invalidCe=join(root,'invalid-ce-stage');
+ assert.throws(()=>stage(ceCfg,invalidCe),/资产摘要/);
+ assert.throws(()=>verifyStage(invalidCe),/未完成/);
+});
