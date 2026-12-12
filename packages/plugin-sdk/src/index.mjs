@@ -75,14 +75,26 @@ export async function callPlugin({gateway,pluginId,token,tool,arguments:args={},
 
 /** One enrollment per target. Renew lazily before a new call; never replay a tool. */
 export function createLeasedPluginCaller({gateway,pluginId,enrollment,ttlSeconds=300}){
+  if(typeof enrollment!=='string'||!/^mcpenroll_[A-Za-z0-9_-]{43}$/.test(enrollment))throw Error('Invalid plugin enrollment');
+  return leaseCaller(gateway,pluginId,enrollment,ttlSeconds,false);
+}
+
+/** An injected identity proves the current container generation, never scope.
+ * Explicitly select the target; only the gateway decides which edge is live. */
+export function createWorkloadPluginCaller({gateway,pluginId,identity=process.env.MCP_WORKLOAD_IDENTITY,ttlSeconds=300}){
+  if(typeof identity!=='string'||!/^mcpwork_[a-f0-9]{32}\.(?:0|[1-9][0-9]{0,15})\.[A-Za-z0-9_-]{43}$/.test(identity))throw Error('Invalid workload identity');
+  return leaseCaller(gateway,pluginId,identity,ttlSeconds,true);
+}
+
+function leaseCaller(gateway,pluginId,proof,ttlSeconds,workload){
   const origin=new URL(gateway);
   if(!['http:','https:'].includes(origin.protocol)||origin.username||origin.password||origin.pathname!=='/'||origin.search||origin.hash)throw Error('Invalid gateway origin');
-  if(!idPattern.test(pluginId)||pluginId.length>96||!/^mcpenroll_[A-Za-z0-9_-]{43}$/.test(enrollment)||!Number.isInteger(ttlSeconds)||ttlSeconds<30||ttlSeconds>300)throw Error('Invalid plugin enrollment');
+  if(typeof pluginId!=='string'||!idPattern.test(pluginId)||pluginId.length>96||!Number.isInteger(ttlSeconds)||ttlSeconds<30||ttlSeconds>300)throw Error('Invalid plugin enrollment');
   let cached,inflight,closed=false;
   async function renew(){
     const response=await fetch(new URL('/api/plugin-call-leases',origin),{
-      method:'POST',headers:{Authorization:'Bearer '+enrollment,'Content-Type':'application/json',Accept:'application/json'},
-      body:JSON.stringify({ttlSeconds}),redirect:'error',signal:AbortSignal.timeout(10000)
+      method:'POST',headers:{Authorization:'Bearer '+proof,'Content-Type':'application/json',Accept:'application/json'},
+      body:JSON.stringify(workload?{targetId:pluginId,ttlSeconds}:{ttlSeconds}),redirect:'error',signal:AbortSignal.timeout(10000)
     });
     if(!response.ok){await response.body?.cancel();throw Error('Plugin lease exchange failed ('+response.status+')');}
     const reader=response.body?.getReader();

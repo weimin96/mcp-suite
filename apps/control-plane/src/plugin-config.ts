@@ -7,6 +7,7 @@ import {
 import type {DatabaseSync} from 'node:sqlite';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
+import {redactCallCredentials,WorkloadIdentities} from './identity/workload.js';
 import {assertPluginEdit,type PluginPrecondition} from './plugin-preconditions.js';
 import {nextPluginUpdate,PluginRepository} from './plugins.js';
 
@@ -42,7 +43,10 @@ function storedValue(field: PluginConfigField, value: string) {
 }
 
 export class PluginConfig {
-  constructor(private readonly store: Store, private readonly key?: Buffer) {}
+  readonly workload:WorkloadIdentities;
+  constructor(private readonly store: Store, private readonly key?: Buffer) {
+    this.workload=new WorkloadIdentities(key);
+  }
 
   private masterKey() {
     if (!this.key) throw new Fault(503, '未配置 MCP_CONTROL_PLUGIN_MASTER_KEY');
@@ -107,6 +111,10 @@ export class PluginConfig {
         const field = fields.get(key);
         if (!field) throw new Fault(400, '提交包含未声明的配置键');
         const previous = stored.get(key);
+        if(key.startsWith('MCP_WORKLOAD_'))throw new Fault(400,'工作负载身份由平台管理');
+        if(manifest.runtime.kind==='container'&&typeof value==='string'&&/^(?:mcpenroll_|mcpwork_)/.test(value)){
+          throw new Fault(400,'请使用工作负载授权，不能用普通容器配置分发登记凭据');
+        }
         if (value === null) {
           if (field.required) throw new Fault(400, '必填配置不可清除');
           if(db.prepare('DELETE FROM mcp_plugin_config WHERE plugin_id=? AND key=?').run(id,key).changes !== 0){
@@ -167,7 +175,7 @@ export class PluginConfig {
     for(const value of secrets.sort((a,b)=>b.length-a.length)){
       if(value)for(const variant of new Set([value,encodeURIComponent(value)]))text=text.split(variant).join('[REDACTED]');
     }
-    return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'');
+    return redactCallCredentials(text).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'');
   }
 
   rotateManaged(id:string,kind:ResourceKind,owner:string,revision:number,expected?:PluginPrecondition){
@@ -225,12 +233,13 @@ export class PluginConfig {
 
   runtime(id: string) {
     return this.store.pluginAccessRead(db => {
-      const {registration: {manifest}, owner} = new PluginRepository(db).runtime(id);
+      const {registration: {manifest,desiredState}, owner, revision} = new PluginRepository(db).runtime(id);
       const stored = rows(db, id);
       const env: Record<string, string> = Object.create(null);
       const fields = manifest.config ?? [];
       const tokenField = fields.find(field => field.key === PLUGIN_UPSTREAM_TOKEN_KEY && field.type === 'secret');
       for (const field of fields) {
+        if(field.key.startsWith('MCP_WORKLOAD_'))throw new Fault(503,'插件声明了平台保留的身份配置，请先更新 Manifest');
         if (manifest.runtime.kind === 'remote' && field !== tokenField) continue;
         const row = stored.get(field.key);
         if (row && row.secret !== (field.type === 'secret')) throw new Fault(503, '插件配置存储无效');
@@ -260,6 +269,11 @@ export class PluginConfig {
         if(kind==='redis'&&typeof resource.namespace==='string')env.MCP_RESOURCE_REDIS_PREFIX=resource.namespace;
       }
       if (declared?.storage) env.MCP_RESOURCE_DATA_DIR = declared.storage.mountPath;
+      if(manifest.runtime.kind==='container'&&desiredState==='enabled'&&manifest.permissions?.calls?.length&&this.workload.available){
+        // Identity, not an authorization. Grant/revoke never rewrites business
+        // configuration. The exchange lookup always rechecks the active edge.
+        env.MCP_WORKLOAD_IDENTITY=this.workload.issue({owner,revision});
+      }
       const upstreamToken=tokenField&&env[tokenField.key];
       if(manifest.runtime.kind==='container'&&manifest.runtime.identity==='scoped-v2'&&!/^[a-f0-9]{64}$/.test(upstreamToken??''))throw new Fault(503,'scoped-v2 需要 32 字节十六进制实例密钥');
       return {env,upstreamToken};
