@@ -2,11 +2,20 @@ export const PLUGIN_MANIFEST_SCHEMA_VERSION = 1;
 export const MAX_PLUGIN_MANIFEST_BYTES = 16 * 1024;
 
 export type PluginCapability = 'mcp' | 'app';
-export type PluginRuntime = {kind: 'remote'; url: string} | {kind: 'container'; image: string};
+export type PluginRuntime =
+  | {kind: 'remote'; url: string; appUrl?: string; healthUrl?: string}
+  | {kind: 'container'; image: string; port?: number; mcpPath?: string; appPath?: string; healthPath?: string};
+export type PluginConfigValue = string | number | boolean;
+export const PLUGIN_UPSTREAM_TOKEN_KEY = 'MCP_UPSTREAM_TOKEN';
 export type PluginConfigField = {
   key: string;
   type: 'string' | 'number' | 'boolean' | 'secret';
   required?: boolean;
+  label?: string;
+  default?: PluginConfigValue;
+  min?: number;
+  max?: number;
+  options?: PluginConfigValue[];
 };
 export type PluginResources = {cpuMillis?: number; memoryMiB?: number};
 
@@ -21,10 +30,13 @@ export type PluginManifest = {
   resources?: PluginResources;
 };
 export type PluginDesiredState = 'disabled' | 'enabled';
+export type PluginObservedState = 'not_managed' | 'stopped' | 'starting' | 'ready' | 'stopping' | 'error';
 export type PluginRegistration = {
   manifest: PluginManifest;
   desiredState: PluginDesiredState;
-  observedState: 'not_managed';
+  observedState: PluginObservedState;
+  lastError?: string;
+  checkedAt?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -53,8 +65,7 @@ export function isPluginId(value: unknown): value is string {
 
 const semver = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 
-function remoteUrl(value: unknown): string {
-  const field = 'runtime.url';
+function remoteUrl(value: unknown, field: string): string {
   const message = '须为不含凭据、查询参数或片段的绝对 HTTP(S) 地址';
   if (typeof value !== 'string' || value.length > 2048 || /[\\\s\u0000-\u001f\u007f?#]/.test(value)) {
     invalid(field, message);
@@ -73,19 +84,52 @@ const imageReference = new RegExp(
 );
 
 function readRuntime(value: unknown): PluginRuntime {
-  const input = object(value, 'runtime', ['kind', 'url', 'image']);
-  if (input.kind === 'remote') {
-    if (Object.hasOwn(input, 'image')) invalid('runtime', '远程运行描述只能声明 url');
-    return {kind: 'remote', url: remoteUrl(input.url)};
+  const runtime = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl', 'image', 'port', 'mcpPath', 'appPath', 'healthPath']);
+  if (runtime.kind === 'remote') {
+    const {url, appUrl, healthUrl} = object(value, 'runtime', ['kind', 'url', 'appUrl', 'healthUrl']);
+    return {
+      kind: 'remote', url: remoteUrl(url, 'runtime.url'),
+      ...(appUrl !== undefined && {appUrl: remoteUrl(appUrl, 'runtime.appUrl')}),
+      ...(healthUrl !== undefined && {healthUrl: remoteUrl(healthUrl, 'runtime.healthUrl')}),
+    };
   }
-  if (input.kind === 'container') {
-    if (Object.hasOwn(input, 'url')) invalid('runtime', '容器运行描述只能声明 image');
-    if (typeof input.image !== 'string' || input.image.length > 512 || !imageReference.test(input.image)) {
+  if (runtime.kind === 'container') {
+    const {image, port, mcpPath, appPath, healthPath} = object(value, 'runtime', ['kind', 'image', 'port', 'mcpPath', 'appPath', 'healthPath']);
+    if (typeof image !== 'string' || image.length > 512 || !imageReference.test(image)) {
       invalid('runtime.image', '须为带标签或 SHA-256 摘要的镜像引用');
     }
-    return {kind: 'container', image: input.image};
+    if (port !== undefined && (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535)) {
+      invalid('runtime.port', '须为 1–65535 的整数');
+    }
+    return {
+      kind: 'container', image, ...(port !== undefined && {port}),
+      ...(mcpPath !== undefined && {mcpPath: runtimePath(mcpPath, 'runtime.mcpPath')}),
+      ...(appPath !== undefined && {appPath: runtimePath(appPath, 'runtime.appPath')}),
+      ...(healthPath !== undefined && {healthPath: runtimePath(healthPath, 'runtime.healthPath')}),
+    };
   }
   return invalid('runtime.kind', '须为 remote 或 container');
+}
+
+function runtimePath(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value || value.length > 512 ||
+      !/^\/?[a-zA-Z0-9._~-]*(?:\/[a-zA-Z0-9._~-]+)*\/?$/.test(value) ||
+      value.includes('//') || value.split('/').some(part => part === '.' || part === '..')) {
+    invalid(field, '须为不含查询、片段或路径回退的站内相对路径');
+  }
+  return value;
+}
+
+export function isPluginConfigValue(field: PluginConfigField, value: unknown): value is PluginConfigValue {
+  if (field.type === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value) ||
+      (field.min !== undefined && value < field.min) || (field.max !== undefined && value > field.max)) return false;
+  } else if (field.type === 'boolean') {
+    if (typeof value !== 'boolean') return false;
+  } else if (typeof value !== 'string' || value.length > 4096 || /[\u0000\r\n\uD800-\uDFFF]/u.test(value) ||
+      ((field.required || field.type === 'secret') && !value.trim()) ||
+      (field.key === PLUGIN_UPSTREAM_TOKEN_KEY && (!/^[!-~]+$/.test(value) || value.includes(',')))) return false;
+  return !field.options || field.options.some(option => option === value);
 }
 
 function readConfig(value: unknown): PluginConfigField[] {
@@ -93,16 +137,39 @@ function readConfig(value: unknown): PluginConfigField[] {
   const seen = new Set<string>();
   return Array.from(value, (entry, index): PluginConfigField => {
     const field = `config[${index}]`;
-    const {key, type, required} = object(entry, field, ['key', 'type', 'required']);
+    const {key, type, required, label, default: initial, min, max, options} =
+      object(entry, field, ['key', 'type', 'required', 'label', 'default', 'min', 'max', 'options']);
     if (typeof key !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || key === 'constructor' || seen.has(key)) {
       invalid(`${field}.key`, '须为唯一且有效的配置键');
     }
     if (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'secret') {
       invalid(`${field}.type`, '须为 string、number、boolean 或 secret');
     }
+    if (key === PLUGIN_UPSTREAM_TOKEN_KEY && type !== 'secret') invalid(`${field}.type`, '须为 secret');
     if (required !== undefined && typeof required !== 'boolean') invalid(`${field}.required`, '须为布尔值');
+    if (label !== undefined && (typeof label !== 'string' || !label.trim() || label.length > 80 || /[\u0000-\u001f\u007f]/.test(label))) {
+      invalid(`${field}.label`, '须为 1–80 位的单行文本');
+    }
+    if (min !== undefined && (type !== 'number' || typeof min !== 'number' || !Number.isFinite(min))) invalid(`${field}.min`, '须为有限数字');
+    if (max !== undefined && (type !== 'number' || typeof max !== 'number' || !Number.isFinite(max))) invalid(`${field}.max`, '须为有限数字');
+    if (typeof min === 'number' && typeof max === 'number' && min > max) invalid(`${field}.max`, '须大于或等于 min');
+    const result: PluginConfigField = {
+      key, type, ...(required !== undefined && {required}), ...(label !== undefined && {label}),
+      ...(min !== undefined && {min}), ...(max !== undefined && {max}),
+    };
+    if (options !== undefined) {
+      if (type === 'secret' || !Array.isArray(options) || !options.length || options.length > 32 ||
+          [...options].some(option => !isPluginConfigValue(result, option)) || new Set(options).size !== options.length) {
+        invalid(`${field}.options`, '须为至多 32 项去重的有效非敏感值');
+      }
+      result.options = [...options];
+    }
+    if (initial !== undefined) {
+      if (type === 'secret' || !isPluginConfigValue(result, initial)) invalid(`${field}.default`, '须为有效的非敏感值');
+      result.default = initial;
+    }
     seen.add(key);
-    return {key, type, ...(required !== undefined && {required})};
+    return result;
   });
 }
 

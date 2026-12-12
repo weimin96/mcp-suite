@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "product.modra",
+  "version": "1.0.0",
+  "name": "Modra",
+  "capabilities": ["mcp", "app"],
+  "runtime": {
+    "kind": "remote",
+    "url": "https://modra-runtime.example.invalid/mcp",
+    "appUrl": "https://modra-viewer.example.invalid/",
+    "healthUrl": "https://modra-health.example.invalid/api/health"
+  }
+}

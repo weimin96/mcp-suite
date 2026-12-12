@@ -1,4 +1,4 @@
-import {constants,closeSync,fstatSync,mkdirSync,openSync,readFileSync} from 'node:fs';
+import {constants,closeSync,fstatSync,mkdirSync,openSync,readFileSync,realpathSync} from 'node:fs';
 import {dirname,isAbsolute} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import type {ControlProduct,DefaultLayerTree,MapProduct,RuntimeHeartbeat} from '@mcp-suite/control-contracts';
@@ -18,6 +18,14 @@ export function sqlitePath(env:NodeJS.ProcessEnv):string {
   if(!env.MCP_CONTROL_SQLITE_PATH)throw new Error('未配置绝对文件路径 MCP_CONTROL_SQLITE_PATH');
   return env.MCP_CONTROL_SQLITE_PATH;
 }
+function ensurePrivateDatabase(path:string,mustExist=false){
+  const flags=constants.O_RDWR|constants.O_NOFOLLOW|(mustExist?0:constants.O_CREAT);
+  const fd=openSync(path,flags,0o600);
+  try{
+    const stat=fstatSync(fd);
+    if(!stat.isFile()||(process.platform!=='win32'&&(stat.mode&0o077)!==0))throw new Error('控制面存储须为仅所有者可读写的常规文件');
+  }finally{closeSync(fd);}
+}
 export class Store {
   private conn?:DatabaseSync;
   constructor(private readonly path:string,private readonly options:{mustExist?:boolean}={}){
@@ -28,12 +36,7 @@ export class Store {
     if(this.conn)return;
     if(!this.options.mustExist)mkdirSync(dirname(this.path),{recursive:true,mode:0o700});
     // Precreate privately before SQLite creates journals, including on permissive user umasks.
-    const flags=constants.O_RDWR|constants.O_NOFOLLOW|(this.options.mustExist?0:constants.O_CREAT);
-    const fd=openSync(this.path,flags,0o600);
-    try{
-      const stat=fstatSync(fd);
-      if(!stat.isFile()||(process.platform!=='win32'&&(stat.mode&0o077)!==0))throw new Error('控制面存储须为仅所有者可读写的常规文件');
-    }finally{closeSync(fd);}
+    ensurePrivateDatabase(this.path, this.options.mustExist);
     const db=new DatabaseSync(this.path);
     this.conn=db;
     try{
@@ -41,9 +44,9 @@ export class Store {
       this.tx(()=>{
         const owner=db.prepare('PRAGMA application_id').get()?.application_id;
         const version=db.prepare('PRAGMA user_version').get()?.user_version;
-        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6)) {
+        if(owner===APP_ID && (version===1||version===2||version===3||version===4||version===5||version===6||version===7||version===8)) {
           this.checkState();
-          if(version===6)return;
+          if(version===8)return;
         }else{
           if(this.options.mustExist||owner!==0||version!==0||db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
             throw new Error('不支持的控制面存储或版本');
@@ -56,7 +59,9 @@ export class Store {
         if(version<4)db.exec(readFileSync(new URL('../sql/004-catalog-epoch.sql',import.meta.url),'utf8'));
         if(version<5)db.exec(readFileSync(new URL('../sql/005-shares.sql',import.meta.url),'utf8'));
         if(version<6)db.exec(readFileSync(new URL('../sql/006-plugins.sql',import.meta.url),'utf8'));
-        db.exec('PRAGMA user_version=6');
+        if(version<7)db.exec(readFileSync(new URL('../sql/007-plugin-runtime.sql',import.meta.url),'utf8'));
+        if(version<8)db.exec(readFileSync(new URL('../sql/008-plugin-access.sql',import.meta.url),'utf8'));
+        db.exec('PRAGMA user_version=8');
       });
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
     }catch(e){db.close();this.conn=undefined;throw e;}
@@ -110,11 +115,28 @@ export class Store {
   async thaw(){this.tx(()=>{this.checkState();this.db.exec('UPDATE mcp_control_state SET writes_frozen=0 WHERE singleton=1');});}
 
   private get plugins(){return new PluginRepository(this.db);}
+  acquirePluginRuntime(){
+    // A separate SQLite lock keeps the catalog usable while Docker or HTTP awaits.
+    // SQLite releases the exclusive lock on process exit, including an abrupt exit.
+    const path=realpathSync(this.path)+'.plugin-runtime-lock';
+    ensurePrivateDatabase(path);
+    const lock=new DatabaseSync(path);
+    try{lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');}
+    catch{lock.close();throw new Error('此控制面数据库已由其他插件运行控制器管理');}
+    return ()=>lock.close();
+  }
+  pluginAccessRead<T>(fn:(db:DatabaseSync)=>T):T{return this.tx(()=>fn(this.db),true);}
+  pluginAccessWrite<T>(fn:(db:DatabaseSync)=>T):T{return this.write(()=>fn(this.db));}
+  notePluginContainer(id:string,owner:string,revision:number,daemon:string|null){
+    return this.tx(()=>this.plugins.setContainerDaemon(id,owner,revision,daemon));
+  }
+  getPluginRuntime(id:string){return this.plugins.runtime(id);}
+  restartPlugin(id:string){return this.write(()=>this.plugins.restart(id));}
   listPlugins(){return this.plugins.list();}
   getPlugin(id:string){return this.plugins.get(id);}
   registerPlugin(manifest:PluginManifest){return this.write(()=>this.plugins.register(manifest));}
   setPluginDesiredState(id:string,state:PluginDesiredState){return this.write(()=>this.plugins.setDesiredState(id,state));}
-  unregisterPlugin(id:string){return this.write(()=>this.plugins.unregister(id));}
+  unregisterPlugin(id:string,owner?:string,revision?:number){return this.write(()=>this.plugins.unregister(id,owner,revision));}
 
   private get observations(){return new RuntimeObservationRepository(this.db);}
   async heartbeat(product:ControlProduct,heartbeat:RuntimeHeartbeat){

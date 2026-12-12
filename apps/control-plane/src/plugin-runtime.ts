@@ -1,0 +1,292 @@
+import type {
+  PluginDesiredState, PluginManifest, PluginObservedState, PluginRegistration,
+} from '@mcp-suite/control-contracts/plugin-manifest';
+import type {Store} from './db.js';
+import {Fault} from './model.js';
+import {PluginConfig,pluginMasterKey} from './plugin-config.js';
+import {PluginDockerDriver} from './plugin-docker.js';
+
+export type PluginTarget = {mcpUrl?: string; appUrl?: string; upstreamToken?: string};
+export type PluginRuntimeOptions = {
+  masterKey?: Buffer;
+  docker?: PluginDockerDriver;
+  pollMs?: number;
+  healthTimeoutMs?: number;
+  retryDelaysMs?: readonly number[];
+  healthProbe?: typeof probe;
+};
+
+export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptions {
+  const enabled = env.MCP_CONTROL_PLUGIN_DOCKER_ENABLED;
+  if (enabled !== undefined && enabled !== '0' && enabled !== '1') {
+    throw new Error('MCP_CONTROL_PLUGIN_DOCKER_ENABLED 须为 0 或 1');
+  }
+  return {
+    masterKey: pluginMasterKey(env),
+    docker: enabled === '1'
+      ? new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock')
+      : undefined,
+  };
+}
+
+type RuntimeRecord = ReturnType<Store['getPluginRuntime']>;
+type Observation = {
+  owner: string;
+  revision: number;
+  state: PluginObservedState;
+  failures: number;
+  due: number;
+  checked?: number;
+  error?: string;
+  target?: PluginTarget;
+};
+
+function same(a: {owner: string; revision: number}, b: RuntimeRecord) {
+  return a.owner === b.owner && a.revision === b.revision;
+}
+
+function targets(manifest: PluginManifest, upstreamToken?: string, hostPort?: number) {
+  const {runtime, capabilities} = manifest;
+  const hasMcp = capabilities.includes('mcp');
+  const hasApp = capabilities.includes('app');
+  const relative = (path: string) => 'http://127.0.0.1:' + hostPort + (path.startsWith('/') ? path : '/' + path);
+  const mcpUrl = hasMcp ? runtime.kind === 'remote' ? runtime.url : relative(runtime.mcpPath ?? '/mcp') : undefined;
+  const appUrl = hasApp ? runtime.kind === 'remote' ? runtime.appUrl : relative(runtime.appPath ?? '/') : undefined;
+  if (!mcpUrl && !appUrl) throw new Fault(503, '插件未声明可用的服务地址');
+  const healthUrl = runtime.kind === 'remote' ? runtime.healthUrl : runtime.healthPath && relative(runtime.healthPath);
+  return {target: {mcpUrl, appUrl, upstreamToken}, healthUrl: healthUrl ?? mcpUrl ?? appUrl!};
+}
+
+async function probe(url: string, target: PluginTarget, signal: AbortSignal) {
+  const healthOrigin = new URL(url).origin;
+  const authenticatedOrigin = [target.mcpUrl, target.appUrl].some(endpoint => endpoint && new URL(endpoint).origin === healthOrigin);
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'GET', redirect: 'manual', signal,
+      headers: target.upstreamToken && authenticatedOrigin ? {authorization: 'Bearer ' + target.upstreamToken} : undefined,
+    });
+  } catch {
+    throw new Fault(503, signal.aborted ? '插件健康检查超时或已取消' : '无法连接插件健康检查地址');
+  }
+  // Health is status-only. Never consume or store an upstream response body.
+  void response.body?.cancel().catch(() => {});
+  if (!response.ok) throw new Fault(503, '插件健康检查返回 HTTP ' + response.status);
+}
+
+export class PluginRuntimeController {
+  readonly config: PluginConfig;
+  private readonly observations = new Map<string, Observation>();
+  private readonly jobs = new Map<string, Promise<void>>();
+  private readonly pollMs: number;
+  private readonly healthTimeoutMs: number;
+  private readonly retryDelaysMs: readonly number[];
+  private timer?: ReturnType<typeof setInterval>;
+  private shutdown?: AbortController;
+  private release?: () => void;
+
+  constructor(private readonly store: Store, private readonly options: PluginRuntimeOptions = {}) {
+    this.config = new PluginConfig(store, options.masterKey);
+    this.pollMs = options.pollMs ?? 5000;
+    this.healthTimeoutMs = options.healthTimeoutMs ?? 2000;
+    this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000, 10_000];
+  }
+
+  start() {
+    if (this.shutdown) return;
+    this.release = this.store.acquirePluginRuntime();
+    this.shutdown = new AbortController();
+    this.tick();
+    this.timer = setInterval(() => this.tick(), Math.min(this.pollMs, 1000));
+    this.timer.unref();
+  }
+
+  async close() {
+    clearInterval(this.timer);
+    if (!this.shutdown || this.shutdown.signal.aborted) return;
+    this.shutdown.abort();
+    try {
+      await Promise.all(this.jobs.values());
+      this.options.docker?.close();
+    } finally {
+      this.release?.();
+      this.release = undefined;
+      this.shutdown = undefined;
+      this.observations.clear();
+    }
+  }
+
+  private tick() {
+    try {
+      for (const {manifest} of this.store.listPlugins()) this.schedule(manifest.id);
+    } catch {
+      // A database failure denies routing. The next tick can resume when storage is available.
+    }
+  }
+
+  private needsStopCheck(record: RuntimeRecord) {
+    return record.registration.manifest.runtime.kind === 'container' &&
+      (Boolean(record.containerDaemon) || Boolean(this.options.docker));
+  }
+
+  private schedule(id: string, force = false) {
+    if (!this.shutdown || this.shutdown.signal.aborted) return;
+    const record = this.store.getPluginRuntime(id);
+    const previous = this.observations.get(id);
+    let observation = previous && same(previous, record) ? previous : undefined;
+    if (!observation) {
+      observation = {
+        owner: record.owner,
+        revision: record.revision,
+        state: record.registration.desiredState === 'enabled' ? 'starting' : this.needsStopCheck(record) ? 'stopping' : 'stopped',
+        failures: 0,
+        due: 0,
+      };
+      this.observations.set(id, observation);
+    }
+    if (force) {
+      observation.failures = 0;
+      observation.due = 0;
+    }
+    if (this.jobs.has(id) || observation.due > Date.now()) return;
+    if (record.registration.desiredState === 'disabled' &&
+        (!this.needsStopCheck(record) || observation.state === 'stopped')) return;
+    const signal = this.shutdown.signal;
+    const job = this.reconcile(id, record, observation, signal).finally(() => {
+      this.jobs.delete(id);
+      if (signal.aborted) return;
+      try {
+        if (!same(record, this.store.getPluginRuntime(id))) this.schedule(id);
+      } catch {
+        // The registration may have been deleted while its previous probe was in flight.
+      }
+    });
+    this.jobs.set(id, job);
+  }
+
+  private async reconcile(id: string, record: RuntimeRecord, observed: Observation, signal: AbortSignal) {
+    const current = () => {
+      if (signal.aborted || !same(record, this.store.getPluginRuntime(id))) throw new Fault(409, '插件运行期望已变更');
+    };
+    const {registration: {manifest, desiredState}, owner, revision, containerDaemon} = record;
+    const docker = this.options.docker;
+    try {
+      let hostPort: number | undefined;
+      if (manifest.runtime.kind === 'container') {
+        if (desiredState === 'enabled' && !manifest.runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
+        if (!docker) throw new Fault(503, '未启用容器管理（MCP_CONTROL_PLUGIN_DOCKER_ENABLED）');
+      }
+      const configuration = desiredState === 'enabled' ? this.config.runtime(id) : undefined;
+      if (manifest.runtime.kind === 'container' && docker) {
+        const daemon = await docker.daemon();
+        current();
+        if (containerDaemon && containerDaemon !== daemon) throw new Fault(503, '当前 Docker 守护进程与登记记录不一致');
+        const mark = (identity: string | null) => {
+          const updated = this.store.notePluginContainer(id, owner, revision, identity);
+          if (!updated) throw new Fault(409, '插件运行期望已变更');
+        };
+        if (desiredState === 'disabled') {
+          await docker.stop(owner, current);
+          current();
+          if (containerDaemon) mark(null);
+          Object.assign(observed, {state: 'stopped', checked: Date.now(), error: undefined});
+          return;
+        }
+        hostPort = await docker.ensure(owner, revision, manifest.runtime, manifest.resources, configuration!.env,
+          current, () => {if (!containerDaemon) mark(daemon);});
+        current();
+      }
+      const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort);
+      await (this.options.healthProbe ?? probe)(healthUrl, target, AbortSignal.any([signal, AbortSignal.timeout(this.healthTimeoutMs)]));
+      current();
+      Object.assign(observed, {
+        state: 'ready', target, checked: Date.now(), failures: 0, due: Date.now() + this.pollMs, error: undefined,
+      });
+    } catch (error) {
+      if (signal.aborted || this.observations.get(id) !== observed) return;
+      const delay = this.retryDelaysMs[observed.failures++];
+      Object.assign(observed, {
+        state: 'error', target: undefined, checked: Date.now(),
+        due: delay === undefined ? Infinity : Date.now() + delay,
+        error: error instanceof Fault && error.status === 503 ? error.message : '无法核对插件运行状态',
+      });
+    }
+  }
+
+  private view(record: RuntimeRecord): PluginRegistration {
+    const {registration} = record;
+    if (!this.shutdown || this.shutdown.signal.aborted) return registration;
+    const observed = this.observations.get(registration.manifest.id);
+    if (!observed || !same(observed, record)) {
+      return {...registration, observedState: registration.desiredState === 'enabled' ? 'starting'
+        : this.needsStopCheck(record) ? 'stopping' : 'stopped'};
+    }
+    const stale = observed.state === 'ready' && !this.isFresh(observed);
+    return {
+      ...registration,
+      observedState: stale ? 'error' : observed.state,
+      ...(observed.checked !== undefined && {checkedAt: new Date(observed.checked).toISOString()}),
+      ...(stale ? {lastError: '插件健康检查结果已过期'} : observed.error && {lastError: observed.error}),
+    };
+  }
+
+  private isFresh(observed: Observation) {
+    return observed.checked !== undefined && Date.now() - observed.checked <= this.pollMs * 2 + this.healthTimeoutMs;
+  }
+
+  list() {
+    return this.store.listPlugins().map(({manifest}) => this.get(manifest.id));
+  }
+
+  get(id: string) {
+    return this.view(this.store.getPluginRuntime(id));
+  }
+
+  async resolve(id: string): Promise<PluginTarget> {
+    const record = this.store.getPluginRuntime(id);
+    const observed = this.observations.get(id);
+    if (!this.shutdown || this.shutdown.signal.aborted || record.registration.desiredState !== 'enabled' ||
+        !observed || !same(observed, record) || observed.state !== 'ready' || !this.isFresh(observed) || !observed.target) {
+      throw new Fault(503, '插件未就绪');
+    }
+    return {...observed.target};
+  }
+
+  setDesiredState(id: string, state: PluginDesiredState) {
+    this.store.setPluginDesiredState(id, state);
+    this.schedule(id, true);
+    return this.get(id);
+  }
+
+  updateConfig(id: string, body: unknown) {
+    const result = this.config.update(id, body);
+    this.schedule(id);
+    return result;
+  }
+
+  async recover(id: string) {
+    this.schedule(id, true);
+    const record = this.store.getPluginRuntime(id);
+    while (this.jobs.has(id) && same(record, this.store.getPluginRuntime(id))) await this.jobs.get(id);
+    return this.get(id);
+  }
+
+  async restart(id: string) {
+    if (!this.shutdown || this.shutdown.signal.aborted) throw new Fault(503, '插件运行控制器未启动');
+    const record = this.store.restartPlugin(id);
+    const result = await this.recover(id);
+    if (!same(record, this.store.getPluginRuntime(id))) throw new Fault(409, '插件运行期望已变更');
+    if (result.observedState !== 'ready') throw new Fault(503, result.lastError ?? '插件尚未就绪');
+    return result;
+  }
+
+  unregister(id: string) {
+    const record = this.store.getPluginRuntime(id);
+    if (record.registration.desiredState === 'disabled' &&
+        this.needsStopCheck(record) && this.view(record).observedState !== 'stopped') {
+      throw new Fault(409, '请等待插件容器确认停止');
+    }
+    this.store.unregisterPlugin(id, record.owner, record.revision);
+    this.observations.delete(id);
+  }
+}

@@ -160,7 +160,7 @@ test('an existing v3 database upgrades to the current version in place without r
     assert.deepEqual(store.catalogRelease('openlayers'),{revision:7,tree:published});
     const sql=new DatabaseSync(path,{readOnly:true});
     try{
-      assert.equal(sql.prepare('PRAGMA user_version').get()?.user_version,6);
+      assert.equal(sql.prepare('PRAGMA user_version').get()?.user_version,8);
       assert.equal(sql.prepare('SELECT count(*) AS rows FROM mcp_catalog_epoch').get()?.rows,1);
     }finally{sql.close();}
     assert.match(store.catalogEpoch().epoch,/^[0-9a-f]{32}$/);

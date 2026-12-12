@@ -72,7 +72,8 @@ const [controlPort,modraPort,cesiumPort,cesiumWs,olPort] = await ports(5)
 const base=p=>'http://'+host+':'+p
 const cp=base(controlPort),address={modra:base(modraPort),cesium:base(cesiumPort),openlayers:base(olPort)}
 const storage = {MCP_CONTROL_SQLITE_PATH:join(dir,'control.sqlite')}
-const controlEnv={...storage,MCP_CONTROL_HOST:host,MCP_CONTROL_PORT:String(controlPort),...Object.fromEntries(Object.entries(token).map(([k,v])=>['MCP_CONTROL_'+k.toUpperCase()+'_TOKEN',v]))}
+const cesiumServiceToken=secret()
+const controlEnv={...storage,MCP_CONTROL_PLUGIN_MASTER_KEY:randomBytes(32).toString('hex'),...Object.fromEntries(products.map(p=>['MCP_PLUGIN_'+p.toUpperCase()+'_MCP_URL',address[p]+'/mcp'])),MCP_CONTROL_HOST:host,MCP_CONTROL_PORT:String(controlPort),...Object.fromEntries(Object.entries(token).map(([k,v])=>['MCP_CONTROL_'+k.toUpperCase()+'_TOKEN',v]))}
 const runtimeCfg=product=>({MCP_CONTROL_URL:cp,MCP_CONTROL_ADAPTER_TOKEN:token[product]})
 const auth=(product,key)=>request(cp+'/api/control/v1/authorize','POST',{product,apiKey:key},token[product])
 const admin=(suffix,method='GET',data)=>request(cp+'/api/admin/'+suffix,method,data,token.admin)
@@ -150,7 +151,7 @@ try{
     assert.ok(keys.every(row=>!('keyHash'in row)&&!('key'in row)))
   })
   await bootModra()
-  const cm=start('cesium',process.execPath,[entry.cesium,'--transport','http','--port',String(cesiumPort)],{...runtimeCfg('cesium'),CESIUM_HOST:host,CESIUM_WS_PORT:String(cesiumWs),CESIUM_AUTH_TOKEN:secret(),CESIUM_STATE_DIR:join(dir,'cesium')})
+  const cm=start('cesium',process.execPath,[entry.cesium,'--transport','http','--port',String(cesiumPort)],{...runtimeCfg('cesium'),CESIUM_HOST:host,CESIUM_WS_PORT:String(cesiumWs),CESIUM_AUTH_TOKEN:cesiumServiceToken,CESIUM_STATE_DIR:join(dir,'cesium')})
   const ol=start('openlayers',process.execPath,[entry.openlayers],{...runtimeCfg('openlayers'),OPENLAYERS_HOST:host,OPENLAYERS_RUNTIME_PORT:String(olPort),OPENLAYERS_AUTH_TOKEN:secret(),OPENLAYERS_VIEWER_ORIGIN:address.openlayers,OPENLAYERS_SERVE_VIEWER:'false'})
   await wait('Cesium runtime',async()=> (await get(base(cesiumWs)+'/api/control/v1/status',token.cesium)).status===200,16000,cm)
   await wait('OpenLayers runtime',async()=> (await get(address.openlayers+'/api/control/v1/status',token.openlayers)).status===200,16000,ol)
@@ -174,6 +175,43 @@ try{
     scope=await body(await admin('keys','POST',{name:'cesium only',grants:['cesium']}),201,'single scope')
     await checkProducts(all.key,products);await checkProducts(scope.key,['cesium'])
     const list=await body(await get(address.modra+'/api/projects',all.key),200,'other space');assert.ok(!list.some(x=>x.id===fixture.id))
+  })
+  await safe('three real products registered and ready through plugin platform',async()=>{
+    for(const p of products){
+      const appUrl=p==='cesium'?base(cesiumWs):address[p]
+      const healthUrl=p==='cesium'?appUrl+'/api/status':address[p]+(p==='modra'?'/api/health':'/health')
+      await body(await admin('plugins','POST',{schemaVersion:1,id:'product.'+p,name:p,version:'1.0.0',capabilities:['mcp','app'],runtime:{kind:'remote',url:address[p]+'/mcp',appUrl,healthUrl},...(p==='cesium'?{config:[{key:'MCP_UPSTREAM_TOKEN',type:'secret',required:true}]}:{})}),201,p+' register')
+      if(p==='cesium')await body(await admin('plugins/product.cesium/config','PUT',{values:{MCP_UPSTREAM_TOKEN:cesiumServiceToken}}),200,'cesium probe credential')
+      await body(await admin('plugins/product.'+p+'/desired-state','PUT',{desiredState:'enabled'}),200,p+' enable')
+    }
+    try{await wait('plugin runtimes ready',async()=>{const rows=await body(await admin('plugins'),200,'plugin list');return products.every(p=>rows.some(r=>r.manifest.id==='product.'+p&&r.observedState==='ready'))},12000)}catch(error){console.error((await body(await admin('plugins'),200,'plugin list')).map(r=>[r.manifest.id,r.observedState,r.lastError]));throw error}
+    for(const p of products){
+      const row=await body(await admin('plugins/product.'+p+'/application'),200,p+' app entry')
+      assert.equal(new URL(row.url).origin,p==='cesium'?base(cesiumWs):address[p])
+    }
+    for(const p of products){
+      const version=p==='cesium'?'2026-07-28':'2025-11-25'
+      const endpoint=cp+'/mcp/product.'+p+(p==='openlayers'?'?sessionId=plugin-smoke':'')
+      const headers={authorization:'Bearer '+all.key,accept:'application/json, text/event-stream','content-type':'application/json','mcp-protocol-version':version}
+      const post=(method,params={},id=1)=>fetchLocal(endpoint,{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',...(id===null?{}:{id}),method,params})})
+      let params={}
+      if(p==='cesium'){
+        headers['X-Cesium-Session-Id']='plugin-smoke'
+        params={_meta:{'io.modelcontextprotocol/protocolVersion':version,'io.modelcontextprotocol/clientInfo':{name:'suite-smoke',version:'1'},'io.modelcontextprotocol/clientCapabilities':{}}}
+      }else{
+        const init=await post('initialize',{protocolVersion:version,capabilities:{},clientInfo:{name:'suite-smoke',version:'1'}})
+        assert.equal(init.status,200,p+' gateway initialize')
+        headers['mcp-session-id']=init.headers.get('mcp-session-id')
+        assert.ok(headers['mcp-session-id'],p+' gateway session')
+        await init.text()
+        const notice=await post('notifications/initialized',{},null)
+        assert.ok(notice.ok,p+' gateway initialized notification')
+        await notice.text()
+      }
+      const result=await post('tools/list',params)
+      assert.equal(result.status,200,p+' gateway tools/list')
+      assert.ok(parseRpc(await result.text()).result?.tools?.length,p+' gateway tool definitions')
+    }
   })
   await safe('three runtimes reported live heartbeats independently',async()=>{
     await wait('all heartbeats',async()=>{const rows=await monitor();return products.every(p=>rows.some(r=>r.product===p&&r.state==='reachable'&&r.instances?.length===1))},25000)

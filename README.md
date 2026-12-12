@@ -34,3 +34,7 @@
 根目录统一维护唯一 `package-lock.json`。产品构建脚本只构建自身及其公共包依赖，不触发其他产品构建。
 
 系统边界、状态归属、兼容策略和迁移验收见[架构决策与迁移](docs/architecture.md)。
+
+## 插件接入
+
+Modra、Cesium MCP 和 OpenLayers MCP 提供远程插件 manifest 示例。登记和运行状态验收沿用各产品独立部署与原控制面授权，步骤见 [P0 插件接入与回滚](docs/plugin-platform.md)。本机可用 [DBHub SQLite 验收](docs/plugin-platform-dbhub.md) 验证外部插件的 MCP 调用与撤权。

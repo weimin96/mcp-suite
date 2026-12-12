@@ -1,0 +1,368 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdtemp, rm} from 'node:fs/promises';
+import type {Server} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {test, type TestContext} from 'node:test';
+import express, {type ErrorRequestHandler} from 'express';
+import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
+import {Store} from '../src/db.js';
+import {digest, Fault} from '../src/model.js';
+import {gatewayCredential, hasPluginGrant, issuePluginKey, pluginKeys, revokePluginKey} from '../src/plugin-access.js';
+import {mountPluginGateway, type PluginGatewayController} from '../src/plugin-gateway.js';
+import {GatewaySessions} from '../src/plugin-gateway-transport.js';
+
+const PROTOCOL = '2025-11-25';
+const initialize = {jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+  protocolVersion: PROTOCOL, capabilities: {}, clientInfo: {name: 'gateway-test', version: '1.0.0'},
+}};
+const initialized = {jsonrpc: '2.0', method: 'notifications/initialized'};
+const rpc = (method: string, params?: unknown) => ({jsonrpc: '2.0', id: 2, method, params});
+const accept = 'application/json, text/event-stream';
+
+test('SQLite authorization is transactional, frozen and tied to the registration', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'plugin-grants-'));
+  const store = new Store(join(directory, 'control.sqlite'));
+  try {
+    await store.init();
+    const manifest = validatePluginManifest({schemaVersion: 1, id: 'fixture.app', version: '1.0.0', capabilities: ['app'],
+      runtime: {kind: 'remote', url: 'https://test.invalid/', appUrl: 'https://test.invalid/app'}});
+    store.registerPlugin(manifest);
+    assert.throws(() => issuePluginKey(store, 'fixture', [manifest.id, 'missing']), /未登记/);
+    assert.deepEqual(pluginKeys(store), []);
+    const {key, record} = issuePluginKey(store, 'fixture', [manifest.id]);
+    const credential = gatewayCredential(store, 'Bearer ' + key);
+    assert.equal(credential.kind, 'plugin');
+    assert.equal(hasPluginGrant(store, credential, manifest.id), true);
+    const row = store.pluginAccessRead(db => db.prepare('SELECT * FROM mcp_plugin_keys').get());
+    assert.equal(row?.key_hash, digest(key));
+    assert.ok(!JSON.stringify(row).includes(key));
+    await store.freezeAndExport();
+    assert.throws(() => revokePluginKey(store, record.id), /冻结/);
+    await store.thaw();
+    store.unregisterPlugin(manifest.id);
+    store.registerPlugin(manifest);
+    assert.equal(hasPluginGrant(store, credential, manifest.id), false);
+    assert.deepEqual(pluginKeys(store)[0].grants, []);
+    assert.equal(revokePluginKey(store, record.id).enabled, false);
+    assert.throws(() => gatewayCredential(store, 'Bearer ' + key), /无效/);
+  } finally {
+    await store.close();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test('gateway session ownership, upstream collisions, caps and revocation', () => {
+  const sessions = new GatewaySessions();
+  const session = sessions.open('plugin:key-a', 'fixture.alpha');
+  assert.throws(() => sessions.get('plugin:key-a', 'fixture.alpha', session.id), /不存在/);
+  session.initialized = true;
+  assert.equal(sessions.get('plugin:key-a', 'fixture.alpha', session.id), session);
+  assert.throws(() => sessions.get('plugin:key-b', 'fixture.alpha', session.id), /不存在/);
+  assert.throws(() => sessions.get('plugin:key-a', 'fixture.beta', session.id), /不存在/);
+  const target = {url: 'https://fixture.invalid/a', identity: 'target-a'};
+  sessions.bind(session, 'fixture.alpha', {target, upstreamId: 'upstream-only-id'});
+  const other = sessions.open('plugin:key-b', 'fixture.beta');
+  assert.throws(() => sessions.bind(other, 'fixture.beta', {upstreamId: 'upstream-only-id',
+    target: {...target, url: 'https://fixture.invalid/b'}}), /冲突/);
+  for (let index = 0; index < 7; index++) sessions.open('plugin:key-a', '');
+  assert.throws(() => sessions.open('plugin:key-a', ''), /上限/);
+  sessions.revoke('plugin:key-a');
+  assert.throws(() => sessions.get('plugin:key-a', 'fixture.alpha', session.id), /不存在/);
+  assert.throws(() => sessions.bind(other, 'fixture.beta', {target, upstreamId: 'upstream-only-id'}), /冲突/);
+  assert.ok(sessions.open('plugin:key-a', ''));
+});
+
+async function listen(t: TestContext, app: express.Express) {
+  const server: Server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(done => server.close(() => done()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return 'http://127.0.0.1:' + address.port;
+}
+
+async function upstream(t: TestContext) {
+  const app = express();
+  app.use(express.json());
+  const calls: {plugin: string; method: string; auth?: string; session?: string; cookie?: string;
+    marker?: string; selector: unknown; rpc?: string}[] = [];
+  const sessions = new Map<string, {plugin: string; auth?: string; ready: boolean}>();
+  let disconnected: (() => void) | undefined;
+  app.all('/:plugin/mcp', (req, res) => {
+    const plugin = req.params.plugin;
+    const {body} = req;
+    const auth = req.get('authorization');
+    const session = req.get('mcp-session-id');
+    calls.push({
+      plugin, method: req.method, auth, session, cookie: req.get('cookie'),
+      marker: req.get('x-private'), rpc: body?.method, selector: req.query.sessionId,
+    });
+    res.set({'Set-Cookie': 'upstream=private', 'X-Private': 'server-only'});
+    if (body?.method === 'initialize') {
+      const id = randomUUID();
+      sessions.set(id, {plugin, auth, ready: false});
+      res.set('Mcp-Session-Id', id);
+      const reply = {jsonrpc: '2.0', id: body.id, result: {
+        protocolVersion: PROTOCOL, capabilities: {tools: {}},
+        serverInfo: {name: plugin, version: '1.0.0'},
+      }};
+      if (plugin === 'beta') {
+        return res.type('text/event-stream').end('event: message\r\ndata: ' + JSON.stringify(reply) + '\r\n\r\n');
+      }
+      return res.json(reply);
+    }
+    const state = session ? sessions.get(session) : undefined;
+    if (!state || state.auth !== auth || state.plugin !== plugin) return res.status(404).end();
+    if (req.method === 'DELETE') {
+      sessions.delete(session!);
+      return res.status(204).end();
+    }
+    if (req.method === 'GET') {
+      res.type('text/event-stream');
+      res.flushHeaders();
+      res.once('close', () => disconnected?.());
+      return res.write('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n');
+    }
+    if (body.method === 'notifications/initialized') {
+      state.ready = true;
+      return res.status(202).end();
+    }
+    if (!state.ready) return res.status(409).end();
+    let result: unknown;
+    if (body.method === 'tools/list') {
+      result = {tools: [{name: 'lookup', inputSchema: {type: 'object'}}]};
+    } else if (body.method === 'tools/call') {
+      result = {content: [{type: 'text', text: plugin + ':' + body.params.name + ':' + body.params.arguments?.value}]};
+    } else {
+      result = {};
+    }
+    res.json({jsonrpc: '2.0', id: body.id, result});
+  });
+  const origin = await listen(t, app);
+  return {
+    origin, calls, onDisconnect: () => new Promise<void>(resolve => { disconnected = resolve; }),
+  };
+}
+
+async function fixture(t: TestContext) {
+  const upstreamA = await upstream(t);
+  const legacy = await upstream(t);
+  const directory = await mkdtemp(join(tmpdir(), 'plugin-gateway-'));
+  const store = new Store(join(directory, 'control.sqlite'));
+  await store.init();
+  t.after(async () => {
+    await store.close();
+    await rm(directory, {recursive: true, force: true});
+  });
+  const alpha = 'fixture.alpha';
+  const beta = 'other.beta';
+  const legacyId = 'product.openlayers';
+  const shadow = 'fixture.shadow';
+  const legacyUrl = legacy.origin + '/openlayers/mcp';
+  const alphaUrl = upstreamA.origin + '/alpha/mcp';
+  const betaUrl = upstreamA.origin + '/beta/mcp';
+  const token = 'test-service-token';
+  const admin = 'test-isolated-control-admin-token';
+  const register = (id: string, url: string, capabilities = ['mcp', 'app']) => {
+    store.registerPlugin(validatePluginManifest({
+      schemaVersion: 1, id, version: '1.0.0', capabilities, runtime: {kind: 'remote', url, appUrl: upstreamA.origin + '/app'},
+    }));
+    store.setPluginDesiredState(id, 'enabled');
+  };
+  const resolutions = new Map<string, Awaited<ReturnType<PluginGatewayController['resolve']>>>([
+    [alpha, {mcpUrl: alphaUrl, appUrl: upstreamA.origin + '/app', upstreamToken: token}],
+    [beta, {mcpUrl: betaUrl, upstreamToken: token}],
+    [legacyId, {mcpUrl: legacyUrl, upstreamToken: 'ignored-service-token'}],
+    [shadow, {mcpUrl: legacyUrl, upstreamToken: token}],
+  ]);
+  register(alpha, alphaUrl);
+  register(beta, betaUrl, ['mcp']);
+  register(legacyId, legacyUrl, ['mcp']);
+  register(shadow, legacyUrl, ['mcp']);
+  const app = express();
+  mountPluginGateway(app, store, {resolve: async id => resolutions.get(id)}, {
+    admin, legacyMcpUrls: new Map([['openlayers', legacyUrl]]),
+  });
+  const onError: ErrorRequestHandler = (error, _req, res, _next) => {
+    res.status(error instanceof Fault ? error.status : error.status ?? 500).json({error: error.message});
+  };
+  app.use(onError);
+  const origin = await listen(t, app);
+  const keyPath = '/api/admin/plugin-keys';
+  const api = (path: string, credential: string, body?: unknown, headers?: HeadersInit, method = body === undefined ? 'GET' : 'POST') => {
+    const requestHeaders = new Headers(headers);
+    requestHeaders.set('authorization', 'Bearer ' + credential);
+    if (!requestHeaders.has('accept')) requestHeaders.set('accept', accept);
+    if (body !== undefined) requestHeaders.set('content-type', 'application/json');
+    return fetch(origin + path, {
+      method, headers: requestHeaders, body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+  };
+  const issue = async (grants: string[]) => {
+    const response = await api(keyPath, admin, {name: 'fixture', grants});
+    assert.equal(response.status, 201, await response.clone().text());
+    return response.json() as Promise<{key: string; record: {id: string; grants: string[]}}>;
+  };
+  return {store, alpha, beta, legacyId, shadow, alphaUrl, token, admin, origin, keyPath,
+    upstream: upstreamA, legacy, legacyUrl, resolutions, api, issue, register};
+}
+
+test('single plugin MCP binds real HTTP and SSE to key, route and registration', async t => {
+  const f = await fixture(t);
+  const {key: a, record} = await f.issue([f.alpha, f.beta]);
+  const {key: b} = await f.issue([f.alpha]);
+  const alpha = '/mcp/' + f.alpha;
+  const beta = '/mcp/' + f.beta;
+  assert.equal((await f.api(alpha, 'bad-key', initialize)).status, 401);
+  assert.equal((await f.api(beta, b, initialize)).status, 403);
+  assert.equal(f.upstream.calls.length, 0);
+
+  const reply = await f.api(alpha, a, initialize, {cookie: 'private', 'x-private': 'private'});
+  assert.equal(reply.status, 200);
+  assert.equal((await reply.json()).result.serverInfo.name, 'alpha');
+  const id = reply.headers.get('mcp-session-id');
+  assert.ok(id);
+  assert.notEqual(id, f.upstream.calls[0].session);
+  assert.equal(reply.headers.get('set-cookie'), null);
+  assert.equal(reply.headers.get('x-private'), null);
+  assert.equal(f.upstream.calls[0].auth, 'Bearer ' + f.token);
+  assert.equal(f.upstream.calls[0].cookie, undefined);
+  assert.equal(f.upstream.calls[0].marker, undefined);
+  const session = {'mcp-session-id': id, 'mcp-protocol-version': PROTOCOL};
+  assert.equal((await f.api(alpha, b, initialized, session)).status, 404);
+  assert.equal((await f.api(beta, a, initialized, session)).status, 404);
+  assert.equal(f.upstream.calls.length, 1);
+  assert.equal((await f.api(alpha, a, initialized, session)).status, 202);
+  assert.ok(f.upstream.calls[1].session);
+  assert.notEqual(id, f.upstream.calls[1].session);
+  assert.equal((await f.api(alpha, a, rpc('tools/list'), session)).status, 200);
+
+  const aborted = f.upstream.onDisconnect();
+  const stream = await f.api(alpha, a, undefined, {...session, accept: 'text/event-stream'});
+  assert.match(stream.headers.get('content-type') ?? '', /^text\/event-stream/);
+  const reader = stream.body!.getReader();
+  assert.match(Buffer.from((await reader.read()).value!).toString(), /notifications\/tools\/list_changed/);
+  await reader.cancel();
+  const timeout = AbortSignal.timeout(5000);
+  await Promise.race([aborted, new Promise((_, reject) => timeout.addEventListener('abort', () => reject(timeout.reason), {once: true}))]);
+  assert.equal((await f.api(alpha, a, undefined, session, 'DELETE')).status, 204);
+  assert.equal(f.upstream.calls.at(-1)?.method, 'DELETE');
+  assert.equal((await f.api(alpha, a, rpc('tools/list'), session)).status, 404);
+
+  const other = await f.api(beta, a, initialize);
+  assert.equal(other.status, 200);
+  assert.match(await other.text(), /"name":"beta"/);
+  const otherSession = {'mcp-session-id': other.headers.get('mcp-session-id')!};
+  const count = f.upstream.calls.length;
+  f.store.setPluginDesiredState(f.beta, 'disabled');
+  assert.equal((await f.api(beta, a, initialized, otherSession)).status, 503);
+  assert.equal(f.upstream.calls.length, count);
+
+  assert.equal((await f.api(f.keyPath + '/' + record.id, f.admin, undefined, undefined, 'DELETE')).status, 200);
+  assert.equal((await f.api(alpha, a, initialize)).status, 401);
+  assert.equal(f.upstream.calls.length, count);
+  assert.equal((await f.api(alpha, b, initialize)).status, 200);
+});
+
+test('aggregate MCP clients discover scoped tools and use independent upstream sessions', async t => {
+  const f = await fixture(t);
+  const {key: a} = await f.issue([f.alpha, f.beta]);
+  const {key: b} = await f.issue([f.beta]);
+  async function connect(key: string) {
+    const response = await f.api('/mcp', key, initialize);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).result.protocolVersion, PROTOCOL);
+    const id = response.headers.get('mcp-session-id');
+    assert.ok(id);
+    const session = {'mcp-session-id': id, 'mcp-protocol-version': PROTOCOL};
+    assert.equal((await f.api('/mcp', key, initialized, session)).status, 202);
+    return {session, request: async (method: string, params?: unknown) =>
+      (await f.api('/mcp', key, rpc(method, params), session)).json()};
+  }
+  const first = await connect(a);
+  const second = await connect(b);
+  assert.equal(f.upstream.calls.length, 0);
+  assert.deepEqual((await first.request('tools/list')).result.tools.map((tool: {name: string}) => tool.name),
+    [f.alpha + '--lookup', f.beta + '--lookup']);
+  assert.deepEqual((await second.request('tools/list')).result.tools.map((tool: {name: string}) => tool.name), [f.beta + '--lookup']);
+  const input = {name: f.beta + '--lookup', arguments: {value: 'one'}};
+  assert.deepEqual((await first.request('tools/call', input)).result.content, [{type: 'text', text: 'beta:lookup:one'}]);
+  assert.deepEqual((await second.request('tools/call', input)).result.content, [{type: 'text', text: 'beta:lookup:one'}]);
+  const calls = f.upstream.calls.filter(call => call.rpc === 'tools/call');
+  assert.ok(calls[0].session && calls[1].session);
+  assert.notEqual(calls[0].session, calls[1].session);
+  assert.equal((await f.api('/mcp', b, rpc('ping'), first.session)).status, 404);
+  const before = f.upstream.calls.length;
+  assert.match((await second.request('tools/call', {...input, name: f.alpha + '--lookup'})).error.message, /插件授权未通过/);
+  assert.equal(f.upstream.calls.length, before);
+  f.store.setPluginDesiredState(f.beta, 'disabled');
+  assert.match((await first.request('tools/call', input)).error.message, /插件已停用/);
+  assert.deepEqual((await second.request('tools/list')).result.tools, []);
+  assert.equal(f.upstream.calls.length, before);
+  assert.equal((await f.api('/mcp', a, undefined, first.session, 'DELETE')).status, 204);
+  assert.equal((await f.api('/mcp', a, rpc('ping'), first.session)).status, 404);
+});
+
+test('grant persistence, freeze, cascade, app origin and legacy Runtime identity', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.api(f.keyPath, 'wrong')).status, 401);
+  assert.equal((await f.api(f.keyPath, f.admin, {name: 'bad', grants: [f.alpha, 'missing']})).status, 400);
+  const {key, record} = await f.issue([f.alpha, f.legacyId, f.shadow]);
+  const row = f.store.pluginAccessRead(db => db.prepare('SELECT * FROM mcp_plugin_keys WHERE id=?').get(record.id)!);
+  assert.equal(row.key_hash, digest(key));
+  assert.ok(!JSON.stringify(row).includes(key));
+  const list = await (await f.api(f.keyPath, f.admin)).json();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].keyHash, undefined);
+  assert.deepEqual(list[0].grants, [f.alpha, f.shadow, f.legacyId]);
+  await f.store.freezeAndExport();
+  assert.equal((await f.api(f.keyPath, f.admin, {name: 'freeze', grants: [f.alpha]})).status, 409);
+  assert.equal((await f.api(f.keyPath + '/' + record.id, f.admin, undefined, undefined, 'DELETE')).status, 409);
+  await f.store.thaw();
+
+  const application = '/api/admin/plugins/' + f.alpha + '/application';
+  assert.equal((await f.api(application, key)).status, 401);
+  const link = await f.api(application, f.admin);
+  assert.equal(link.status, 200);
+  assert.deepEqual(await link.json(), {url: f.upstream.origin + '/app'});
+  const endpoint = f.resolutions.get(f.alpha)!;
+  for (const appUrl of [f.origin + '/app', 'javascript:alert(1)', f.upstream.origin + '/?token=secret',
+    f.upstream.origin + '/' + f.token, f.upstream.origin.replace('://', '://name:secret@') + '/']) {
+    f.resolutions.set(f.alpha, {...endpoint, appUrl});
+    assert.equal((await f.api(application, f.admin)).status, 503);
+  }
+  f.resolutions.set(f.alpha, undefined);
+  assert.equal((await f.api(application, f.admin)).status, 503);
+  assert.equal((await f.api('/mcp/' + f.alpha, key, initialize)).status, 503);
+  f.resolutions.set(f.alpha, endpoint);
+
+  const productPath = '/mcp/' + f.legacyId + '?sessionId=existing-map';
+  const authorized = await f.store.create('legacy openlayers', ['openlayers']);
+  const unrelated = await f.store.create('legacy cesium', ['cesium']);
+  assert.equal((await f.api(productPath, key, initialize)).status, 403);
+  assert.equal((await f.api('/mcp/' + f.shadow, key, initialize)).status, 403);
+  assert.equal((await f.api(productPath, unrelated.key, initialize)).status, 403);
+  assert.equal((await f.api('/mcp', unrelated.key, initialize)).status, 403);
+  f.resolutions.set(f.legacyId, {mcpUrl: f.upstream.origin + '/alpha/mcp'});
+  assert.equal((await f.api(productPath, authorized.key, initialize)).status, 403);
+  assert.equal(f.legacy.calls.length, 0);
+  assert.equal(f.upstream.calls.length, 0);
+  f.resolutions.set(f.legacyId, {mcpUrl: f.legacyUrl});
+  const legacy = await f.api(productPath, authorized.key, initialize);
+  assert.equal(legacy.status, 200);
+  assert.equal(f.legacy.calls[0].auth, 'Bearer ' + authorized.key);
+  assert.equal(f.legacy.calls[0].selector, 'existing-map');
+
+  f.store.setPluginDesiredState(f.alpha, 'disabled');
+  f.store.unregisterPlugin(f.alpha);
+  f.register(f.alpha, f.alphaUrl);
+  assert.equal((await f.api('/mcp/' + f.alpha, key, initialize)).status, 403);
+  assert.deepEqual((await (await f.api(f.keyPath, f.admin)).json())[0].grants, [f.shadow, f.legacyId]);
+});

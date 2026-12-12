@@ -1,0 +1,196 @@
+import {execFile} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import type {PluginResources,PluginRuntime} from '@mcp-suite/control-contracts/plugin-manifest';
+import {Fault} from './model.js';
+
+const OWNER = 'io.mcp-suite.runtime.owner';
+const REVISION = 'io.mcp-suite.runtime.revision';
+const containerId = /^[a-f0-9]{64}$/;
+const volumePath = /^\/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
+type ContainerRuntime = Extract<PluginRuntime, {kind: 'container'}>;
+export type DockerCommand = (args: readonly string[], input?: string, timeout?: number) => Promise<string>;
+
+export const runDocker: DockerCommand = (args, input, timeout = 5000) => new Promise((resolve, reject) => {
+  // Node's subprocess stdin may be a socket. Docker reopens the env-file by path,
+  // so give it an actual pipe. The script is constant and Docker args stay positional.
+  const command = input === undefined ? 'docker' : '/bin/bash';
+  const argv = input === undefined ? args : ['-c', 'exec docker "$@" < <(/bin/cat)', 'docker', ...args];
+  const child = execFile(command, argv, {
+    timeout, killSignal: 'SIGKILL', maxBuffer: 128 * 1024, env: {PATH: process.env.PATH},
+  }, (error, stdout) => {
+    if (error) reject(new Error('Docker CLI 调用失败'));
+    else resolve(stdout.trim());
+  });
+  child.stdin?.on('error', () => {
+    // Child exit is reported by execFile. A failed input write must never start the container.
+    child.kill('SIGKILL');
+  });
+  child.stdin?.end(input);
+});
+
+export class PluginDockerDriver {
+  private cliConfig?: string;
+
+  constructor(private readonly socket: string, private readonly run: DockerCommand = runDocker) {
+    if (!/^unix:\/\/\/[^\s?#]+$/.test(socket)) {
+      throw new Error('MCP_CONTROL_PLUGIN_DOCKER_HOST 须为本机 unix:/// 形式的 Docker 地址');
+    }
+  }
+
+  close() {
+    if (this.cliConfig) rmSync(this.cliConfig, {recursive: true, force: true});
+    this.cliConfig = undefined;
+  }
+
+  private async command(message: string, args: string[], input?: string, timeout?: number) {
+    try {
+      // A blank client config prevents implicit proxy environment injection and credential helpers.
+      const config = this.run === runDocker ? ['--config', this.cliConfig ??= mkdtempSync(join(tmpdir(), 'mcp-plugin-docker-'))] : [];
+      return await this.run([...config, '--host', this.socket, ...args], input, timeout);
+    } catch {
+      // Docker error output can contain configuration values. Only expose a fixed operation message.
+      throw new Fault(503, message);
+    }
+  }
+
+  async daemon() {
+    const output = await this.command('Docker 守护进程不可用', ['info','--format','{{.ID}} {{.ServerVersion}}']);
+    const [id, version] = output.split(/\s+/);
+    if (!id || !version || !/^[A-Za-z0-9:_-]{1,128}$/.test(id)) throw new Fault(503, 'Docker 守护进程身份不可用');
+    // Older engines can expose a published localhost port to hosts on the same L2 network.
+    if (!/^\d+\./.test(version) || Number(version.split('.')[0]) < 28) {
+      throw new Fault(503, '容器管理需要 Docker Engine 28 或更新版本');
+    }
+    return id;
+  }
+
+  private async locate(owner: string) {
+    const output = await this.command('无法读取插件容器状态', [
+      'container','ls','--all','--quiet','--no-trunc','--filter','label=' + OWNER + '=' + owner,
+    ]);
+    if (!output) return undefined;
+    if (!containerId.test(output)) throw new Fault(503, '插件容器归属不唯一或状态无效');
+    return output;
+  }
+
+  private async inspect(id: string, owner: string, port: number) {
+    const format = '{{index .Config.Labels "' + OWNER + '"}} {{index .Config.Labels "' + REVISION +
+      '"}} {{.State.Running}} {{json (index .NetworkSettings.Ports "' + port + '/tcp")}}';
+    const proof = await this.command('无法核对插件容器状态', ['container','inspect','--format',format,id]);
+    const [, actualOwner, revision, running, bindings] = /^(\S+) (\d+) (true|false) (.+)$/.exec(proof) ?? [];
+    if (actualOwner !== owner) throw new Fault(503, '插件容器归属校验失败');
+    const ports: unknown = JSON.parse(bindings);
+    const binding = Array.isArray(ports) && ports.length === 1 ? ports[0] : undefined;
+    const hostPort = binding?.HostIp === '127.0.0.1' && /^\d{1,5}$/.test(binding.HostPort)
+      ? Number(binding.HostPort)
+      : 0;
+    if (running === 'true' && !(hostPort >= 1 && hostPort <= 65535)) {
+      throw new Fault(503, '插件容器没有有效的随机回环端口');
+    }
+    return {revision: Number(revision), running: running === 'true', hostPort};
+  }
+
+  async stop(owner: string, assertCurrent: () => void) {
+    const id = await this.locate(owner);
+    if (!id) return;
+    const label = await this.command('无法核对停止目标的归属', [
+      'container','inspect','--format','{{index .Config.Labels "' + OWNER + '"}}',id,
+    ]);
+    if (label !== owner) throw new Fault(503, '插件容器归属校验失败');
+    await this.remove(id, assertCurrent);
+    if (await this.locate(owner)) throw new Fault(503, '插件容器尚未停止');
+  }
+
+  private async remove(id: string, assertCurrent: () => void) {
+    assertCurrent();
+    await this.command('停止插件容器失败', ['container','stop','--timeout','10',id], undefined, 15_000);
+    assertCurrent();
+    // No --volumes. Image-declared storage is reattached under the same name on replacement.
+    await this.command('移除插件容器失败', ['container','rm',id]);
+  }
+
+  private async image(image: string) {
+    const inspect = () => this.command('无法核对插件镜像', [
+      'image','inspect','--format','{{.Id}} {{json .Config.Volumes}}',image,
+    ]);
+    let proof: string;
+    try {
+      proof = await inspect();
+    } catch {
+      await this.command('无法拉取插件镜像', ['image','pull',image], undefined, 45_000);
+      proof = await inspect();
+    }
+    const [, id, volumes] = /^(sha256:[a-f0-9]{64}) (.+)$/.exec(proof) ?? [];
+    if (!id) throw new Fault(503, '插件镜像身份无效');
+    const paths = Object.keys(JSON.parse(volumes) ?? {});
+    if (paths.length > 8 || paths.some(path => !volumePath.test(path) || path.split('/').includes('docker.sock'))) {
+      throw new Fault(503, '插件镜像声明了不受支持的数据卷路径');
+    }
+    return {id, paths};
+  }
+
+  private async volume(owner: string, path: string) {
+    const name = 'mcp-plugin-' + owner + '-' + createHash('sha256').update(path).digest('hex').slice(0, 32);
+    await this.command('无法准备插件数据卷', ['volume','create','--driver','local','--label',OWNER+'='+owner,name]);
+    const proof = await this.command('无法核对插件数据卷', [
+      'volume','inspect','--format','{{.Driver}} {{index .Labels "' + OWNER + '"}} {{json .Options}}',name,
+    ]);
+    if (proof !== 'local ' + owner + ' null' && proof !== 'local ' + owner + ' {}') {
+      throw new Fault(503, '插件数据卷归属或驱动无效');
+    }
+    return 'type=volume,src=' + name + ',dst=' + path;
+  }
+
+  async ensure(
+    owner: string, revision: number, runtime: ContainerRuntime, resources: PluginResources | undefined,
+    env: Record<string, string>, assertCurrent: () => void, markAttempted: () => void,
+  ) {
+    if (!runtime.port) throw new Fault(503, '容器运行时须声明 runtime.port');
+    const {port} = runtime;
+    let id = await this.locate(owner);
+    let outdated: string | undefined;
+    if (id) {
+      const found = await this.inspect(id, owner, port);
+      assertCurrent();
+      markAttempted();
+      if (found.revision === revision) {
+        if (found.running) return found.hostPort;
+      } else {
+        outdated = id;
+        id = undefined;
+      }
+    }
+    if (!id) {
+      const image = await this.image(runtime.image);
+      const args = [
+        'container','create','--name','mcp-plugin-'+owner,'--label',OWNER+'='+owner,'--label',REVISION+'='+revision,
+        '--publish','127.0.0.1::'+port+'/tcp','--network','bridge','--restart','no','--pull','never',
+        '--cap-drop','ALL','--security-opt','no-new-privileges=true','--read-only','--no-healthcheck',
+        '--log-driver','none','--pids-limit','256',
+      ];
+      if (resources?.cpuMillis) args.push('--cpus', String(resources.cpuMillis / 1000));
+      if (resources?.memoryMiB) args.push('--memory', resources.memoryMiB + 'm');
+      for (const path of image.paths) {
+        assertCurrent();
+        args.push('--mount', await this.volume(owner, path));
+      }
+      const entries = Object.entries(env);
+      const input = entries.length ? entries.map(([key, value]) => key + '=' + value).join('\n') + '\n' : undefined;
+      if (input !== undefined) args.push('--env-file','/dev/stdin');
+      if (outdated) await this.remove(outdated, assertCurrent);
+      assertCurrent();
+      markAttempted();
+      id = await this.command('创建插件容器失败', [...args, image.id], input, 15_000);
+      if (!containerId.test(id)) throw new Fault(503, '新建插件容器身份无效');
+    }
+    assertCurrent();
+    await this.command('启动插件容器失败', ['container','start',id], undefined, 15_000);
+    const ready = await this.inspect(id, owner, port);
+    if (!ready.running || ready.revision !== revision) throw new Fault(503, 'Docker 未确认插件容器已运行');
+    return ready.hostPort;
+  }
+}

@@ -1,12 +1,29 @@
 import {makeApp,config} from './app.js';
+import {PluginRuntimeController,pluginRuntimeOptions} from './plugin-runtime.js';
 import {Store,sqlitePath} from './db.js';
 const secrets=config(process.env);
 const raw=process.env.MCP_CONTROL_PORT??'9120',host=process.env.MCP_CONTROL_HOST??'127.0.0.1';
 if(!/^[0-9]{1,5}$/.test(raw)||Number(raw)>65535)throw new Error('MCP_CONTROL_PORT 无效');
+const runtimeOptions=pluginRuntimeOptions(process.env);
 const db=new Store(sqlitePath(process.env));
 try{await db.init();}catch{await db.close();console.error('控制面数据库初始化失败');process.exit(1);}
-const server=makeApp(db,secrets).listen(Number(raw),host,()=>{
+const controller=new PluginRuntimeController(db,runtimeOptions);
+let app;
+try{app=makeApp(db,secrets,controller);controller.start();}
+catch{await controller.close();await db.close();console.error('控制面应用或插件运行控制器初始化失败');process.exit(1);}
+const server=app.listen(Number(raw),host,()=>{
   const addr=server.address();if(addr&&typeof addr==='object')console.log('Control Plane listening at http://'+(host.includes(':')?'['+host+']':host)+':'+addr.port);
 });
-const stop=()=>{server.close(()=>{void db.close().then(()=>process.exit(0));});};
-process.once('SIGTERM',stop);process.once('SIGINT',stop);
+let stopping=false;
+const stop=async(code=0)=>{
+  if(stopping)return;
+  stopping=true;
+  const closed=new Promise<void>(resolve=>server.close(()=>resolve()));
+  const drain=setTimeout(()=>server.closeAllConnections(),5000);
+  drain.unref();
+  try{await Promise.all([closed,controller.close()]);}
+  finally{clearTimeout(drain);await db.close();process.exitCode=code;}
+};
+server.once('error',()=>{console.error('控制面监听失败');void stop(1);});
+process.once('SIGTERM',()=>{void stop();});
+process.once('SIGINT',()=>{void stop();});

@@ -1,5 +1,6 @@
 import {catalogEditor} from '/assets/catalog.js';
 import {latestRead} from './latest-read.js';
+import {pluginAdmin} from './plugins.js';
 
 const $=id=>document.getElementById(id);
 const labels={modra:'Modra',cesium:'Cesium',openlayers:'OpenLayers'};
@@ -25,6 +26,7 @@ function leaveView(){
   clearTimeout(previous?.timer);
   previous?.read?.abort();
   editor.close();
+  plugins.close();
   hideIssued();
   hideShareIssued();
   $('records').replaceChildren();
@@ -43,7 +45,7 @@ function reset(){
   $('catalog-link').hidden=$('catalog').hidden=true;
   $('token').value='';
   $('login').hidden=false;
-  $('keys').hidden=$('monitor').hidden=$('signout').hidden=true;
+  $('keys').hidden=$('monitor').hidden=$('shares').hidden=$('plugins').hidden=$('signout').hidden=true;
 }
 async function api(path,{credential,method='GET',payload,signal}){
   const response=await fetch(path,{method,signal,cache:'no-store',headers:{
@@ -79,6 +81,7 @@ function boxes(root,products,values,disabled=false){
   }
 }
 const editor=catalogEditor($('catalog'),(...args)=>request(view,...args),formError);
+const plugins=pluginAdmin($('plugins'),text);
 const choices=root=>[...root.querySelectorAll('input:checked')].map(i=>i.value);
 
 function reveal(scope,raw){
@@ -277,8 +280,9 @@ async function route(){
   leaveView();
   $('status').textContent='';
   lastPath=location.pathname;
-  const page=lastPath==='/admin/monitor'?'monitor':lastPath==='/admin/default-layers'?'catalog':lastPath==='/admin/shares'?'shares':'keys';
-  const path={monitor:'/admin/monitor',catalog:'/admin/default-layers',shares:'/admin/shares',keys:'/admin/keys'}[page];
+  const paths={monitor:'/admin/monitor',catalog:'/admin/default-layers',shares:'/admin/shares',keys:'/admin/keys',plugins:'/admin/plugins'};
+  const page=Object.keys(paths).find(page=>paths[page]===lastPath)??'keys';
+  const path=paths[page];
   document.querySelectorAll('nav a').forEach(link=>{
     if(link.pathname===path)link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
@@ -290,11 +294,14 @@ async function route(){
   $('monitor').hidden=page!=='monitor';
   $('catalog').hidden=page!=='catalog';
   $('shares').hidden=page!=='shares';
+  $('plugins').hidden=page!=='plugins';
   $('login').hidden=true;
   $('signout').hidden=false;
   if(page==='catalog'){
     try{await editor.open(session.products.filter(p=>p==='cesium'||p==='openlayers'));}
     catch(error){if(hasView(scope))formError(error);}
+  }else if(page==='plugins'){
+    plugins.open((...args)=>request(scope,...args));
   }else{
     if(page==='monitor')$('monitor-status').textContent='正在采样…';
     if(page==='shares')$('status').textContent='正在加载分享链接…';

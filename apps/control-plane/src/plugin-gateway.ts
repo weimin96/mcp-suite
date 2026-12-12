@@ -1,0 +1,326 @@
+import express, {type Express, type Request, type Response} from 'express';
+import {controlProducts, isControlProduct, type ControlProduct} from '@mcp-suite/control-contracts';
+import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
+import {authenticated} from './adapter-access.js';
+import {Fault} from './model.js';
+import {
+  gatewayCredential, hasPluginGrant, issuePluginKey, pluginKeys, revokePluginKey,
+  type GatewayCredential, type GatewayRegistration, type PluginAccessStore,
+} from './plugin-access.js';
+import {aggregateMcp, confirmsInitialization, isInitialize} from './plugin-gateway-aggregate.js';
+import {
+  discard, forwardMcp, GatewaySessions, PluginUnavailable, REQUEST_TIMEOUT, runtimeOrigin, sameTarget, targetIdentity,
+  upstreamRequest, upstreamSession, type Target,
+} from './plugin-gateway-transport.js';
+
+export interface PluginGatewayController {
+  resolve(id: string): Promise<{mcpUrl?: string; appUrl?: string; upstreamToken?: string} | undefined>;
+}
+
+type GatewaySecrets = {
+  admin: string;
+  tokens?: ReadonlyMap<ControlProduct, string>;
+  legacyMcpUrls?: ReadonlyMap<ControlProduct, string>;
+  publicOrigin?: string;
+};
+
+const MCP_METHODS = 'GET, POST, DELETE';
+const OPENLAYERS_SESSION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const VERSION_HEADER = /^\d{4}-\d{2}-\d{2}$/;
+
+function safeEndpoint(value: string | undefined) {
+  if (!value || value.length > 2048 || /[\\\s\u0000-\u001f\u007f?#]/.test(value) ||
+      !/^https?:\/\/[^/@%]+(?:\/|$)/i.test(value) || !URL.canParse(value)) return;
+  return new URL(value);
+}
+
+function legacyProduct(registration: GatewayRegistration): ControlProduct | undefined {
+  const {id, legacyProduct: claimed} = registration.manifest;
+  const fixed = controlProducts.find(product => id === 'product.' + product);
+  if (claimed !== undefined) {
+    if (!isControlProduct(claimed) || fixed && fixed !== claimed) throw new Fault(403, '旧产品映射无效');
+    return claimed;
+  }
+  return fixed;
+}
+
+function pluginId(req: Request) {
+  const id = req.params.pluginId;
+  if (!isPluginId(id)) throw new Fault(400, '无效的插件 ID');
+  return id;
+}
+
+function visibleAppUrl(req: Request, publicOrigin: string | undefined, url: string | undefined, secrets: string[]) {
+  const app = safeEndpoint(url);
+  const host = req.get('host');
+  if (!app || !host || /[/\\?#@\s]/.test(host) || !URL.canParse(app.protocol + '//' + host)) {
+    throw new Fault(503, '插件应用入口不可用');
+  }
+  const control = new URL(app.protocol + '//' + host);
+  if (runtimeOrigin(app) === runtimeOrigin(control) || runtimeOrigin(app) === publicOrigin) {
+    throw new Fault(503, '插件应用须使用独立来源');
+  }
+  // Protect both plain and URL-encoded credentials in the path.
+  let location: string;
+  try { location = decodeURIComponent(app.href); } catch { throw new Fault(503, '插件应用入口不可用'); }
+  if (secrets.some(secret => secret && location.includes(secret))) {
+    throw new Fault(503, '插件应用入口包含凭据');
+  }
+  return app.href;
+}
+
+export function mountPluginGateway(app: Express, store: PluginAccessStore, controller: PluginGatewayController, secrets: GatewaySecrets) {
+  const sessions = new GatewaySessions();
+  const legacy = new Map<ControlProduct, URL>();
+  for (const product of controlProducts) {
+    const configured = secrets.legacyMcpUrls?.get(product) ?? process.env['MCP_PLUGIN_' + product.toUpperCase() + '_MCP_URL'];
+    if (configured === undefined) continue;
+    const url = safeEndpoint(configured);
+    if (!url) throw new Error('旧产品 MCP 端点配置无效：' + product);
+    legacy.set(product, url);
+  }
+  const protectedOrigins = new Set([...legacy.values()].map(runtimeOrigin));
+  const controlTokens = new Set([secrets.admin, ...(secrets.tokens?.values() ?? [])]);
+  const publicEndpoint = safeEndpoint(secrets.publicOrigin ?? process.env.MCP_CONTROL_PUBLIC_ORIGIN);
+  const publicOrigin = publicEndpoint && runtimeOrigin(publicEndpoint);
+  const admin = (req: Request) => {
+    if (!authenticated(req.get('authorization'), secrets.admin)) throw new Fault(401, '管理凭据无效');
+  };
+
+  const keyPath = '/api/admin/plugin-keys';
+  app.get(keyPath, (req, res) => {
+    admin(req);
+    res.set('Cache-Control', 'no-store').json(pluginKeys(store));
+  });
+  app.post(keyPath, express.json({limit: '6kb', strict: true}), (req, res) => {
+    admin(req);
+    res.set('Cache-Control', 'no-store').status(201).json(issuePluginKey(store, req.body?.name, req.body?.grants));
+  });
+  app.delete(keyPath + '/:keyId', (req, res) => {
+    admin(req);
+    const result = revokePluginKey(store, req.params.keyId);
+    sessions.revoke('plugin:' + result.id);
+    res.set('Cache-Control', 'no-store').json(result);
+  });
+
+  function available(id: string, capability: 'mcp' | 'app') {
+    return store.pluginAccessRead(db => {
+      const registration = store.getPlugin(id);
+      if (!registration.manifest.capabilities.includes(capability)) throw new Fault(404, '插件未声明此能力');
+      if (registration.desiredState !== 'enabled') throw new Fault(503, '插件已停用');
+      const state = db.prepare('SELECT runtime_owner,runtime_revision FROM mcp_plugins WHERE id=?').get(id);
+      if (!state) throw new Fault(503, '插件登记已变更');
+      return {registration, version: JSON.stringify([state.runtime_owner, state.runtime_revision])};
+    });
+  }
+
+  app.get('/api/admin/plugins/:pluginId/application', async (req, res) => {
+    admin(req);
+    const id = pluginId(req);
+    const {version} = available(id, 'app');
+    const runtime = await controller.resolve(id);
+    if (available(id, 'app').version !== version || !runtime?.appUrl) {
+      throw new Fault(503, '插件应用未就绪');
+    }
+    const url = visibleAppUrl(req, publicOrigin, runtime.appUrl, [...controlTokens, runtime.upstreamToken ?? '']);
+    res.set({'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'}).json({url});
+  });
+
+  async function authorize(credential: GatewayCredential, registration: GatewayRegistration) {
+    const {id, runtime} = registration.manifest;
+    const product = legacyProduct(registration);
+    if (credential.kind === 'plugin') {
+      if (product || !credential.grants.has(id) || !hasPluginGrant(store, credential, id)) {
+        throw new Fault(403, '插件授权未通过');
+      }
+      return;
+    }
+    const pinned = product && legacy.get(product);
+    if (!product || !pinned || runtime.kind !== 'remote' || safeEndpoint(runtime.url)?.href !== pinned.href ||
+        !await store.authorize(product, credential.raw)) {
+      throw new Fault(403, '旧产品授权未通过');
+    }
+    return product;
+  }
+
+  async function targetFor(id: string, credential: GatewayCredential, gatewayId: string, selector?: string) {
+    if (!isPluginId(id) || credential.kind === 'plugin' && !credential.grants.has(id)) {
+      throw new Fault(403, '插件授权未通过');
+    }
+    const {registration, version} = available(id, 'mcp');
+    const product = await authorize(credential, registration);
+    let runtime: Awaited<ReturnType<PluginGatewayController['resolve']>>;
+    try { runtime = await controller.resolve(id); } catch (failure) {
+      if (failure instanceof Fault && failure.status === 503) throw new PluginUnavailable();
+      throw failure;
+    }
+    const fresh = available(id, 'mcp');
+    if (fresh.version !== version) throw new Fault(503, '插件运行状态已变更');
+    await authorize(credential, fresh.registration);
+    if (available(id, 'mcp').version !== version) throw new Fault(503, '插件运行状态已变更');
+    const endpoint = safeEndpoint(runtime?.mcpUrl);
+    if (!runtime?.mcpUrl) throw new PluginUnavailable();
+    if (!endpoint) throw new Fault(503, '插件 MCP 地址无效');
+    if (product ? endpoint.href !== legacy.get(product)?.href : protectedOrigins.has(runtimeOrigin(endpoint))) {
+      throw new Fault(403, '插件 Runtime 身份未通过验证');
+    }
+    if (selector !== undefined && product !== 'openlayers') throw new Fault(400, '插件不接受 sessionId 参数');
+    if (product === 'openlayers') endpoint.searchParams.set('sessionId', selector ?? 'gateway-' + gatewayId);
+    const token = credential.kind === 'legacy' ? credential.raw : runtime?.upstreamToken;
+    if (token !== undefined && (!/^[!-~]{1,4096}$/.test(token) || token.includes(',') ||
+        credential.kind === 'plugin' && (controlTokens.has(token) || /^(?:mcpctl_|modra_sk_|mcpplug_)/.test(token)))) {
+      throw new Fault(503, '插件上游凭据无效');
+    }
+    return {url: endpoint.href, token, identity: targetIdentity(version, endpoint.href, token)} satisfies Target;
+  }
+
+  async function candidates(credential: GatewayCredential) {
+    const ids: string[] = [];
+    for (const registration of store.listPlugins()) {
+      const {id, capabilities} = registration.manifest;
+      if (!capabilities.includes('mcp') ||
+          credential.kind === 'plugin' && (registration.desiredState !== 'enabled' || !credential.grants.has(id)) ||
+          credential.kind === 'legacy' && !legacyProduct(registration)) continue;
+      try {
+        await authorize(credential, registration);
+        if (registration.desiredState === 'enabled') ids.push(id);
+      } catch (failure) {
+        if (!(failure instanceof Fault) || failure.status !== 403) throw failure;
+      }
+    }
+    return ids;
+  }
+
+  const parser = express.json({limit: '1mb', strict: true});
+  app.all(['/mcp', '/mcp/:pluginId'], (req, res, next) => {
+    res.set({
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    });
+    if (req.get('origin') !== undefined) throw new Fault(403, 'MCP Gateway 仅支持非浏览器客户端');
+    res.locals.pluginCredential = gatewayCredential(store, req.get('authorization'));
+    next();
+  }, parser, async (req, res) => {
+    const credential: GatewayCredential = res.locals.pluginCredential;
+    const aggregate = req.params.pluginId === undefined;
+    const route = aggregate ? '' : pluginId(req);
+    const method = req.method;
+    const allow = aggregate ? 'POST, DELETE' : MCP_METHODS;
+    if (!allow.split(', ').includes(method)) return res.set('Allow', allow).status(405).end();
+    if (req.get('last-event-id') !== undefined) throw new Fault(400, 'MCP Gateway 不支持事件重放');
+    const rawProtocol = req.get('mcp-protocol-version');
+    if (rawProtocol !== undefined && !VERSION_HEADER.test(rawProtocol)) throw new Fault(400, 'MCP 协议版本无效');
+    if (method === 'POST' && req.body === undefined) throw new Fault(415, 'MCP 请求须使用 application/json');
+    if (method === 'GET' && !req.accepts('text/event-stream') ||
+        method === 'POST' && (!req.accepts('application/json') || !req.accepts('text/event-stream'))) {
+      throw new Fault(406, '客户端须接受 MCP 响应类型');
+    }
+
+    const query = new URL(req.originalUrl, 'http://gateway.invalid').searchParams;
+    const selectors = query.getAll('sessionId');
+    const selector = selectors[0];
+    if ([...query.keys()].some(key => key !== 'sessionId') || selectors.length > 1 ||
+        selector !== undefined && (aggregate || !OPENLAYERS_SESSION.test(selector))) {
+      throw new Fault(400, 'MCP 查询参数无效');
+    }
+    const owner = credential.kind + ':' + credential.id;
+    const offered = req.get('mcp-session-id');
+    // Existing Cesium clients use the stateless 2026 transport. Only the
+    // pinned, legacy-authorized product can receive this compatibility path.
+    if (!aggregate && route === 'product.cesium' && credential.kind === 'legacy' &&
+        method === 'POST' && rawProtocol === '2026-07-28' && offered === undefined) {
+      const selector = req.get('x-cesium-session-id') ?? ('gateway-' + credential.id.slice(0,32));
+      if (!OPENLAYERS_SESSION.test(selector) || !req.body || typeof req.body.method !== 'string' ||
+          !/^[a-zA-Z0-9_/.-]{1,128}$/.test(req.body.method)) throw new Fault(400, '无效的 Cesium MCP 请求');
+      const transient = sessions.open(owner, route);
+      const abort = new AbortController();
+      const onClose = () => {if (!res.writableFinished) abort.abort();};
+      res.once('close', onClose);
+      let release: (()=>void)|undefined;
+      try {
+        release = sessions.begin(transient, 1);
+        const target = await targetFor(route, credential, transient.id);
+        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]);
+        const upstream = await upstreamRequest(target, 'POST', signal, {body:req.body,protocol:rawProtocol,cesiumSession:selector});
+        try {return await forwardMcp(upstream,res,signal);} finally {discard(upstream);}
+      } finally {res.off('close',onClose);release?.();sessions.close(transient);}
+    }
+    const initializing = offered === undefined && method === 'POST' && isInitialize(req.body);
+    if (!initializing && offered === undefined) throw new Fault(400, '请先初始化 MCP 会话');
+    if (aggregate && credential.kind === 'legacy' && !(await candidates(credential)).length) {
+      throw new Fault(403, '旧产品授权未通过');
+    }
+
+    const session = initializing ? sessions.open(owner, route) : sessions.get(owner, route, offered!);
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableFinished) abort.abort(); };
+    res.once('close', onClose);
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]);
+    let release: (() => void) | undefined;
+    try {
+      release = sessions.begin(session, aggregate ? 1 : 8);
+      const targetOf = (id: string) => targetFor(id, credential, session.id, selector);
+      if (aggregate) {
+        if (method === 'DELETE') {
+          if (rawProtocol && rawProtocol !== session.protocol) throw new Fault(400, 'MCP 协议版本与会话不符');
+          sessions.close(session);
+          // Upstream DELETE is optional. Close known, still-authorized channels within a separate budget.
+          const cleanupSignal = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+          await Promise.allSettled([...session.channels].map(async ([id, channel]) => {
+            if (!channel.upstreamId) return;
+            const target = await targetOf(id);
+            sameTarget(channel, target);
+            discard(await upstreamRequest(target, 'DELETE', cleanupSignal, {
+              upstreamId: channel.upstreamId, protocol: channel.protocol,
+            }));
+          }));
+          return res.status(204).end();
+        }
+        return await aggregateMcp(req, res, session, sessions, targetOf, () => candidates(credential), signal);
+      }
+
+      const target = await targetOf(route);
+      const channel = session.channels.get(route);
+      if (channel) sameTarget(channel, target);
+      if (!initializing && isInitialize(req.body)) throw new Fault(400, 'MCP 会话已初始化');
+      if (method === 'DELETE' && channel && !channel.upstreamId) {
+        sessions.close(session);
+        return res.status(204).end();
+      }
+
+      const upstream = await upstreamRequest(target, method, signal, {
+        accept: method === 'GET' ? 'text/event-stream' : undefined,
+        body: method === 'POST' ? req.body : undefined,
+        upstreamId: channel?.upstreamId,
+        protocol: rawProtocol,
+      });
+      try {
+        const upstreamId = upstreamSession(upstream);
+        if (initializing && await confirmsInitialization(upstream, req.body)) {
+          sessions.bind(session, route, {target: {url: target.url, identity: target.identity}, upstreamId});
+          session.initialized = true;
+          res.set('Mcp-Session-Id', session.id);
+        } else if (!initializing && upstreamId !== undefined && upstreamId !== channel?.upstreamId) {
+          throw new Fault(502, '上游 MCP 会话 ID 意外变更');
+        }
+        if (method === 'DELETE' && upstream.ok || upstream.status === 404) sessions.close(session);
+        return await forwardMcp(upstream, res, signal);
+      } finally {
+        discard(upstream);
+      }
+    } catch (error) {
+      if (initializing) sessions.close(session);
+      if (res.headersSent || res.destroyed) {
+        if (!res.destroyed) res.destroy();
+        return;
+      }
+      res.removeHeader('Mcp-Session-Id');
+      throw error;
+    } finally {
+      res.off('close', onClose);
+      release?.();
+      if (initializing && !session.initialized) sessions.close(session);
+    }
+  });
+}

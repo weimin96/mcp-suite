@@ -4,6 +4,8 @@ import {controlProducts,isControlProduct,isControlUuid,type ControlProduct,type 
 import {validateSharePublicBase} from '@mcp-suite/share-contracts';
 import {Fault, nameOf, grantsOf, beatOf} from './model.js';
 import {mountCatalogs} from './default-layer-routes.js';
+import {mountPluginGateway} from './plugin-gateway.js';
+import {PluginRuntimeController} from './plugin-runtime.js';
 import {mountPlugins} from './plugin-routes.js';
 import {mountShares} from './share-routes.js';
 import {adapterAccess,authenticated} from './adapter-access.js';
@@ -25,7 +27,7 @@ export function config(env:NodeJS.ProcessEnv){
   }
   return {admin:admin!,tokens,sharePublicBase};
 }
-export function makeApp(store:Store,secrets:ReturnType<typeof config>){
+export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller=new PluginRuntimeController(store)){
   const app=express();app.disable('x-powered-by');
   const adapters=adapterAccess(secrets.tokens);
   app.use((_req,res,next)=>{
@@ -37,7 +39,8 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   app.use('/api/control/v1',(req,_res,next)=>req.get('origin')?next(new Fault(403,'仅支持服务端调用')):next());
   app.get('/api/admin/products',(_req,res)=>res.json({products:adapters.products}));
   mountCatalogs(app,store,adapters);
-  mountPlugins(app,store);
+  mountPlugins(app,store,controller);
+  mountPluginGateway(app,store,controller,secrets);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountShares(app,store,adapters,secrets.sharePublicBase);
   const adapter:RequestHandler=(req,res,next)=>{
@@ -72,7 +75,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>){
   const configured=new Set(adapters.products);
   app.get('/api/admin/monitor',async(_req,res)=>res.json(await store.monitor(configured)));
   const pub=fileURLToPath(new URL('../public/',import.meta.url));
-  app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers','/admin/shares'],(_req,res)=>res.sendFile('index.html',{root:pub}));
+  app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers','/admin/shares','/admin/plugins'],(_req,res)=>res.sendFile('index.html',{root:pub}));
   app.use('/assets',express.static(pub,{index:false,redirect:false,fallthrough:false}));
   app.use((_req,res)=>res.status(404).json({error:'未找到'}));
   const end:ErrorRequestHandler=(e,_req,res,_next)=>{

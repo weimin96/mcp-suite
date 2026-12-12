@@ -4,6 +4,7 @@ import {
 } from '@mcp-suite/control-contracts/plugin-manifest';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
+import type {PluginRuntimeController} from './plugin-runtime.js';
 
 function parse<T>(run: () => T): T {
   try {
@@ -14,26 +15,32 @@ function parse<T>(run: () => T): T {
   }
 }
 
-export function mountPlugins(app: Express, store: Store) {
+export function mountPlugins(app: Express, store: Store, controller: PluginRuntimeController) {
   const base = '/api/admin/plugins';
   const idOf = (req: Request) => {
     const id = req.params.pluginId;
     if (!isPluginId(id)) throw new Fault(400, '无效的插件 ID');
     return id;
   };
-  app.get(base, (_req, res) => res.json(store.listPlugins()));
+  app.get(base, (_req, res) => res.json(controller.list()));
   app.post(base, express.json({limit: MAX_PLUGIN_MANIFEST_BYTES, strict: true}), (req, res) => {
     const manifest = parse(() => validatePluginManifest(req.body));
-    const registration = store.registerPlugin(manifest);
+    store.registerPlugin(manifest);
+    const registration = controller.get(manifest.id);
     res.status(201).location(`${base}/${manifest.id}`).json(registration);
   });
-  app.get(base + '/:pluginId', (req, res) => res.json(store.getPlugin(idOf(req))));
+  app.get(base + '/:pluginId', (req, res) => res.json(controller.get(idOf(req))));
   app.put(base + '/:pluginId/desired-state', express.json({limit: '2kb', strict: true}), (req, res) => {
     const state = parse(() => readPluginDesiredState(req.body));
-    res.json(store.setPluginDesiredState(idOf(req), state));
+    res.json(controller.setDesiredState(idOf(req), state));
+  });
+  app.post(base + '/:pluginId/restart', async (req, res) => res.json(await controller.restart(idOf(req))));
+  app.get(base + '/:pluginId/config', (req, res) => res.json(controller.config.get(idOf(req))));
+  app.put(base + '/:pluginId/config', express.json({limit: '512kb', strict: true}), (req, res) => {
+    res.json(controller.updateConfig(idOf(req), req.body));
   });
   app.delete(base + '/:pluginId', (req, res) => {
-    store.unregisterPlugin(idOf(req));
+    controller.unregister(idOf(req));
     res.status(204).end();
   });
 }
