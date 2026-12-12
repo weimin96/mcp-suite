@@ -164,3 +164,9 @@ destination plugin ID. The entry helper only accepts a live request identity,
 preserves its instance, Space ID and Key ID, signs the Viewer proof, and encodes optional
 product tickets in the fragment. Products remain responsible for the
 authorization of the selected internal session and its data.
+
+## Independent plugin acceptance
+
+Use `mcp-plugin build-image plugin/plugin-manifest.json .`, `mcp-plugin validate plugin/plugin-manifest.json` and `mcp-plugin pack-offline plugin/plugin-manifest.json KEY OUTPUT.mcpoffline` in a standalone plugin checkout.
+
+The optional `@mcp-suite/plugin-sdk/testing` entrypoint provides `withNativePluginFixture({manifestPath, image, config, controlDist}, scenario)`. Pass an absolute path or file URL for the plugin manifest and the absolute directory of an already-built control plane (or set `MCP_SUITE_CONTROL_DIST`). It uses disposable state and isolated runner-owned containers; the product owns its scenario and business assertions. Never use production state or credentials.
