@@ -156,6 +156,6 @@ export async function fixture(t:TestContext){
   const publish=()=>api(artifact,editor.key,'PUT',source,201,{'x-mcp-artifact-key':ticket});
   const plan={input:{artifactId:inputId,revision:1},steps:[{pluginId:ids[1],type:mime.model},{pluginId:ids[2],type:mime.slides}]};
   const runId=randomUUID(),run=base+'/runs/'+runId;
-  return {store,api,raw,source,path,artifact,publish,register,editor,reviewer,viewer,narrow,other,admin,ticket,members,
+  return {get origin(){return origin;},store,api,raw,source,path,artifact,publish,register,editor,reviewer,viewer,narrow,other,admin,ticket,members,
     save,files,geo,controls,plan,runId,run,spaceId,inputId,calls,redemptions,restart:async()=>{await controller.close();await store.close();await store.init();await start();}};
 }
