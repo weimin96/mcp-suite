@@ -2,6 +2,8 @@ import {randomUUID} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import type {Response as ExpressResponse} from 'express';
+import type {TaskBinding} from './plugin-task-bindings.js';
+import type {ResourceTemplateBinding} from './plugin-resource-templates.js';
 import {digest, Fault} from './model.js';
 
 export const REQUEST_TIMEOUT = 60_000;
@@ -32,6 +34,8 @@ type Session = {
   uiCapability?: Record<string,unknown>;
   uiResources?:Map<string,{pluginId:string;uri:string;name:string}>;
   resources?:Map<string,{pluginId:string;uri:string}>;
+  templates?:Map<string,ResourceTemplateBinding>;
+  tasks?:Map<string,TaskBinding>;
   ready?: boolean;
   discovery?:Map<string,{identity:string;expiresAt:number;tools:Record<string,unknown>[];bytes:number}>;
 };

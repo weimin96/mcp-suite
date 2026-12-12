@@ -1,4 +1,6 @@
 import type {Request, Response} from 'express';
+import {bindTask,pruneTasks,publicTask,MAX_TASKS} from './plugin-task-bindings.js';
+import {bindResourceTemplate,resolveResourceTemplate,type ResourceTemplateBinding} from './plugin-resource-templates.js';
 import {Fault} from './model.js';
 import {
   discard, MAX_RESPONSE_BYTES, mediaType, PluginUnavailable, sameTarget, upstreamRequest, upstreamSession,
@@ -36,18 +38,18 @@ export function supported(value: unknown): value is typeof PROTOCOLS[number] {
   return PROTOCOLS.some(version => version === value);
 }
 
-function decodeRpc(text: string, id: RpcId) {
+async function decodeRpc(text: string, id: RpcId,onNotification?:(message:Rpc)=>Promise<void>) {
   let value: Rpc | undefined;
   try { value = object(JSON.parse(text)); } catch { throw new Fault(502, '上游 MCP 响应包含无效 JSON'); }
   if (value?.jsonrpc !== '2.0') throw new Fault(502, '上游 MCP 响应无效');
-  if (value.method !== undefined && value.id === undefined) return undefined; // Upstream notifications only.
+  if (value.method !== undefined && value.id === undefined){await onNotification?.(value);return undefined;} // Upstream notifications only.
   if (value.id !== id || (!object(value.result) && !object(value.error))) {
     throw new Fault(502, '上游 MCP 返回不支持的消息');
   }
   return value;
 }
 
-export async function readRpc(response: globalThis.Response, id: RpcId) {
+export async function readRpc(response: globalThis.Response, id: RpcId,onNotification?:(message:Rpc)=>Promise<void>) {
   const type = mediaType(response);
   if (!response.ok || !response.body || (type !== 'application/json' && type !== 'text/event-stream')) {
     throw new Fault(502, '上游 MCP 请求失败');
@@ -64,7 +66,7 @@ export async function readRpc(response: globalThis.Response, id: RpcId) {
       buffered += decoder.decode(chunk.value, {stream: !chunk.done});
       if (type === 'application/json') {
         if (chunk.done) {
-          const reply = decodeRpc(buffered, id);
+          const reply = await decodeRpc(buffered, id,onNotification);
           if (reply) return reply;
           break;
         }
@@ -78,7 +80,7 @@ export async function readRpc(response: globalThis.Response, id: RpcId) {
         const data = event.split(/\r\n|\n|\r/).filter(line => line.startsWith('data:'))
           .map(line => line.slice(5).replace(/^ /, '')).join('\n');
         if (data) {
-          const reply = decodeRpc(data, id);
+          const reply = await decodeRpc(data, id,onNotification);
           if (reply) return reply;
         }
         boundary = /\r?\n\r?\n|\r\r/.exec(buffered);
@@ -119,8 +121,33 @@ export async function aggregateMcp(
   }
   const {method, id} = request;
   const params = object(request.params);
-  const result = (value: unknown) => res.json({jsonrpc: '2.0', id, result: value});
-  const error = (code: number, message: string) => res.json({jsonrpc: '2.0', id, error: {code, message}});
+  let streamed=false;
+  const emit=async(value:Rpc)=>{
+    if(signal.aborted||res.destroyed)throw new Fault(504,'MCP 请求已取消');
+    if(!streamed){res.set({'Content-Type':'text/event-stream','Cache-Control':'no-store','X-Accel-Buffering':'no'});streamed=true;}
+    const data='event: message\ndata: '+JSON.stringify(value)+'\n\n';
+    if(!res.write(data))await new Promise<void>((resolve,reject)=>{
+      const cleanup=()=>{res.off('drain',drain);signal.removeEventListener('abort',abort);};
+      const drain=()=>{cleanup();resolve();},abort=()=>{cleanup();reject(new Fault(504,'MCP 请求已取消'));};
+      res.once('drain',drain);signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort();
+    });
+  };
+  const final=(message:Rpc)=>streamed?res.end('event: message\ndata: '+JSON.stringify(message)+'\n\n'):res.json(message);
+  const result=(value:unknown)=>final({jsonrpc:'2.0',id,result:value});
+  const error=(code:number,message:string)=>final({jsonrpc:'2.0',id,error:{code,message}});
+  const token=object(params?._meta)?.progressToken;
+  const taskProtocol=()=>session.protocol==='2025-11-25';
+  const supportsTasks=(channel:Channel)=>channel.protocol==='2025-11-25'&&Boolean(object(object(object(object(channel.capabilities?.tasks)?.requests)?.tools)?.call));
+  const validToken=(typeof token==='string'&&token.length<=256||typeof token==='number'&&Number.isFinite(token));
+  let progress=-Infinity,events=0;
+  const forwardProgress=async(pluginId:string,channel:Channel,message:Rpc)=>{
+    if(!validToken||message.method!=='notifications/progress')return;
+    const p=object(message.params);
+    if(!p||p.progressToken!==token||typeof p.progress!=='number'||!Number.isFinite(p.progress)||p.progress<=progress||p.progress<0||events>=128)return;
+    if(p.total!==undefined&&(typeof p.total!=='number'||!Number.isFinite(p.total)||p.total<p.progress))return;
+    sameTarget(channel,await targetOf(pluginId));progress=p.progress;events++;
+    await emit({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:token,progress:p.progress,...(p.total!==undefined&&{total:p.total}),...(typeof p.message==='string'&&{message:p.message.slice(0,1024)})}});
+  };
 
   async function post(pluginId:string,target: Target, channel: Channel, body: Rpc) {
     const release=budget.acquire(pluginId);
@@ -138,7 +165,7 @@ export async function aggregateMcp(
       if (upstreamId !== undefined && body.method !== 'initialize' && upstreamId !== channel.upstreamId) {
         throw new Fault(502, '上游 MCP 会话 ID 意外变更');
       }
-      const reply = await readRpc(response, body.id);
+      const reply = await readRpc(response, body.id,body.method==='tools/call'&&validToken?message=>forwardProgress(pluginId,channel,message):undefined);
       if (body.method === 'initialize') channel.upstreamId = upstreamId;
       return reply;
     } finally {
@@ -155,7 +182,7 @@ export async function aggregateMcp(
       if(!refresh)sameTarget(existing,target);
       session.channels.delete(pluginId);
       session.discovery?.delete(pluginId);
-      for(const map of [session.uiResources,session.resources])if(map)for(const [uri,entry] of map)if(entry.pluginId===pluginId)map.delete(uri);
+      for(const map of [session.uiResources,session.resources,session.templates,session.tasks])if(map)for(const [uri,entry] of map)if(entry.pluginId===pluginId)map.delete(uri);
     }
     const channel: Channel = {target: {url: target.url, identity: target.identity}};
     const reply = await post(pluginId,target, channel, {id: 1, method: 'initialize', params: {
@@ -188,7 +215,9 @@ export async function aggregateMcp(
     return response;
   };
 
-  async function discoverCapability(kind:'resources'|'prompts'){
+  async function discoverCapability(kind:'resources'|'prompts'|'resourceTemplates'){
+    const capability=kind==='resourceTemplates'?'resources':kind;
+    const method=kind==='resourceTemplates'?'resources/templates/list':kind+'/list';
     const ids=await candidates(),lists=new Map<string,Rpc[]>();
     const failures:{pluginId:string;reason:string}[]=[];
     let next=0,count=0,bytes=0;
@@ -197,10 +226,10 @@ export async function aggregateMcp(
         const pluginId=ids[next++]!;
         try{
           const channel=await channelFor(pluginId,true);
-          if(!Object.hasOwn(channel.capabilities??{},kind))continue;
+          if(!Object.hasOwn(channel.capabilities??{},capability))continue;
           const entries:Rpc[]=[];let cursor:string|undefined;
           for(let page=0;page<MAX_PAGES;page++){
-            const reply=await rpc(pluginId,kind+'/list',cursor?{cursor}:{});
+            const reply=await rpc(pluginId,method,cursor?{cursor}:{});
             const payload=object(reply.result);
             if(!Array.isArray(payload?.[kind]))throw new Fault(502,'上游 '+kind+' 列表无效');
             for(const item of payload[kind] as unknown[]){
@@ -242,9 +271,9 @@ export async function aggregateMcp(
     if(object(extension))session.uiCapability=object(extension);
     res.set('Mcp-Session-Id', session.id);
     return result({
-      protocolVersion: session.protocol, capabilities: {tools: {},resources:{},prompts:{}},
+      protocolVersion: session.protocol, capabilities: {tools: {},resources:{},prompts:{},...(taskProtocol()&&{tasks:{list:{},cancel:{},requests:{tools:{call:{}}}}})},
       serverInfo: {name: 'mcp-suite-gateway', version: '1.0.0'},
-      instructions: '支持工具、静态资源、MCP Apps UI 资源、提示词及 ping。聚合接口不支持资源模板、批处理、服务端推送、进度、任务或客户端能力回调。',
+      instructions: '支持工具、同请求进度通知、静态资源、简单变量资源模板、MCP Apps UI 资源、提示词及 ping。Tasks 仅限 2025-11-25 及支持任务的上游；聚合接口不支持批处理、独立服务端推送或客户端能力回调。',
     });
   }
   const header = req.get('mcp-protocol-version');
@@ -258,6 +287,42 @@ export async function aggregateMcp(
   if (method === 'ping') return result({});
   if (!session.ready) return error(-32600, '会话尚未完成初始化');
   try {
+    if(method.startsWith('tasks/')){
+      if(!taskProtocol())return error(-32601,'当前 MCP 协议不支持旧版 Tasks');
+      const tasks=session.tasks??=new Map();pruneTasks(tasks);
+      if(method==='tasks/list'){
+        if(params?.cursor!==undefined)return error(-32602,'会话任务列表不接受游标');
+        const visible:Rpc[]=[];
+        for(const [id,binding] of tasks){
+          try{const target=await targetOf(binding.pluginId);if(target.identity!==binding.identity){tasks.delete(id);continue;}visible.push(binding.task);}
+          catch(failure){if(!(failure instanceof Fault))throw failure;}
+        }
+        return result({tasks:visible});
+      }
+      if(!['tasks/get','tasks/result','tasks/cancel'].includes(method))return error(-32601,'不支持的任务方法');
+      const taskId=params?.taskId;
+      if(typeof taskId!=='string')return error(-32602,'需要任务 ID');
+      const binding=tasks.get(taskId);
+      if(!binding)return error(-32602,'任务不存在或已过期');
+      const target=await targetOf(binding.pluginId);
+      if(target.identity!==binding.identity){tasks.delete(taskId);return error(-32000,'任务运行代际已变更');}
+      const channel=await channelFor(binding.pluginId);
+      if(method==='tasks/cancel'&&!object(object(channel.capabilities?.tasks)?.cancel))return error(-32601,'上游不支持任务取消');
+      const reply=await rpc(binding.pluginId,method,{taskId:binding.upstreamId});
+      if(reply.error)return error(-32000,'上游任务请求失败');
+      if(method==='tasks/result'){
+        const payload=object(reply.result);
+        if(!payload)return error(-32000,'上游任务结果无效');
+        const meta=object(payload._meta);
+        // Related task metadata must not reveal an upstream task ID.
+        if(meta&&Object.hasOwn(meta,'io.modelcontextprotocol/related-task'))return result({...payload,_meta:{...meta,'io.modelcontextprotocol/related-task':{taskId}}});
+        return result(payload);
+      }
+      const task=publicTask(reply.result,taskId,binding.upstreamId);
+      const bounded={...task,ttl:Math.max(0,Math.min(binding.expiresAt-Date.parse(String(task.createdAt)),typeof task.ttl==='number'?task.ttl:Infinity))};
+      binding.task=bounded;
+      return result(bounded);
+    }
     if(method==='prompts/list'){
       if(params?.cursor!==undefined)return error(-32602,'聚合提示词列表不接受游标');
       const {entries,failures}=await discoverCapability('prompts');
@@ -278,6 +343,23 @@ export async function aggregateMcp(
       if(!Object.hasOwn(channel.capabilities??{},'prompts'))return error(-32601,'上游未声明提示词能力');
       const reply=await rpc(pluginId,method,{name:local,...(params?.arguments!==undefined&&{arguments:params.arguments})});
       return reply.error?error(-32000,'上游提示词读取失败'):result(reply.result);
+    }
+    if(method==='resources/templates/list'){
+      if(params?.cursor!==undefined)return error(-32602,'聚合资源模板列表不接受游标');
+      const {entries,failures}=await discoverCapability('resourceTemplates');
+      const mapping=new Map<string,ResourceTemplateBinding>(),resourceTemplates:Rpc[]=[];
+      for(const {pluginId,entry} of entries){
+        const channel=await channelFor(pluginId);
+        const target=await targetOf(pluginId);sameTarget(channel,target);
+        const mapped=bindResourceTemplate(pluginId,target.identity,entry.uriTemplate);
+        if(!mapped){failures.push({pluginId,reason:'不支持的资源模板表达式'});continue;}
+        if(mapping.has(mapped.binding.prefix))throw new Fault(502,'上游资源模板重复');
+        mapping.set(mapped.binding.prefix,mapped.binding);
+        resourceTemplates.push({...entry,uriTemplate:mapped.uriTemplate});
+      }
+      if(Buffer.byteLength(JSON.stringify(resourceTemplates))>MAX_RESPONSE_BYTES)throw new Fault(413,'聚合资源模板超过上限');
+      session.templates=mapping;
+      return result({resourceTemplates,...(failures.length&&{_meta:{'mcp-suite/discoveryFailures':failures}})});
     }
     if(method==='resources/list'){
       if(params?.cursor!==undefined)return error(-32602,'聚合资源列表不接受游标');
@@ -375,6 +457,11 @@ export async function aggregateMcp(
           const name=pluginId+'--'+tool.name;
           if(names.has(name))throw new Fault(502,'上游工具名称重复');
           const namespaced:Rpc={...tool,name};
+          const execution=object(tool.execution);
+          if(execution?.taskSupport&&(!taskProtocol()||!supportsTasks(session.channels.get(pluginId)!))){
+            if(execution.taskSupport==='required')continue;
+            namespaced.execution={...execution,taskSupport:'forbidden'};
+          }
           const meta=object(tool._meta),ui=object(meta?.ui),uri=ui?.resourceUri??meta?.['ui/resourceUri'];
           if(uri!==undefined){
             if(!uiUri(uri))throw new Fault(502,'上游 MCP Apps 资源 URI 无效');
@@ -394,7 +481,9 @@ export async function aggregateMcp(
     if(method==='resources/read'){
       const uri=params?.uri;
       if(typeof uri!=='string')return error(-32602,'需要资源 URI');
-      const mapped=session.uiResources?.get(uri)??session.resources?.get(uri);
+      const template=resolveResourceTemplate(session.templates?.values()??[],uri);
+      if(template&&template.identity!==(await targetOf(template.pluginId)).identity)return error(-32000,'资源模板运行代际已变更');
+      const mapped=session.uiResources?.get(uri)??session.resources?.get(uri)??template;
       if(!mapped)return error(-32602,'资源未通过当前会话发现');
       const reply=await rpc(mapped.pluginId,method,{uri:mapped.uri});
       const payload=object(reply.result),ui=uiUri(mapped.uri);
@@ -415,10 +504,31 @@ export async function aggregateMcp(
           (params?.arguments !== undefined && !object(params.arguments))) {
         return error(-32602, '无效的聚合工具名称或参数');
       }
-      const reply = await rpc(name.slice(0, separator), method, {
+      const pluginId=name.slice(0,separator),taskRequest=params?.task;
+      let ttl=0,taskChannel:Channel|undefined;
+      if(taskRequest!==undefined){
+        if(!taskProtocol())return error(-32602,'当前 MCP 协议不支持旧版 Tasks');
+        const metadata=object(taskRequest);
+        if(!metadata||Object.keys(metadata).some(k=>k!=='ttl')||metadata.ttl!==undefined&&!(typeof metadata.ttl==='number'&&Number.isSafeInteger(metadata.ttl)&&metadata.ttl>=1000&&metadata.ttl<=30*60_000))return error(-32602,'无效任务有效期');
+        const tasks=session.tasks??=new Map();pruneTasks(tasks);
+        if(tasks.size>=MAX_TASKS)return error(-32000,'当前会话任务数量已达上限');
+        taskChannel=await channelFor(pluginId);
+        if(!supportsTasks(taskChannel))return error(-32601,'上游未声明任务调用能力');
+        ttl=Math.min(typeof metadata.ttl==='number'?metadata.ttl:30*60_000,session.deadline-Date.now());
+        if(ttl<1000)return error(-32000,'会话即将到期');
+      }
+      const reply = await rpc(pluginId, method, {
         name: name.slice(separator + 2), ...(params?.arguments !== undefined && {arguments: params.arguments}),
+        ...(validToken&&{_meta:{progressToken:token}}),
+        ...(taskRequest!==undefined&&{task:{ttl}}),
       });
-      return reply.error ? error(-32000, '上游 MCP 工具调用失败') : result(reply.result);
+      if(reply.error)return error(-32000,'上游 MCP 工具调用失败');
+      if(taskRequest!==undefined){
+        const target=await targetOf(pluginId);
+        sameTarget(taskChannel!,target);
+        return result({task:bindTask(session.tasks!,pluginId,target.identity,object(reply.result)?.task,session.deadline,ttl)});
+      }
+      return result(reply.result);
     }
     return error(-32601, '聚合接口不支持该方法');
   } catch (failure) {

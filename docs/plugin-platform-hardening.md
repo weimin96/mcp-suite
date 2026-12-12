@@ -180,3 +180,22 @@ node --import tsx scripts/smoke-plugin-egress.mts
 和删除旧代理。托管 Compose 配置验证只给 Runner 挂载 Docker socket；真实客户 Linux
 Compose 安装与宿主机权限部署仍需专项验收。共享账户回收、业务数据迁移及 MCP
 资源模板、Progress、Tasks 仍为后续工作。
+
+## P1 聚合 MCP 高级协议
+
+- `resources/templates/list` 聚合上游资源模板，生成独立命名空间，绑定插件、当前会话
+  和运行代际。支持 RFC 6570 简单变量表达式（每模板最多 8 个不同变量），不支持保留
+  字符展开、explode、前缀修饰、动态 URI authority、路径分隔符或双重编码。
+  不支持的模板通过 discoveryFailures 返回诊断；只有当前会话发现的模板可以读取。
+- 工具调用的 `_meta.progressToken` 转发至上游。仅在同一 POST 响应的 SSE 内转发
+  匹配 token、单调递增的 progress，最多 128 条，重新检查授权和运行代际。
+  不支持独立 GET 推送、事件重放、通用服务器通知或客户端能力回调。
+- Tasks 为 MCP 2025-11-25 的旧版兼容协议（当前仓库 SDK 的 schema 标记为 deprecated，
+  不提供完整任务运行时）。仅在该协议和上游明确声明 `tasks.requests.tools.call`
+  时转发任务化工具调用；支持 `tasks/get`、`tasks/result`、上游声明的
+  `tasks/cancel`。任务 ID 在会话内重新映射，最多 64 个，生命周期不超过会话
+  期限及上游 TTL，隔离授权和运行代际。 `tasks/list` 是本会话已观察到的任务
+  状态，不查询所有上游全局任务；用 `tasks/get` 获取最新状态。
+  不提供任务持久化、重启续接、跨会话查询、自动取消或任务状态通知。
+  真实 HTTP fixture 覆盖相同上游任务 ID 的隔离、调用与结果映射、拒绝跨会话读取、
+  进度 token 过滤与模板参数校验；不是第三方生产任务服务兼容性验收。

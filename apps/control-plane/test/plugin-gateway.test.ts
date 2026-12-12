@@ -127,7 +127,7 @@ async function upstream(t: TestContext) {
       sessions.set(id, {plugin, auth, ready: false});
       res.set('Mcp-Session-Id', id);
       const reply = {jsonrpc: '2.0', id: body.id, result: {
-        protocolVersion: PROTOCOL, capabilities: {tools: {}},
+        protocolVersion: PROTOCOL, capabilities: {tools: {},resources:{},tasks:{cancel:{},requests:{tools:{call:{}}}}},
         serverInfo: {name: plugin, version: '1.0.0'},
       }};
       if (plugin === 'beta') {
@@ -158,7 +158,32 @@ async function upstream(t: TestContext) {
       try{if(delayed.has(plugin))await new Promise(r=>setTimeout(r,delayed.get(plugin)));if(broken.has(plugin))return res.status(503).end();}
       finally{simultaneous--;}
       result = {tools: [{name: 'lookup', inputSchema: {type: 'object'}}]};
+    } else if(body.method==='resources/templates/list'){
+      result={resourceTemplates:[{name:'record',uriTemplate:'file:///records/{name}',mimeType:'text/plain'},{name:'unsupported',uriTemplate:'file:///records/{+path}'}]};
+    } else if(body.method==='resources/read'){
+      result={contents:[{uri:body.params.uri,mimeType:'text/plain',text:plugin+':'+body.params.uri}]};
+    } else if(body.method==='tasks/get'||body.method==='tasks/cancel'){
+      if(body.params.taskId!=='fixture-task')return res.status(400).end();
+      result={taskId:'fixture-task',status:body.method==='tasks/cancel'?'cancelled':'completed',ttl:60000,createdAt:new Date().toISOString(),lastUpdatedAt:new Date().toISOString()};
+    } else if(body.method==='tasks/result'){
+      if(body.params.taskId!=='fixture-task')return res.status(400).end();
+      result={content:[{type:'text',text:plugin+' task complete'}],_meta:{'io.modelcontextprotocol/related-task':{taskId:'fixture-task'}}};
     } else if (body.method === 'tools/call') {
+      if(body.params?.task){
+        return res.json({jsonrpc:'2.0',id:body.id,result:{task:{taskId:'fixture-task',status:'working',ttl:60000,createdAt:new Date().toISOString(),lastUpdatedAt:new Date().toISOString()}}});
+      }
+      if(body.params?._meta?.progressToken!==undefined){
+        const token=body.params._meta.progressToken;
+        const send=(v:unknown)=>res.write('event: message\ndata: '+JSON.stringify(v)+'\n\n');
+        res.type('text/event-stream');
+        send({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:'foreign',progress:1}});
+        send({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:token,progress:1,total:3}});
+        send({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:token,progress:0,total:3}});
+        await new Promise(r=>setTimeout(r,20));
+        send({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:token,progress:3,total:3}});
+        send({jsonrpc:'2.0',id:body.id,result:{content:[{type:'text',text:'progress complete'}]}});
+        return res.end();
+      }
       result = {content: [{type: 'text', text: plugin + ':' + body.params.name + ':' + body.params.arguments?.value}]};
     } else {
       result = {};
@@ -399,4 +424,48 @@ test('grant persistence, freeze, cascade, app origin and legacy Runtime identity
   f.register(f.alpha, f.alphaUrl);
   assert.equal((await f.api('/mcp/' + f.alpha, key, initialize)).status, 403);
   assert.deepEqual((await (await f.api(f.keyPath, f.admin)).json())[0].grants, [f.shadow, f.legacyId]);
+});
+
+test('aggregate resources/templates and same-request progress use real upstream HTTP, scoped session and generation',async t=>{
+ const f=await fixture(t);
+ const {key}=await f.issue([f.alpha,f.beta]);
+ const init=await f.api('/mcp',key,initialize);
+ assert.equal(init.status,200);const session={'mcp-session-id':init.headers.get('mcp-session-id')!};
+ assert.equal((await f.api('/mcp',key,initialized,session)).status,202);
+ const call=async(method:string,params?:unknown)=>(await f.api('/mcp',key,rpc(method,params),session)).json();
+ const list=await call('resources/templates/list');
+ assert.equal(list.result.resourceTemplates.length,2);
+ assert.equal(list.result._meta['mcp-suite/discoveryFailures'].length,2);
+ const templates=list.result.resourceTemplates as {uriTemplate:string}[];
+ const a=templates.find(t=>t.uriTemplate.includes(f.alpha))!.uriTemplate.replace('{name}','sample');
+ const b=templates.find(t=>t.uriTemplate.includes(f.beta))!.uriTemplate.replace('{name}','sample');
+ assert.equal((await call('resources/read',{uri:a})).result.contents[0].text,'alpha:file:///records/sample');
+ assert.equal((await call('resources/read',{uri:b})).result.contents[0].text,'beta:file:///records/sample');
+ assert.ok((await call('resources/read',{uri:a.replace('sample','%2F')})).error);
+ assert.ok((await call('resources/read',{uri:'file:///records/sample'})).error);
+ const progress=await f.api('/mcp',key,rpc('tools/call',{name:f.alpha+'--lookup',_meta:{progressToken:'proof'}}),session);
+ assert.match(progress.headers.get('content-type')??'',/text\/event-stream/);
+ const messages=(await progress.text()).split('\n\n').filter(Boolean).map(s=>JSON.parse(s.split('data: ')[1]!));
+ assert.deepEqual(messages.slice(0,2).map(m=>m.params.progress),[1,3]);
+ assert.ok(messages.slice(0,2).every(m=>m.params.progressToken==='proof'));
+ assert.equal(messages[2].result.content[0].text,'progress complete');
+ const taskA=(await call('tools/call',{name:f.alpha+'--lookup',task:{ttl:60000}})).result.task;
+ const taskB=(await call('tools/call',{name:f.beta+'--lookup',task:{ttl:60000}})).result.task;
+ assert.notEqual(taskA.taskId,taskB.taskId);
+ assert.notEqual(taskA.taskId,'fixture-task');
+ assert.equal((await call('tasks/list')).result.tasks.length,2);
+ assert.equal((await call('tasks/get',{taskId:taskA.taskId})).result.status,'completed');
+ const output=(await call('tasks/result',{taskId:taskB.taskId})).result;
+ assert.equal(output.content[0].text,'beta task complete');
+ assert.equal(output._meta['io.modelcontextprotocol/related-task'].taskId,taskB.taskId);
+ assert.equal((await call('tasks/cancel',{taskId:taskA.taskId})).result.status,'cancelled');
+ assert.ok((await call('tasks/get',{taskId:'fixture-task'})).error);
+ const other=await f.api('/mcp',key,initialize);const otherSession={'mcp-session-id':other.headers.get('mcp-session-id')!};
+ await f.api('/mcp',key,initialized,otherSession);
+ assert.ok((await (await f.api('/mcp',key,rpc('resources/read',{uri:a}),otherSession)).json()).error);
+ assert.ok((await (await f.api('/mcp',key,rpc('tasks/get',{taskId:taskA.taskId}),otherSession)).json()).error);
+ f.resolutions.set(f.alpha,undefined);
+ assert.ok((await call('resources/read',{uri:a})).error);
+ assert.ok((await call('tasks/get',{taskId:taskA.taskId})).error);
+ assert.equal((await call('tasks/list')).result.tasks.length,1);
 });
