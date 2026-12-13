@@ -95,7 +95,7 @@ export function pluginClient(send,session){
         overview:cancel=>checked('/releases/overview',cancel),
         operation:cancel=>detail('/releases/upgrade',cancel),
         plan:(version,cancel)=>checked('/releases/'+encode(version)+'/upgrade-plan',cancel),
-        shadow:version=>write('/releases/'+encode(version)+'/shadow','POST').then(data=>checkSnapshot(snapshot,data)),
+        shadow:(version,samples)=>write('/releases/'+encode(version)+'/shadow','POST',samples).then(data=>checkSnapshot(snapshot,data)),
         switchVersion:(version,automatic)=>automatic?
           write('/releases/upgrade','POST',{version,confirmBackwardCompatible:true}):
           write('/releases/activate','POST',{version}),

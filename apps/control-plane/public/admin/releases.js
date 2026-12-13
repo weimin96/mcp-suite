@@ -17,6 +17,22 @@ const probeNames={health:'健康检查',initialize:'MCP 初始化','notification
   app:'应用检查','scoped-v2':'独立身份',selfTest:'只读自检'};
 const diffNames={added:'新增工具',removed:'移除工具',changed:'合同变化',incompatible:'不兼容'};
 
+const sampleFailures={unknown_tool:'基线没有该工具',unknown_field:'基线未声明该字段',missing_baseline_field:'缺少基线必填字段',
+  removed_tool:'候选移除了工具',missing_candidate_field:'缺少候选必填字段',changed_contract:'工具合同已变化',changed_field:'字段已变化'};
+
+function readSamples(value){
+  const lines=value.trim().split(/\r?\n/).filter(line=>line.trim());
+  if(!lines.length)return;
+  if(lines.length>32)throw Error('最多检查 32 条样本');
+  return lines.map((line,index)=>{
+    const [tool,...fields]=line.trim().split(/\s+/);
+    if(!/^[a-zA-Z0-9_.-]{1,128}$/.test(tool)||fields.length>64||new Set(fields).size!==fields.length||
+      fields.some(name=>!/^[$_\p{L}][$\p{L}\p{N}_.-]{0,127}$/u.test(name)))
+      throw Error('第 '+(index+1)+' 条只填工具名和字段名，不填值');
+    return {tool,fields};
+  });
+}
+
 function renderProof(root,proof){
   if(!proof)return;
   for(const [key,label] of [['before','旧版本'],['candidate','候选版本'],['rollback','回滚版本']]){
@@ -149,7 +165,7 @@ export function renderReleases(state,detail){
     await state.afterWrite(detail,failure?'版本操作未确认：'+failure.message:undefined);
   }
 
-  async function preview(version){
+  async function preview(version,baselineDigest,candidateDigest){
     const epoch=++planEpoch;
     const read=state.read('plan',detail);
     panel.hidden=false;
@@ -170,15 +186,45 @@ export function renderReleases(state,detail){
         ul.append(...reasons.map(value=>text('li',value)));panel.append(ul);
       }
       if(plan.shadowAllowed){
+        let sampleEpoch=0;
+        const input=element('textarea',{ariaLabel:'工具与字段名',rows:3,maxLength:8192,spellcheck:false,placeholder:'search query limit\nstatus'});
+        if(detail.record.manifest.capabilities.includes('mcp')){
+          const samples=element('details');
+          const label=text('label','每行一个工具，空格后只填字段名，不填参数值');
+          label.append(input);
+          samples.append(text('summary','参数结构回归（可选）'),label);
+          panel.append(samples);
+          input.oninput=()=>{
+            sampleEpoch++;
+            confirmVersion.disabled=true;
+            shadow.replaceChildren();
+            message(output,'样本已更改，请重新验证');
+          };
+        }
         const probe=button('影子验证',event=>void run(state,event.currentTarget,output,async()=>{
-          message(output,'正在验证候选版本…');
-          const result=await detail.api.shadow(version);
-          if(!state.active(detail)||epoch!==planEpoch)return;
-          if(result.version!==version)throw Error('影子验证返回了其他版本');
+          confirmVersion.disabled=true;
           shadow.replaceChildren();
+          const submitted=sampleEpoch,samples=readSamples(input.value);
+          message(output,'正在验证候选版本…');
+          const result=await detail.api.shadow(version,samples?{baselineDigest,candidateDigest,samples}:undefined);
+          if(!state.active(detail)||epoch!==planEpoch||submitted!==sampleEpoch)return;
+          if(result.version!==version)throw Error('影子验证返回了其他版本');
           renderProof(shadow,result.proof);
+          const report=result.regression;
+          if(samples){
+            if(report?.baselineDigest!==baselineDigest||report?.candidateDigest!==candidateDigest||
+              report.baselineVersion!==plan.fromVersion||report.candidateVersion!==version||
+              !Number.isSafeInteger(report.runtimeRevision)||report.runtimeRevision!==result.proof?.before?.runtimeRevision||
+              report.runtimeRevision!==result.proof?.candidate?.runtimeRevision||
+              report.count!==samples.length||!Array.isArray(report.failures)||report.failures.length>report.count||
+              report.passed!==report.count-report.failures.length||result.compatible===true&&report.failures.length)
+              throw Error('未取得当前版本的样本结果');
+            shadow.append(text('p','参数结构匹配 '+report.passed+' / '+report.count));
+            for(const {index,reason} of report.failures)shadow.append(element('p',{className:'plugin-error',
+              textContent:'第 '+index+' 条：'+(sampleFailures[reason]??'未通过')}));
+          }
           confirmVersion.disabled=result.compatible!==true;
-          message(output,result.compatible?'协议验证通过':'候选版本不兼容，已阻止切换');
+          message(output,result.compatible?'协议验证通过':'验证未通过，已阻止切换');
         },detail));
         actions.append(probe);
       }
@@ -189,7 +235,7 @@ export function renderReleases(state,detail){
     }catch(error){
       if(!read.active()||epoch!==planEpoch)return;
       if(isConflict(error))state.conflict(detail);
-      else panel.replaceChildren(text('p','版本检查失败：'+error.message),button('重试',()=>void preview(version)));
+      else panel.replaceChildren(text('p','版本检查失败：'+error.message),button('重试',()=>void preview(version,baselineDigest,candidateDigest)));
     }finally{read.finish();}
   }
 
@@ -210,6 +256,7 @@ export function renderReleases(state,detail){
       if(installedVersion!==detail.record.manifest.version){state.conflict(detail);return;}
       renderOperation(summary,operation);
       const running=operation?.status==='running';
+      const baselineDigest=releases.find(item=>item.version===installedVersion)?.digest;
       list.replaceChildren(...releases.map(item=>{
         const row=element('div',{className:'plugin-release-row'}),facts=element('div');
         const current=item.version===installedVersion;
@@ -218,7 +265,7 @@ export function renderReleases(state,detail){
         metadata.append(text('summary','签名信息'),text('p','SHA-256 '+item.digest),text('p','签名者 '+item.signer));
         if(item.createdAt)metadata.append(text('time',new Date(item.createdAt).toLocaleString()));
         facts.append(metadata);row.append(facts);
-        if(!current)row.append(button(item.version===previousVersion?'检查回滚':'检查版本',()=>void preview(item.version)));
+        if(!current)row.append(button(item.version===previousVersion?'检查回滚':'检查版本',()=>void preview(item.version,baselineDigest,item.digest)));
         return row;
       }));
       list.inert=running;

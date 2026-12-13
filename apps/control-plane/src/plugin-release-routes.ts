@@ -1,4 +1,5 @@
 import {ReleaseCatalog} from './releases/catalog.js';
+import {shadowWithSamples} from './releases/shadow-regression.js';
 import {pluginPrecondition} from './plugin-preconditions.js';
 import {UpgradeService} from './plugin-upgrade-service.js';
 import express, {type Express, type Request} from 'express';
@@ -96,8 +97,10 @@ export function mountPluginReleases(app:Express,store:Store,controller:PluginRun
   app.get([base+'/:version/data-plan',base+'/:version/upgrade-plan'],(req,res)=>{
     res.json(upgrades.preview(plugin(req),versionOf(req)));
   });
-  app.post(base+'/:version/shadow',async(req,res)=>{
-    res.json(await upgrades.shadow(plugin(req),versionOf(req),pluginPrecondition(req)));
+  app.post(base+'/:version/shadow',express.json({limit:'32kb',strict:true}),async(req,res)=>{
+    if(req.body===undefined&&(req.get('transfer-encoding')||Number(req.get('content-length'))>0))
+      throw new Fault(415,'样本回归需要 JSON');
+    res.json(await shadowWithSamples(releases,upgrades,plugin(req),versionOf(req),pluginPrecondition(req),req.body));
   });
   app.post(base+'/activate',express.json({limit:'2kb',strict:true}),(req,res)=>{
     if(!registryVersion(req.body?.version))throw new Fault(400,'需要 version');

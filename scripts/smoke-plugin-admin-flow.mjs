@@ -2,6 +2,8 @@
 // signed loopback SDK service. No Docker, product checkout or user profile needed.
 import assert from 'node:assert/strict';
 import {execFile,spawn} from 'node:child_process';
+import {createServer,request as forward} from 'node:http';
+import {once} from 'node:events';
 import {generateKeyPairSync,randomBytes} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -53,7 +55,7 @@ async function layout(width){
   assert.equal(actual.view,width);
   assert.ok(actual.body<=actual.view+1,JSON.stringify(actual));
 }
-let server,origin,runtime;
+let server,origin,runtime,candidate,router,delayNextCandidate,toolCalls=0;
 async function api(path,method='GET',body,snapshot){
   const response=await fetch(origin+'/api/admin/'+path,{method,headers:{authorization:'Bearer '+adminToken,
     'content-type':'application/json',...(snapshot&&{'if-match':pluginManagementTag(snapshot)})},
@@ -147,6 +149,8 @@ async function exerciseTrace(){
 }
 
 async function exerciseUpgrade(){
+  const previousCalls=toolCalls;
+
   await click('检查版本');
   await browser('wait','.release-plan:not([hidden]) .release-facts');
   assert.match(await browser('get','text','.release-plan'),/1\.0\.0 → 1\.1\.0/);
@@ -154,6 +158,33 @@ async function exerciseUpgrade(){
   await browser('wait','--text','协议验证通过');
   assert.equal((await get(release)).manifest.version,'1.0.0');
   assert.ok((await browser('get','text','.release-plan')).includes('候选版本'));
+  const input='.release-plan [aria-label="工具与字段名"]';
+  await browser('click','.release-plan details:has(textarea) summary');
+  const disabled='[...document.querySelectorAll(".release-plan button")].find(b=>b.textContent==="确认升级").disabled';
+  await browser('fill',input,'echo text');
+  let resume;
+  delayNextCandidate=new Promise(resolve=>{resume=resolve;});
+  try{
+    await click('影子验证');
+    await eventually('held candidate request',()=>!delayNextCandidate);
+    await browser('fill',input,'echo text unexpected');
+  }finally{resume();}
+  await browser('wait','--fn','[...document.querySelectorAll(".release-plan button")].some(b=>b.textContent==="影子验证"&&!b.disabled)');
+  assert.equal(await evaluate(disabled),true,'a previous green result must not enable changed samples');
+  assert.ok(!(await browser('get','text','.release-plan')).includes('参数结构匹配'));
+  await click('影子验证');
+  await browser('wait','--text','基线未声明该字段');
+  assert.equal(await evaluate(disabled),true);
+  await layout(390);
+  await layout(780);
+  await browser('fill',input,'echo text');
+  assert.equal(await evaluate(disabled),true);
+  await click('影子验证');
+  await browser('wait','--text','参数结构匹配 1 / 1');
+  assert.equal(await evaluate(disabled),false);
+  assert.equal(toolCalls,previousCalls,'shadow regression must never issue business calls');
+  assert.equal((await get(release)).manifest.version,'1.0.0');
+  console.log('PASS signed sample regression, in-flight edits invalidate prior proof, zero extra tools/call');
   await layout(390);
   await layout(1280);
   await confirmAction('确认升级');
@@ -185,14 +216,56 @@ async function exerciseWorkspace(){
   console.log('PASS project workspace mount, navigation cleanup and sign-out');
 }
 
+// Synthetic regression fixtures are the only targets of these read-only calls.
+// Nothing from the trace ledger, user input or real services is replayed.
+async function verifyReadOnlyFixture(target,version){
+  const client=new Client({name:'isolated-sample',version:'1.0.0'},{versionNegotiation:{mode:'legacy'}});
+  const transport=new StreamableHTTPClientTransport(new URL('/mcp',target.origin),{
+    requestInit:{headers:{authorization:'Bearer '+upstreamToken}}});
+  try{
+    await client.connect(transport,{timeout:5000});
+    assert.equal(client.getServerVersion().version,version);
+    const {tools}=await client.listTools();
+    assert.equal(tools.length,1);assert.equal(tools[0].name,'echo');assert.equal(tools[0].annotations.readOnlyHint,true);
+    for(const text of ['synthetic fixture','只读样本']){
+      const result=await client.callTool({name:'echo',arguments:{text}},undefined,{timeout:5000});
+      assert.equal(result.content[0].text,text);
+    }
+  }finally{await client.close();}
+}
+
 try{
-  runtime=await startPlugin({name:'signed-service',version:'1.0.0',port:0,token:upstreamToken,register(server){
+  const fixture=version=>startPlugin({name:'signed-service',version,port:0,token:upstreamToken,register(server){
     const uri='ui://fixture/echo.html';
     const html='<!doctype html><html><body><p>本地验收</p><script>parent.postMessage({jsonrpc:"2.0",id:1,method:"ui/initialize",params:{appInfo:{name:"Fixture",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"}},"*")</script></body></html>';
     registerAppResource(server,'Echo UI',uri,{mimeType:RESOURCE_MIME_TYPE},async()=>({contents:[{uri,mimeType:RESOURCE_MIME_TYPE,text:html}]}));
-    registerAppTool(server,'echo',{inputSchema:z.object({text:z.string()}),_meta:{ui:{resourceUri:uri}}},
-      async({text})=>({content:[{type:'text',text}]}));
+    registerAppTool(server,'echo',{inputSchema:z.object({text:z.string()}),annotations:{readOnlyHint:true},_meta:{ui:{resourceUri:uri}}},
+      async({text})=>{toolCalls++;return {content:[{type:'text',text}]};});
   }});
+  runtime=await fixture('1.0.0');
+  candidate=await fixture('1.1.0');
+  await verifyReadOnlyFixture(runtime,'1.0.0');
+  await verifyReadOnlyFixture(candidate,'1.1.0');
+  assert.equal(toolCalls,4);
+  console.log('PASS two explicit read-only examples against two isolated SDK runtimes');
+  // Only the two loopback processes above are reachable from this router.
+  router=createServer(async(req,res)=>{
+    if(req.url==='/health'){res.writeHead(200).end();return;}
+    const target=req.url==='/mcp'?runtime:req.url==='/next'?candidate:null;
+    if(!target){res.writeHead(404).end();return;}
+    if(target===candidate&&delayNextCandidate){
+      const gate=delayNextCandidate;delayNextCandidate=undefined;await gate;
+    }
+    const url=new URL('/mcp',target.origin);
+    const upstream=forward(url,{method:req.method,headers:{...req.headers,host:url.host}},response=>{
+      res.writeHead(response.statusCode,response.headers);
+      response.pipe(res);
+    });
+    upstream.on('error',()=>{if(!res.headersSent)res.writeHead(503);res.end();});
+    req.pipe(upstream);
+  }).listen(0,'127.0.0.1');
+  await once(router,'listening');
+  const local='http://127.0.0.1:'+router.address().port;
   server=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{
     PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',
     MCP_CONTROL_ADMIN_TOKEN:adminToken,MCP_CONTROL_PLUGIN_MASTER_KEY:random(),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'0',
@@ -203,13 +276,13 @@ try{
   server.stdout.on('data',buffer=>stdout+=buffer);
   server.stderr.resume();
   origin=await eventually('control plane startup',()=>/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout)?.[1]);
-  const endpoint={kind:'remote',url:runtime.origin+'/mcp',healthUrl:runtime.origin+'/health'};
+  const endpoint={kind:'remote',url:local+'/mcp',healthUrl:local+'/health'};
   const editable={schemaVersion:1,id:label,name:'编辑验收',version:'1.0.0',capabilities:['mcp'],runtime:endpoint,
     config:[{key:'DISPLAY_NAME',type:'string',label:'显示名称'}]};
   await api('plugins','POST',editable);
   for(const version of ['1.0.0','1.1.0']){
     const {envelope}=createReleasePackage({schemaVersion:1,id:release,name:'升级验收',version,capabilities:['mcp'],
-      runtime:endpoint,config:[{key:'MCP_UPSTREAM_TOKEN',type:'secret',required:true}]},
+      runtime:version==='1.0.0'?endpoint:{...endpoint,url:local+'/next'},config:[{key:'MCP_UPSTREAM_TOKEN',type:'secret',required:true}]},
       privateKey.export({type:'pkcs8',format:'pem'}));
     await api('plugin-packages','POST',{package:envelope});
   }
@@ -234,6 +307,7 @@ try{
     server.kill('SIGTERM');
     if(!await Promise.race([closed.then(()=>true),sleep(3000,false,{ref:false})]))server.kill('SIGKILL');
   }
-  await runtime?.close();
+  if(router){router.closeAllConnections();await new Promise(resolve=>router.close(resolve));}
+  await Promise.all([runtime?.close(),candidate?.close()]);
   await rm(directory,{recursive:true,force:true});
 }

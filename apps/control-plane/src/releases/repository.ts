@@ -85,6 +85,12 @@ export class ReleaseRepository {
       previousVersion:release?.previous_version??null,updatedAt:release?.updated_at??null};
   }
 
+  releaseDigest(id:string,version:string):string {
+    const row=this.db.prepare('SELECT digest FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
+    if(!row)throw new Fault(404,'插件版本不存在');
+    return String(row.digest);
+  }
+
   previousVersion(id:string):string|null {return this.head(id)?.previous_version??null;}
 
   busy(id:string):boolean {

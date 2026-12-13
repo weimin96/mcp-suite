@@ -1,4 +1,5 @@
 import type {Store} from '../db.js';
+import {assertPluginPrecondition,type PluginPrecondition} from '../plugin-preconditions.js';
 import type {parsePluginReleasePackage} from '../plugin-release-package.js';
 import {PluginRepository} from '../plugins.js';
 import {currentUpgrade} from '../plugin-upgrade-operation.js';
@@ -22,6 +23,15 @@ export class ReleaseCatalog {
   }
   state(id:string){
     return this.store.pluginAccessRead(db=>new ReleaseRepository(db).state(id));
+  }
+  pair(id:string,version:string,expected:PluginPrecondition){
+    return this.store.pluginAccessRead(db=>{
+      assertPluginPrecondition(db,id,expected);
+      const repo=new ReleaseRepository(db),record=new PluginRepository(db).runtime(id);
+      const baselineVersion=record.registration.manifest.version;
+      return {baselineVersion,candidateVersion:version,runtimeRevision:record.revision,
+        baselineDigest:repo.releaseDigest(id,baselineVersion),candidateDigest:repo.releaseDigest(id,version)};
+    });
   }
   overview(id:string){
     return this.store.pluginAccessRead(db=>{
