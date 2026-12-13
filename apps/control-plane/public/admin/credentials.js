@@ -1,13 +1,19 @@
 import {element,text,button,status,message,run,nameOf} from './ui.js';
+import {managementTag} from './api.js';
 
 export function renderGrants(state){
   const {grants}=state.parts;
-  const selected=new Set([...grants.querySelectorAll('input:checked')].map(input=>input.dataset.registration));
+  const selected=new Map([...grants.querySelectorAll('input:checked')].map(input=>[input.value,input.dataset.etag]));
   const eligible=state.records;
-  grants.replaceChildren(...eligible.map(({manifest,owner})=>{
+  const versions=new Map(eligible.map(record=>[record.manifest.id,managementTag(record)]));
+  if([...selected].some(([id,tag])=>versions.get(id)!==tag)){
+    selected.clear();
+    message(state.parts['key-form-status'],'已选插件发生变更，请重新选择后提交');
+  }
+  grants.replaceChildren(...eligible.map(({manifest})=>{
     const label=text('label',nameOf(manifest));
-    const checkbox=element('input',{type:'checkbox',value:manifest.id,checked:selected.has(owner)});
-    checkbox.dataset.registration=owner;
+    const checkbox=element('input',{type:'checkbox',value:manifest.id,checked:selected.has(manifest.id)});
+    checkbox.dataset.etag=versions.get(manifest.id);
     label.prepend(checkbox);
     return label;
   }));
@@ -164,10 +170,11 @@ export function connectKeys(state){
   parts['key-form'].onsubmit=event=>{
     event.preventDefault();
     if(state.creatingKey||!parts.issued.hidden)return;
-    const save=event.submitter;
+    const save=event.submitter??parts['key-form'].querySelector(':scope > button');
     void run(state,save,parts['key-form-status'],async()=>{
-      const grants=[...parts.grants.querySelectorAll('input:checked')].map(input=>input.value);
+      const grants=[...parts.grants.querySelectorAll('input:checked')].map(input=>({id:input.value,etag:input.dataset.etag}));
       if(!grants.length)throw new Error('请至少选择一个插件');
+      if(grants.length>32)throw new Error('每把密钥最多授权 32 个插件');
       const keyName=parts['key-name'];
       const grantFields=parts.grants.closest('fieldset');
       state.creatingKey=true;
@@ -181,6 +188,13 @@ export function connectKeys(state){
         keyName.value='';
         for(const input of parts.grants.querySelectorAll('input:checked'))input.checked=false;
         await refreshKeys(state);
+      }catch(error){
+        if(error.status===412&&state.active()){
+          for(const input of parts.grants.querySelectorAll('input:checked'))input.checked=false;
+          await state.refresh();
+          throw Error('插件已变更，未创建密钥。请重新选择后再提交');
+        }
+        throw error;
       }finally{
         state.creatingKey=false;
         keyName.disabled=grantFields.disabled=spaceField.disabled=false;

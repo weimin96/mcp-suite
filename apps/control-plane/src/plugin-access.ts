@@ -6,6 +6,7 @@ import {isPluginId, type PluginManifest} from '@mcp-suite/control-contracts/plug
 import {callCredential,checkCallGrant} from './plugin-call-grants.js';
 import {CredentialRepository} from './access/credential-repository.js';
 import type {ListWindow} from './list-window.js';
+import {assertPluginEdit, parsePluginManagementTag, type PluginPrecondition} from './plugin-preconditions.js';
 import {digest, Fault, nameOf} from './model.js';
 
 export type GatewayRegistration = {
@@ -30,14 +31,29 @@ export function pluginKeys(store: PluginAccessStore, page?: ListWindow) {
   return store.pluginAccessRead(db => new CredentialRepository(db).list(page));
 }
 
+type GrantTarget = {id:string; expected?:PluginPrecondition};
+
+// Non-interactive callers may explicitly target current IDs. A selection from
+// an admin list is a set of snapshots. Never downgrade a malformed/mixed set
+// to the unversioned path, or grant the successful subset of a stale set.
+function grantTargets(grants:unknown):GrantTarget[] {
+  const invalid=()=>new Fault(400, '无效的插件授权');
+  if(!Array.isArray(grants)||!grants.length||grants.length>MAX_PLUGIN_GRANTS)throw invalid();
+  const targets:GrantTarget[]=grants.every(isPluginId)?grants.map(id=>({id})):grants.map(item=>{
+    if(!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).length!==2||
+      !Object.hasOwn(item,'etag')||!Object.hasOwn(item,'id')||!isPluginId(item.id))throw invalid();
+    return {id:item.id,expected:parsePluginManagementTag(item.etag,'grants.etag')};
+  });
+  if(new Set(targets.map(target=>target.id)).size!==targets.length)throw invalid();
+  return targets;
+}
+
 export function issuePluginKey(store: PluginAccessStore, name: unknown, grants: unknown, requestedSpace?:unknown) {
   const label = nameOf(name);
-  if (!Array.isArray(grants) || grants.length < 1 || grants.length > MAX_PLUGIN_GRANTS ||
-      !grants.every(isPluginId) || new Set(grants).size !== grants.length) {
-    throw new Fault(400, '无效的插件授权');
-  }
+  const targets=grantTargets(grants);
   if(requestedSpace!==undefined&&!isControlUuid(requestedSpace))throw new Fault(400,'无效的 Space ID');
   return store.pluginAccessWrite(db => {
+    for(const {id,expected} of targets)if(expected)assertPluginEdit(db,id,expected);
     const createdAt=new Date().toISOString();
     const spaceId=typeof requestedSpace==='string'?requestedSpace.toLowerCase():randomUUID();
     const key = prefix + randomBytes(32).toString('base64url');
@@ -49,7 +65,7 @@ export function issuePluginKey(store: PluginAccessStore, name: unknown, grants: 
       spaceId,
       enabled: true,
       revokedAt: null,
-      grants: [...grants].sort(),
+      grants: targets.map(({id})=>id).sort(),
     };
     new CredentialRepository(db).issue(record, digest(key), requestedSpace === undefined);
     return {key, record};

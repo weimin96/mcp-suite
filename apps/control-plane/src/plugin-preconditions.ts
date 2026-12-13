@@ -15,9 +15,13 @@ export function pluginManagementTag({owner,configRevision}:PluginPrecondition) {
 export function pluginPrecondition(req:Request, header:'If-Match'|'If-Match-Target'='If-Match'):PluginPrecondition {
   const value=req.get(header);
   if(value===undefined) throw new Fault(428,'请重新加载插件后再提交（缺少 '+header+'）');
+  return parsePluginManagementTag(value,header);
+}
+
+export function parsePluginManagementTag(value:unknown, header:string):PluginPrecondition {
   // Do not accept wildcard, multiple validators or weak validators. These
   // operations are only safe with the particular snapshot the editor saw.
-  const parts=/^"([a-f0-9]{32}):([1-9][0-9]{0,15})"$/.exec(value);
+  const parts=typeof value==='string'&&/^"([a-f0-9]{32}):([1-9][0-9]{0,15})"$/.exec(value);
   if(!parts||!Number.isSafeInteger(Number(parts[2]))) throw new Fault(400,'无效的插件版本条件 '+header);
   return {owner:parts[1],configRevision:Number(parts[2])};
 }
