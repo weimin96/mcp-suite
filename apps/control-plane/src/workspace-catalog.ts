@@ -8,12 +8,15 @@ type Tool=Record<string,unknown>&{name:string};
 const lower=(value:string)=>value.normalize('NFKC').toLowerCase();
 const validName=(name:unknown):name is string=>typeof name==='string'&&TOOL_NAME.test(name);
 
+// Function words carry no tool-selection evidence. Keep verbs and nouns, and
+// preserve Han bigrams (word segmentation can erase useful cross-word matches).
+const functionWords=new Set('a an the to of for from with in on at by and or as is are was were be been this that these those it its i me my we our you your can could would should please how what which where when then all any some do does did have has'.split(' '));
 function lexical(text:string) {
   const tokens=text.slice(0,600).normalize('NFKC').replace(/([a-z0-9])([A-Z])/g,'$1 $2')
     .toLowerCase().match(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}])+/gu)??[];
   const terms=new Set<string>();
   for(const word of tokens){
-    if(!/^\p{Script=Han}/u.test(word)){terms.add(word);continue;}
+    if(!/^\p{Script=Han}/u.test(word)){if(!functionWords.has(word))terms.add(word);continue;}
     const chars=[...word];
     if(chars.length<3)terms.add(word);
     else for(let i=1;i<chars.length;i++)terms.add(chars[i-1]+chars[i]);

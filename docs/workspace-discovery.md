@@ -136,6 +136,10 @@ NODE_PATH="$D/node_modules" sh scripts/bench-workspace-semantic-products.sh --to
 NODE_PATH="$D/node_modules" sh scripts/bench-workspace-semantic-products.sh --tokens --reverse
 ```
 
+### 2026-12-13 复测：英文功能词过滤
+
+保持相同的三个产品、169 个工具、30 个任务及本地嵌入模型。仅过滤英文语法功能词，保留汉字二元组；中文分词候选因增加独立回归集的错误推荐而未采用。词法与混合模式均保持 22/27 目标召回、17/24 完整合同、7 次错误选择和 4/4 越权拦截；无关任务误推荐由 2/6 降到 1/6（剩余第 29 题）。不宣称召回率提升，也不将此次已知题集当作新的盲测。混合模式没有进一步提高召回，继续作为显式可选模式。新增英文功能词误匹配回归测试。
+
 ## 用追踪定位问题
 
 保存响应头 `X-MCP-Trace-Id`，在管理后台监控页查对应请求，或用管理员凭据请求 `GET /api/admin/plugin-traces?traceId=<UUID>`。支持 `pluginId`、`limit` 和 `offset`，只允许管理员查看。默认保留最近 15 分钟、最多 512 条；这是短期故障定位记录，不是业务审计或重放日志。

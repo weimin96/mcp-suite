@@ -158,3 +158,11 @@ test('one workspace HTTP trace covers artifact checks, dispatches and replies wi
   assert.equal(failure.plugins.find(p=>p.pluginId===ids[2])?.toolDispatches,1);
   assert.equal((await f.api(f.run,f.editor.key)).state,'uncertain');
 });
+
+test('English grammatical words do not manufacture discovery matches',async t=>{
+  const f=await fixture(t,{tools:()=>[{name:'listRecords',description:'List the records of a workspace',inputSchema:{type:'object'}}]});
+  const miss=await f.api(search,f.editor.key,'POST',{query:'Translate a poem into French'});
+  assert.deepEqual(miss.results,[]);
+  const hit=await f.api(search,f.editor.key,'POST',{query:'List the records'});
+  assert.equal(hit.results[0].name,'listRecords');
+});
