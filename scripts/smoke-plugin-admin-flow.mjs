@@ -130,7 +130,10 @@ async function exerciseTrace(){
   await browser('wait','.plugin-trace .trace-upstream');
   const text=await browser('get','text','.plugin-trace');
   assert.ok(text.includes(trace.traceId)&&text.includes(release)&&text.includes('1.0.0'));
-  assert.ok(!text.includes(marker));
+  assert.equal(trace.plugins[0].toolDispatches,1);
+  assert.equal(trace.plugins[0].toolFingerprints.length,1);
+  assert.ok(text.includes('派发工具 1 次')&&text.includes(trace.plugins[0].toolFingerprints[0].slice(0,12)));
+  for(const secret of [marker,key,adminToken,upstreamToken,'echo'])assert.ok(!text.includes(secret));
   assert.ok(Number(await browser('get','count','.trace-timing dt'))>=2);
   await layout(390);
   await layout(780);
@@ -145,7 +148,7 @@ async function exerciseTrace(){
   assert.equal(await browser('get','attr','.plugin-app-preview','sandbox'),'allow-scripts');
   await browser('click',preview+' summary');
   await browser('wait','--fn','!document.querySelector(".plugin-app-preview")');
-  console.log('PASS live SDK call, exact trace filter, redaction, stage timings, responsive layout and sandboxed App preview');
+  console.log('PASS live SDK call, trace dispatch fingerprint, redaction, timings, responsive layout and sandboxed App preview');
 }
 
 async function exerciseUpgrade(){
