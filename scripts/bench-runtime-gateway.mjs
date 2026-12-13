@@ -4,11 +4,17 @@ import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
+import {setTimeout as sleep} from 'node:timers/promises';
 import {startPlugin,z} from '@mcp-suite/plugin-sdk';
 import {createReleasePackage} from '@mcp-suite/plugin-sdk/release';
 import {laboratory,http,initialize,token} from './runtime-lab.mjs';
-if(process.argv.length>3||process.argv[2]&&!['--quick','--full'].includes(process.argv[2]))throw Error('Usage: bench-runtime-gateway.mjs [--quick|--full]');
-const samples=process.argv[2]==='--full'?128:process.argv[2]==='--quick'?8:48;
+const args=process.argv.slice(2);
+const modeArg=args[0]?.startsWith('--soak')?undefined:args.shift();
+if(modeArg&&!['--quick','--full'].includes(modeArg))throw Error('Invalid benchmark mode');
+const soakArg=args.shift(),rawSeconds=args.shift();
+const soakSeconds=soakArg==='--soak-seconds'?Number(rawSeconds):0;
+if(args.length||soakArg&&(soakArg!=='--soak-seconds'||!Number.isInteger(soakSeconds)||soakSeconds<10||soakSeconds>3600))throw Error('Usage: bench-runtime-gateway.mjs [--quick|--full] [--soak-seconds 10..3600]');
+const samples=modeArg==='--full'?128:modeArg==='--quick'?8:48;
 const end=Date.now()+120_000;
 const lab=await laboratory(),plugins=[],ids=[],invocations=new Map();
 const result={version:1,source:'signed-loopback',node:process.versions.node,measurements:[],checks:[]};
@@ -78,6 +84,37 @@ try{
     assert.equal(forbidden.status,401);assert.equal(invocations.has('revoked'),false);
   }
   result.checks.push('numbered replies and no duplicate dispatch','12 immediate key revocations');
+  let soakCalls=0;
+  if(soakSeconds){
+    // Eight independent sessions, two ingress processes and a bounded offered
+    // load. Rotate keys each window; no replay on failed calls.
+    const addresses=[a.origin,b.origin],started=performance.now(),deadline=started+soakSeconds*1000;
+    const windows=[];
+    while(performance.now()<deadline){
+      const {key,record}=await keyFor(4,'soak-'+windows.length);
+      const sessions=await Promise.all(Array.from({length:8},()=>initialize(addresses,key)));
+      const durations=[],windowStart=performance.now(),until=Math.min(deadline,windowStart+30_000);
+      await Promise.all(sessions.map(async(session,lane)=>{
+        for(let n=0;performance.now()<until;n++){
+          const before=performance.now(),id=ids[(n+lane)%ids.length],nonce='soak-'+windows.length+'-'+lane+'-'+n;
+          const called=ok(await http(addresses[(lane+n)%2],'/mcp',key,request(3+n,id+'--echo',nonce),session));
+          durations.push(performance.now()-before);
+          assert.equal(called.content[0]?.text,id+':'+nonce);
+          assert.equal(invocations.get(nonce),1);
+          soakCalls++;
+          await sleep(Math.max(0,125-(performance.now()-before)));
+        }
+      }));
+      await admin('plugin-keys/'+record.id,'DELETE');
+      for(const host of addresses)assert.equal((await http(host,'/mcp',key,request(999,ids[0]+'--echo','soak-revoked'),sessions[0])).status,401);
+      assert.equal(invocations.has('soak-revoked'),false);
+      durations.sort((a,b)=>a-b);
+      if(durations.length)windows.push({calls:durations.length,seconds:round((performance.now()-windowStart)/1000),p95Ms:round(durations[Math.ceil(durations.length*.95)-1]),errors:0});
+    }
+    result.soak={seconds:round((performance.now()-started)/1000),lanes:8,maxOfferedCallsPerSecond:64,calls:soakCalls,windows};
+    assert.ok(soakCalls>0);
+    result.checks.push('sustained dual-ingress load and periodic key revocation');
+  }
   const direct='/mcp/'+ids[0],allowed=await keyFor(1,'cross-edge'),other=await keyFor(1,'wrong-owner');
   const open=await initialize([a.origin,b.origin],allowed.key,direct);
   const query=(edge,key,text,session=open)=>http(edge.origin,direct,key,request(300,'echo',text),session);
@@ -111,7 +148,7 @@ try{
   assert.equal(invocations.has('no-authority')||invocations.has('lost-session'),false);
   result.checks.push('authority outage fails closed','crash restart reclaims stale socket, drops sessions and retains key and registration');
   result.uniqueDispatches=invocations.size;
-  assert.equal(result.uniqueDispatches,samples*12+5);
+  assert.equal(result.uniqueDispatches,samples*12+5+soakCalls);
   console.log(JSON.stringify(result));
 }finally{
   await lab.close();await Promise.all(plugins.map(plugin=>plugin.close()));

@@ -71,10 +71,12 @@ npm run build:all
 node --import tsx --test apps/control-plane/test/runtime-ingress.test.ts apps/control-plane/test/runtime-pool.test.ts
 node scripts/bench-runtime-gateway.mjs --quick
 node scripts/bench-runtime-gateway.mjs --full
+node scripts/bench-runtime-gateway.mjs --full --soak-seconds 120
 # 仅在隔离的本机 Docker 环境、已缓存 node:22-bookworm 且未设置 DOCKER_HOST 时运行
 node scripts/smoke-runtime-pool.mjs
 ```
 
 - 网关脚本没有外部目标选项。它创建临时注册库、随机凭据、4 个签名 SDK 插件、一个控制面和两个独立入口。1 / 4 个授权插件 × 1 / 4 / 8 并发 × 直连 / 双入口，共 12 组。`--quick` 每组 8 次，`--full` 每组 128 次（1,536 次工具调用）；另有恢复验证。计量预算 120 秒。逐次检查响应、唯一派发、撤权、会话归属、代际、入口替换与控制面崩溃恢复。
+- 可选持续压测为 10–3600 秒，8 个并发会话交替使用两个入口，目标负载不超过 64 次/秒。每约 30 秒更新密钥和会话，检查两个入口即时撤权，记录窗口调用量及 p95；所有调用检查响应和唯一派发，不对失败的工具调用重放。
 - 输出为一行 JSON，包含首次目录平均耗时、p50/p95/p99、吞吐及断言；断言失败时程序非零退出，不生成成功报告。结果是本机签名回环样本，不能推断物理多机、高延迟插件或生产容量。比较版本时在相同机器、负载及 Node 版本下重复运行，分别观察冷启动、尾延迟和错误。
 - Docker 脚本仅使用自己的随机镜像、临时目录、两个独立 Runner、两个 0.25 CPU / 128 MiB 容器和新卷。验证重复槽位、错序、错库、越槽、旧代际、单槽离线、控制面恢复及数据保持；清理时只匹配本次随机 owner，不清理全局资源。

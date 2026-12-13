@@ -284,6 +284,7 @@ async function exerciseRecovery({trace,key}){
   await browser('click','#login button');
   await browser('wait','.plugin-detail-body');
   await click('升级验收');
+  await browser('wait','--fn','document.querySelector("#plugin-details h2")?.textContent==="升级验收"');
   await browser('wait','.plugin-traces');
   await browser('click','.plugin-traces>summary');
   await browser('wait','[aria-label="追踪 ID"]');

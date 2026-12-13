@@ -13,6 +13,16 @@ docker build --target managed -f apps/control-plane/Dockerfile .
 
 ## 交付门禁
 
+本机软件门禁统一入口（Database MCP 必须是已构建的独立仓库）：
+
+```sh
+npm ci
+DATABASE_MCP_REPO=/path/to/database-mcp npm run verify:release:local
+```
+
+该入口执行构建、全量类型检查、全仓测试（禁止缺失 Database MCP 环境而跳过）、完整管理后台浏览器回归、网关全量并发和 120 秒持续压测。真实产品工作流在独立 PPT MCP 仓库的 `scripts/smoke-workspace-delivery.mjs` 验收，必须使用各产品当前构建产物。以上均通过仍不能代替下面的原生 Linux 托管交付验收。
+
+
 先在本机 Unix socket 的 Docker Engine 和 Compose 上完成上面的构建。预备本机架构的
 `node:24-bookworm-slim`、`docker:29-cli`、`node:22-bookworm`、`postgres:16-alpine`
 和 `redis:7-alpine` 镜像。构建机需有 npm 构建依赖；交付包安装时不从仓库拉镜像。

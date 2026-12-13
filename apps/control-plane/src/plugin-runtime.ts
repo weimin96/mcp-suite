@@ -1,12 +1,12 @@
 import {isAbsolute} from 'node:path';
 import {mkdirSync,lstatSync} from 'node:fs';
 import {runtimeBackend,runtimeExecutor,type RuntimeExecutor} from './plugin-runtime-executor.js';
-import {verifyPluginReadiness,type ReadinessProof} from './plugin-upgrade-readiness.js';
+import {verifyPluginReadiness} from './plugin-upgrade-readiness.js';
 import {UpgradeOperation} from './plugin-upgrade-operation.js';
 import {isLegacyPlugin} from './compat/legacy-products.js';
 import {setTimeout as sleep} from 'node:timers/promises';
 import type {
-  PluginDesiredState, PluginManifest, PluginObservedState, PluginRegistration,
+  PluginDesiredState, PluginManifest, PluginRegistration,
 } from '@mcp-suite/control-contracts/plugin-manifest';
 import type {Store} from './db.js';
 import type {PluginPrecondition} from './plugin-preconditions.js';
@@ -18,7 +18,8 @@ import {PluginResourcePool,resourcePoolKinds} from './plugin-resource-pool.js';
 import type {ResourceKind} from './plugin-resource-address.js';
 import {readEgressPolicy,type EgressPolicy} from './plugin-egress.js';
 
-export type PluginTarget = {mcpUrl?: string; appUrl?: string; upstreamToken?: string};
+import {targets,probe,type PluginTarget} from './plugin-runtime-target.js';
+export type {PluginTarget} from './plugin-runtime-target.js';
 export type PluginRuntimeOptions = {
   masterKey?: Buffer;
   poolKinds?:readonly ResourceKind[];
@@ -51,78 +52,19 @@ export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptio
   };
 }
 
-type RuntimeRecord = ReturnType<Store['getPluginRuntime']> & {hasManaged?:boolean};
-type Observation = {
-  owner: string;
-  revision: number;
-  state: PluginObservedState;
-  failures: number;
-  due: number;
-  exhausted?: boolean;
-  checked?: number;
-  error?: string;
-  target?: PluginTarget;
-  proof?:ReadinessProof;
-  verifiedAt?:number;
-  requiresProof?:boolean;
-};
-
-function same(a: {owner: string; revision: number}, b: RuntimeRecord) {
-  return a.owner === b.owner && a.revision === b.revision;
-}
-
-function targets(manifest: PluginManifest, upstreamToken?: string, hostPort?: number, desktop=false) {
-  const {runtime, capabilities} = manifest;
-  const hasMcp = capabilities.includes('mcp');
-  const hasApp = capabilities.includes('app');
-  // The Runner only returns the inspected loopback port. No authority or
-  // hostname is accepted from the plugin manifest or RPC response.
-  if(runtime.kind==='container'&&(hostPort===undefined||!Number.isSafeInteger(hostPort)||hostPort<1||hostPort>65535))
-    throw new Fault(503,'插件容器没有有效的随机回环端口');
-  const host=desktop?'host.docker.internal':'127.0.0.1';
-  const relative = (path: string) => 'http://' + host + ':' + hostPort + (path.startsWith('/') ? path : '/' + path);
-  const mcpUrl = hasMcp ? runtime.kind === 'remote' ? runtime.url : relative(runtime.mcpPath ?? '/mcp') : undefined;
-  const appUrl = hasApp ? runtime.kind === 'remote' ? runtime.appUrl : relative(runtime.appPath ?? '/') : undefined;
-  if (!mcpUrl && !appUrl) throw new Fault(503, '插件未声明可用的服务地址');
-  const healthUrl = runtime.kind === 'remote' ? runtime.healthUrl : runtime.healthPath && relative(runtime.healthPath);
-  return {target: {mcpUrl, appUrl, upstreamToken}, healthUrl};
-}
-
-async function probe(url: string, target: PluginTarget, signal: AbortSignal) {
-  const healthOrigin = new URL(url).origin;
-  // An independently hosted Viewer is not an MCP credential recipient.
-  const authenticatedOrigin = target.mcpUrl && new URL(target.mcpUrl).origin === healthOrigin;
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'GET', redirect: 'manual', signal,
-      headers: target.upstreamToken && authenticatedOrigin ? {authorization: 'Bearer ' + target.upstreamToken} : undefined,
-    });
-  } catch {
-    throw new Fault(503, signal.aborted ? '插件健康检查超时或已取消' : '无法连接插件健康检查地址');
-  }
-  // Health is status-only. Never consume or store an upstream response body.
-  void response.body?.cancel().catch(() => {});
-  if (!response.ok) throw new Fault(503, '插件健康检查返回 HTTP ' + response.status);
-}
+import {RuntimeScheduler,same,type RuntimeRecord,type Observation} from './plugin-runtime-scheduler.js';
 
 export class PluginRuntimeController {
   readonly config: PluginConfig;
   readonly pool:PluginResourcePool;
   private readonly container:ContainerReconciler;
   private readonly executor?:RuntimeExecutor;
-  private readonly observations = new Map<string, Observation>();
-  private readonly jobs = new Map<string, Promise<void>>();
+  private readonly scheduler:RuntimeScheduler;
   private readonly checkpoints=new Set<Promise<unknown>>();
   private applicationOrigin?:(id:string)=>string;
-  private readonly maxJobs=8;
-  private readonly pending = new Set<string>();
-  private nextReconciliation = 0;
-  private lastSequence = 0;
   private readonly pollMs: number;
   private readonly healthTimeoutMs: number;
   private readonly retryDelaysMs: readonly number[];
-  private timer?: ReturnType<typeof setInterval>;
   private shutdown?: AbortController;
   private release?: () => void;
 
@@ -134,6 +76,7 @@ export class PluginRuntimeController {
     this.pollMs = options.pollMs ?? 5000;
     this.healthTimeoutMs = options.healthTimeoutMs ?? 2000;
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000, 10_000];
+    this.scheduler=new RuntimeScheduler(store,{pollMs:this.pollMs,reconciliationMs:options.reconciliationMs},record=>this.needsStopCheck(record),(id,record,observed,signal)=>this.reconcile(id,record,observed,signal));
   }
 
   bindApplicationOrigin(resolve:(id:string)=>string){this.applicationOrigin=resolve;}
@@ -152,82 +95,27 @@ export class PluginRuntimeController {
       this.store.interruptPluginUpgrades();
     }catch(error){this.release();this.release=undefined;throw error;}
     this.shutdown = new AbortController();
-    this.tick();
-    this.timer = setInterval(() => this.tick(), Math.min(this.pollMs, 1000));
-    this.timer.unref();
+    this.scheduler.start(this.shutdown);
   }
 
   async close() {
-    clearInterval(this.timer);
     if (!this.shutdown || this.shutdown.signal.aborted) return;
     this.shutdown.abort();
     try {
-      await Promise.allSettled([...this.jobs.values(),...this.checkpoints]);
+      await Promise.allSettled([this.scheduler.stop(),...this.checkpoints]);
       await this.executor?.close();
     } finally {
       this.release?.();
       this.release = undefined;
       this.shutdown = undefined;
-      this.observations.clear();
-      this.pending.clear();
-      this.nextReconciliation=0;
-      this.lastSequence=0;
     }
   }
 
-  private tick() {
-    try {
-      const now=Date.now();
-      if(now>=this.nextReconciliation){
-        // Registration snapshot and event watermark must refer to the same read.
-        const {records,seq}=this.store.pluginRuntimeSnapshot();
-        const ids=new Set(records.map(record=>record.registration.manifest.id));
-        for(const id of this.observations.keys())if(!ids.has(id))this.forget(id);
-        for(const record of records)this.schedule(record.registration.manifest.id,false,record);
-        this.lastSequence=seq;
-        this.nextReconciliation=now+(this.options.reconciliationMs??30_000);
-      }else{
-        // One indexed tail read on idle ticks, irrespective of registry size.
-        // A retention gap is repaired by an immediate full snapshot.
-        const events=this.store.pluginEventsAfter(this.lastSequence);
-        if(events.length&&Number(events[0].seq)>this.lastSequence+1){this.nextReconciliation=0;return;}
-        for(const row of events){
-          if(row.event==='release_imported'){
-            const observed=this.observations.get(String(row.plugin_id));
-            if(observed&&observed.requiresProof===false){observed.requiresProof=undefined;observed.due=0;}
-          }
-          if(row.event==='unregistered'||row.event==='registered'||row.event==='intent_changed'||row.event==='release_imported')
-            this.pending.add(String(row.plugin_id));
-          this.lastSequence=Number(row.seq);
-        }
-        for(const [id,observed] of this.observations)if(observed.due<=now&&!this.jobs.has(id))this.pending.add(id);
-      }
-      this.drain();
-    } catch {
-      // A failed read cannot grant traffic. Retry from a complete snapshot.
-      this.nextReconciliation=0;
-    }
-  }
-
-  private forget(id:string){this.observations.delete(id);this.pending.delete(id);}
-  reconcileIntent(id:string){this.schedule(id,true);}
-
-  private drain(){
-    for(const id of this.pending){
-      if(this.jobs.size>=this.maxJobs||this.shutdown?.signal.aborted)return;
-      if(this.jobs.has(id))continue;
-      this.pending.delete(id);
-      try{this.schedule(id);}
-      catch(error){
-        if(error instanceof Fault&&error.status===404)this.forget(id);
-        else {this.nextReconciliation=0;return;}
-      }
-    }
-  }
+  reconcileIntent(id:string){this.scheduler.schedule(id,true);}
 
   refreshLicense(){
     for(const record of this.store.listPluginRuntimes())if(record.registration.desiredState==='enabled')
-      this.schedule(record.registration.manifest.id,true,record);
+      this.scheduler.schedule(record.registration.manifest.id,true,record);
   }
 
   async runnerStatus(){
@@ -240,44 +128,6 @@ export class PluginRuntimeController {
   private needsStopCheck(record: RuntimeRecord) {
     return record.registration.manifest.runtime.kind === 'container' &&
       (Boolean(record.containerDaemon) || Boolean(this.executor)||(record.hasManaged??this.config.hasManaged(record.owner)));
-  }
-
-  private schedule(id: string, force = false, snapshot?:RuntimeRecord) {
-    if (!this.shutdown || this.shutdown.signal.aborted) return;
-    const record = snapshot??this.store.getPluginRuntime(id);
-    const previous = this.observations.get(id);
-    let observation = previous && same(previous, record) ? previous : undefined;
-    if (!observation) {
-      observation = {
-        owner: record.owner,
-        revision: record.revision,
-        state: record.registration.desiredState === 'enabled' ? 'starting' : this.needsStopCheck(record) ? 'stopping' : 'stopped',
-        failures: 0,
-        due: 0,
-      };
-      this.observations.set(id, observation);
-      if(observation.state==='stopped')this.store.notePluginObservation(id,record.owner,record.revision,'stopped',0);
-    }
-    if (force) {
-      observation.failures = 0;
-      observation.exhausted = false;
-      observation.due = 0;
-    }
-    if (record.registration.desiredState === 'disabled' &&
-        (!this.needsStopCheck(record) || observation.state === 'stopped')) {
-      observation.due=Infinity;this.pending.delete(id);return;
-    }
-    if (observation.due>Date.now())return;
-    if (this.jobs.has(id)||this.jobs.size>=this.maxJobs){this.pending.add(id);return;}
-    this.pending.delete(id);
-    const signal = this.shutdown.signal;
-    const job = this.reconcile(id, record, observation, signal).finally(() => {
-      this.jobs.delete(id);
-      if (signal.aborted) return;
-      if(this.observations.get(id)!==observation)this.pending.add(id);
-      this.drain();
-    });
-    this.jobs.set(id, job);
   }
 
   private async reconcile(id: string, record: RuntimeRecord, observed: Observation, signal: AbortSignal) {
@@ -341,7 +191,7 @@ export class PluginRuntimeController {
         state: 'ready', target, checked: Date.now(), failures: 0, exhausted:false, due: Date.now() + this.pollMs, error: undefined,
       });
     } catch (error) {
-      if (signal.aborted || this.observations.get(id) !== observed) return;
+      if (signal.aborted || this.scheduler.observations.get(id) !== observed) return;
       const delay = this.retryDelaysMs[observed.failures++];
       // A bounded immediate retry budget is not a permanent suspension.
       // Continue slow recovery probes; synchronous upgrade waits still fail fast.
@@ -361,7 +211,7 @@ export class PluginRuntimeController {
   private view(record: RuntimeRecord): PluginRegistration {
     const {registration} = record;
     if (!this.shutdown || this.shutdown.signal.aborted) return registration;
-    const observed = this.observations.get(registration.manifest.id);
+    const observed = this.scheduler.observations.get(registration.manifest.id);
     if (!observed || !same(observed, record)) {
       return {...registration, observedState: registration.desiredState === 'enabled' ? 'starting'
         : this.needsStopCheck(record) ? 'stopping' : 'stopped'};
@@ -384,13 +234,13 @@ export class PluginRuntimeController {
   /** Live, generation-bound protocol evidence. A stored status, completed
    * operation or old health check never authorizes a candidate or rollback. */
   hasReadiness(record:RuntimeRecord){
-    const observed=this.observations.get(record.registration.manifest.id);
+    const observed=this.scheduler.observations.get(record.registration.manifest.id);
     return Boolean(this.shutdown&&!this.shutdown.signal.aborted&&observed?.proof&&same(observed,record)&&
       record.registration.desiredState==='enabled'&&observed.state==='ready'&&this.isFresh(observed));
   }
 
   readiness(id:string){
-    const record=this.store.getPluginRuntime(id),observed=this.observations.get(id);
+    const record=this.store.getPluginRuntime(id),observed=this.scheduler.observations.get(id);
     if(!observed?.proof||!this.hasReadiness(record))throw new Fault(503,'插件缺少当前运行代际的就绪验证');
     this.assertRunnable(id,record.registration.manifest);
     return observed.proof;
@@ -463,7 +313,7 @@ export class PluginRuntimeController {
     const record = this.store.getPluginRuntime(id);
     if(expected&&!same(expected,record))throw new Fault(503,'插件运行状态已变更');
     this.assertRunnable(id,record.registration.manifest);
-    const observed = this.observations.get(id);
+    const observed = this.scheduler.observations.get(id);
     if (!this.shutdown || this.shutdown.signal.aborted || record.registration.desiredState !== 'enabled' ||
         !observed || !same(observed, record) || observed.state !== 'ready' || !this.isFresh(observed) || !observed.target) {
       throw new Fault(503, '插件未就绪');
@@ -476,26 +326,26 @@ export class PluginRuntimeController {
     if(state==='enabled')this.assertRunnable(id);
     if(operationId===undefined)this.store.setPluginDesiredState(id,state,expected);
     else UpgradeOperation.setIntent(this.store,id,state,operationId);
-    this.schedule(id, true);
+    this.scheduler.schedule(id, true);
     return this.get(id);
   }
 
   updateConfig(id: string, body: unknown,expected?:PluginPrecondition) {
     this.store.assertNoPluginUpgrade(id);
     const result = this.config.update(id, body,expected);
-    this.schedule(id);
+    this.scheduler.schedule(id);
     return result;
   }
 
   async recover(id: string) {
-    this.schedule(id, true);
+    this.scheduler.schedule(id, true);
     const record = this.store.getPluginRuntime(id);
     const deadline=Date.now()+60_000;
     while(same(record,this.store.getPluginRuntime(id))){
-      const job=this.jobs.get(id);
+      const job=this.scheduler.job(id);
       if(job){await job;continue;}
-      if(this.jobs.size<this.maxJobs||Date.now()>=deadline||!this.shutdown||this.shutdown.signal.aborted)break;
-      await sleep(25);this.schedule(id);
+      if(!this.scheduler.saturated||Date.now()>=deadline||!this.shutdown||this.shutdown.signal.aborted)break;
+      await sleep(25);this.scheduler.schedule(id);
     }
     return this.get(id);
   }
@@ -504,15 +354,15 @@ export class PluginRuntimeController {
     if(!this.shutdown||this.shutdown.signal.aborted)throw new Fault(503,'插件运行控制器未启动');
     const record=this.store.getPluginRuntime(id),signal=this.shutdown.signal,deadline=Date.now()+timeoutMs;
     // Observe the existing retry schedule; do not reset the failure budget.
-    this.schedule(id);
+    this.scheduler.schedule(id);
     while(true){
       if(signal.aborted||!same(record,this.store.getPluginRuntime(id)))throw new Fault(409,'插件运行期望已变更');
       const result=this.get(id);
       if(result.observedState===wanted)return result;
-      const observation=this.observations.get(id);
+      const observation=this.scheduler.observations.get(id);
       if(Date.now()>=deadline||observation?.exhausted)throw new Fault(503,result.lastError??'插件未达到期望状态');
       try{await sleep(100,undefined,{signal});}catch{throw new Fault(409,'插件运行控制器已停止');}
-      this.schedule(id);
+      this.scheduler.schedule(id);
     }
   }
 
@@ -544,7 +394,7 @@ export class PluginRuntimeController {
     this.assertRunnable(id);
     if (!this.shutdown || this.shutdown.signal.aborted) throw new Fault(503, '插件运行控制器未启动');
     this.store.restartPlugin(id,expected);
-    this.schedule(id,true);
+    this.scheduler.schedule(id,true);
     return this.waitForState(id,'ready',45_000);
   }
 
@@ -556,6 +406,6 @@ export class PluginRuntimeController {
       throw new Fault(409, '请等待插件容器确认停止');
     }
     this.store.unregisterPlugin(id, record.owner, record.revision,expected);
-    this.forget(id);
+    this.scheduler.forget(id);
   }
 }
