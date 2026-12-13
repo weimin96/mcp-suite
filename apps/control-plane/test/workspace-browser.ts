@@ -28,7 +28,7 @@ test('workspace editor: member changes, explicit approval, no implicit execution
     await browser('wait','--fn','document.querySelector("[aria-label=项目说明]")?.value==="测试片区"');
     assert.equal(await browser('get','count','.workspace-member'),'4');
     await browser('find','role','button','click','--name','批准此步骤','--exact');
-    await browser('wait','[role=dialog]');
+    await browser('wait','--fn',`(()=>{const b=[...document.querySelectorAll('[role=dialog] button')].find(e=>e.textContent==='取消');if(!b)return false;const r=b.getBoundingClientRect();return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()`);
     await browser('find','role','button','click','--name','取消','--exact');
     await browser('wait','--fn','!document.querySelector("[role=dialog]")');
     assert.match(await browser('get','text','#workspace'),/等待审批/);
