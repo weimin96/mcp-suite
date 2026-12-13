@@ -88,3 +88,14 @@
   .plugin-detail-body select,.plugin-detail-body input,.plugin-detail-body button{max-width:100%}
   .plugin-trace time{display:block}
 }
+.plugin-list .registry-identity{flex:1;min-width:0}
+.plugin-list .registry-identity button{display:block;width:100%}
+.plugin-list .registry-identity small{display:block;padding:0 .8rem;color:#53677b}
+.plugin-list li.registry-window,.registry-window{display:block;width:100%;min-width:0;margin-bottom:.45rem}
+.registry-pages{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.35rem;max-width:40rem}
+#plugins .registry-pages button{flex:none;border:1px solid #acbac8;background:white;padding:.28rem .48rem;margin:0;font-size:.88rem}
+#plugins .registry-pages button:not(:disabled):hover{background:#ecf2f6}
+.registry-review{padding-top:.5rem;color:#34546b;font-size:.92rem}
+.registry-review summary{cursor:pointer}
+.registry-review button{overflow-wrap:anywhere;max-width:100%;font-size:.88rem}
+#plugins [data-part=grants]:has(.registry-window) label{display:block;overflow-wrap:anywhere;min-width:0;padding:.2rem .1rem}

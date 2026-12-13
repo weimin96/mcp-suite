@@ -1,4 +1,5 @@
 import {mountAppPreview} from './plugin-apps.js';
+import {renderRegistry,observedLabel} from './admin/registry-list.js';
 import {sameRegistration} from './admin/api.js';
 import {pluginSession} from './admin/state.js';
 import {element,text,button,status,message,run,nameOf} from './admin/ui.js';
@@ -10,10 +11,6 @@ import {loadConfig} from './admin/configuration.js';
 import {loadResources,loadRetained} from './admin/resources.js';
 import {renderMonitor,renderRuntimeHistory,renderTraces} from './admin/monitoring.js';
 import {renderReleases} from './admin/releases.js';
-
-const observedLabels={
-  not_managed:'未托管', ready:'运行中', starting:'启动中', stopping:'停用中', stopped:'已停止', error:'错误',
-};
 
 export function safeApplicationUrl(value,adminOrigin){
   if(typeof value!=='string'||!/^https?:\/\/[^/@?#]+(?:\/|$)/i.test(value)
@@ -45,26 +42,6 @@ function copyAddress(state,path,label){
   row.append(text('span',label),element('div',{className:'row'}),output);
   row.children[1].append(input,copy);
   return row;
-}
-
-function renderList(state){
-  const {list}=state.parts;
-  list.replaceChildren(...state.records.map(record=>{
-    const {manifest}=record;
-    const item=element('li');
-    const select=button(nameOf(manifest),()=>{
-      if(!state.active()||state.detail?.id===manifest.id||!state.canLeave())return;
-      const selected=state.records.find(entry=>entry.manifest.id===manifest.id);
-      if(!selected)return;
-      showDetail(state,selected);
-      for(const entry of list.querySelectorAll('button'))entry.setAttribute('aria-pressed',String(entry===select));
-      if(matchMedia('(max-width: 650px)').matches)state.detail.heading.focus();
-    });
-    select.setAttribute('aria-pressed',String(state.detail?.id===manifest.id));
-    select.setAttribute('aria-controls','plugin-details');
-    item.append(select,text('small',observedLabels[record.observedState]??record.observedState??'未知'));
-    return item;
-  }));
 }
 
 async function refreshPlugins(state,{selectId,force,notice}={}){
@@ -102,13 +79,14 @@ async function refreshPlugins(state,{selectId,force,notice}={}){
         state.parts.detail.replaceChildren();
       }
     }
-    renderList(state);
+    renderRegistry(state,showDetail);
     renderGrants(state);
     message(output,records.length?'':'暂无插件');
     if(notice&&selected===previous&&state.detail)message(state.detail.output,notice);
   }catch(error){
     if(!read.active())return;
     message(output,(state.records.length?'刷新失败：':'插件列表加载失败：')+error.message);
+    output.append(button('重试',()=>void state.refresh()));
     if(force&&force===state.detail)state.conflict(force);
   }finally{read.finish();}
 }
@@ -191,7 +169,7 @@ function renderDetails(state,detail,record){
   detail.heading.textContent=nameOf(manifest);
   detail.manifest.textContent=JSON.stringify(manifest,null,2);
   const meta=text('p',manifest.id+' · '+manifest.version+' · '+(manifest.runtime.engine?manifest.runtime.engine.toUpperCase()+' · ':'')+manifest.capabilities.map(value=>value==='app'?'应用':'MCP').join(' / '));
-  const runtime=text('p','期望状态：'+(enabled?'启用':'停用')+'　运行状态：'+(observedLabels[observedState]??observedState??'未知'));
+  const runtime=text('p','期望状态：'+(enabled?'启用':'停用')+'　运行状态：'+observedLabel(observedState));
   detail.info.replaceChildren(meta,runtime);
   if(manifest.runtime.kind==='container')detail.info.append(text('p','网络：'+(manifest.permissions?.network==='private'?'私有隔离':'允许出站')+' · 根文件系统只读'));
   if(checkedAt){

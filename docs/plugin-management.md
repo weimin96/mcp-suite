@@ -21,6 +21,24 @@
 
 缺少条件返回 428，格式错误、通配符、多值、弱校验值返回 400。已修改或已重新登记返回 412，请重新加载并比对变更；升级锁或不满足操作状态时返回 409。条件在 SQLite 写事务内检查，不能只在请求入口比较。
 
+## 访问密钥：按所选登记原子授权
+
+管理页通过 `POST /api/admin/plugin-keys` 创建访问密钥。提交已选插件的**原始登记快照**，而不是保存前重新查询的最新版本：
+
+```js
+const grants = selected.map(record => ({
+  id: record.manifest.id,
+  etag: pluginManagementTag(record)
+}));
+const body = {name: '内部平台', grants}; // 可传已有 spaceId；不传则创建空间
+```
+
+一次选择 1–32 个不同插件。所有版本校验和签发同属一个 SQLite 写事务。任意登记不存在、被替换或版本已变更时返回 412，不生成 Key、不新建空间、不授予其余插件。管理页保留密钥名称并清空选择，需人工复核后再点创建。无效标签、混用 ID 与对象、重复目标均返回 400。非交互脚本若明确要对**当前**登记授权，仍可传纯 ID 数组，例如 `grants: ['fixture.first']`；不能用它自动重试过期表单。两种请求成功时的 `record.grants` 都是 ID 数组。
+
+管理页的插件列表与授权候选共用同一批登记快照。超过 25 项时各自按名称或 ID 筛选、分 25 项渲染，授权选择跨页保留，提交前可展开“已选”核对并移除。页面刷新失败时保留筛选与草稿，可点击重试。这里限制的是 DOM 数量，不会把不在当前页的插件误判为已注销。API 客户端若不需要完整登记关系，可用 `GET /api/admin/plugins?limit=50&offset=0` 进行数据库分页。
+
+本地验收：`npm run build:control-plane && npm run build:plugin-sdk && node scripts/smoke-plugin-grants.mjs`，需已安装 agent-browser，仅使用临时 SQLite 和回环端口。
+
 ## 托管容器：授权、实例身份和租约分开
 
 1. 源插件在 `permissions.calls` 声明目标 ID。平台使用 32 字节的 `MCP_CONTROL_PLUGIN_MASTER_KEY` 派生独立用途的签名密钥；插件不会收到主密钥。

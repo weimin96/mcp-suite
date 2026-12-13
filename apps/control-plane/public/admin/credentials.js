@@ -1,24 +1,37 @@
 import {element,text,button,status,message,run,nameOf} from './ui.js';
+import {registryWindow} from './registry-list.js';
 import {managementTag} from './api.js';
 
 export function renderGrants(state){
   const {grants}=state.parts;
-  const selected=new Map([...grants.querySelectorAll('input:checked')].map(input=>[input.value,input.dataset.etag]));
+  const selected=state.keySelection;
   const eligible=state.records;
   const versions=new Map(eligible.map(record=>[record.manifest.id,managementTag(record)]));
   if([...selected].some(([id,tag])=>versions.get(id)!==tag)){
     selected.clear();
     message(state.parts['key-form-status'],'已选插件发生变更，请重新选择后提交');
   }
-  grants.replaceChildren(...eligible.map(({manifest})=>{
+  state.grantWindow??=registryWindow(grants,'搜索可授权插件',record=>{
+    const {manifest}=record,id=manifest.id,tag=managementTag(record);
     const label=text('label',nameOf(manifest));
-    const checkbox=element('input',{type:'checkbox',value:manifest.id,checked:selected.has(manifest.id)});
-    checkbox.dataset.etag=versions.get(manifest.id);
+    const checkbox=element('input',{type:'checkbox',value:id,checked:selected.has(id)});
+    checkbox.onchange=()=>{
+      if(checkbox.checked&&selected.size>=32){
+        checkbox.checked=false;
+        message(state.parts['key-form-status'],'每把密钥最多授权 32 个插件');
+        return;
+      }
+      if(checkbox.checked)selected.set(id,tag);
+      else selected.delete(id);
+      state.grantWindow.selectionChanged();
+      message(state.parts['key-form-status'],'');
+    };
     label.prepend(checkbox);
+    if(manifest.name&&manifest.name!==id)label.append(text('small',' · '+id));
     return label;
-  }));
-  if(!eligible.length)grants.append(text('p','暂无可授权的插件'));
-  state.parts['key-form'].querySelector('button').disabled=!eligible.length||state.creatingKey||!state.parts.issued.hidden;
+  },{selection:selected,empty:'暂无可授权的插件'});
+  state.grantWindow.update(eligible);
+  state.parts['key-form'].querySelector(':scope > button').disabled=!eligible.length||state.creatingKey||!state.parts.issued.hidden;
 }
 
 export function renderCallGrants(state,detail){
@@ -157,7 +170,7 @@ function revealKey(state,key){
     issued.replaceChildren();
     issued.hidden=true;
     renderGrants(state);
-    form.querySelector('button').focus();
+    form.querySelector(':scope > button').focus();
   }));
   issued.hidden=false;
   input.focus();
@@ -166,13 +179,14 @@ function revealKey(state,key){
 
 export function connectKeys(state){
   const {parts}=state;
+  state.keySelection=new Map();
   parts['keys-refresh'].onclick=()=>void refreshKeys(state,0);
   parts['key-form'].onsubmit=event=>{
     event.preventDefault();
     if(state.creatingKey||!parts.issued.hidden)return;
     const save=event.submitter??parts['key-form'].querySelector(':scope > button');
     void run(state,save,parts['key-form-status'],async()=>{
-      const grants=[...parts.grants.querySelectorAll('input:checked')].map(input=>({id:input.value,etag:input.dataset.etag}));
+      const grants=[...state.keySelection].map(([id,etag])=>({id,etag}));
       if(!grants.length)throw new Error('请至少选择一个插件');
       if(grants.length>32)throw new Error('每把密钥最多授权 32 个插件');
       const keyName=parts['key-name'];
@@ -186,11 +200,11 @@ export function connectKeys(state){
         if(typeof key!=='string'||!key)throw new Error('接口未返回密钥明文');
         revealKey(state,key);
         keyName.value='';
-        for(const input of parts.grants.querySelectorAll('input:checked'))input.checked=false;
+        state.keySelection.clear();
         await refreshKeys(state);
       }catch(error){
         if(error.status===412&&state.active()){
-          for(const input of parts.grants.querySelectorAll('input:checked'))input.checked=false;
+          state.keySelection.clear();
           await state.refresh();
           throw Error('插件已变更，未创建密钥。请重新选择后再提交');
         }

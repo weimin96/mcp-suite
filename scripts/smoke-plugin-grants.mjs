@@ -41,8 +41,96 @@ const api=async(path,method='GET',body,record)=>{
   assert.ok(reply.ok,method+' '+path+' '+reply.status);
   return reply.status===204?null:reply.json();
 };
-const register=id=>api('plugins','POST',{schemaVersion:1,id,version:'1.0.0',name:id,capabilities:['mcp'],
+const register=(id,name=id)=>api('plugins','POST',{schemaVersion:1,id,version:'1.0.0',name,capabilities:['mcp'],
   runtime:{kind:'remote',url:'http://127.0.0.1:8147/mcp'}});
+async function dismissIssued(){
+  await wait(el('[data-part=keys] article')+' && !'+el('[data-part=key-name]')+'.disabled');
+  await browser('find','role','button','click','--name','已保存，隐藏','--exact');
+  await wait(el(issued)+'.hidden && !'+el(save)+'.disabled');
+}
+async function exerciseLargeRegistry(){
+  const listing='.plugin-list',grants='[data-part=grants]',registrySearch=listing+' input[type=search]',grantSearch=grants+' input[type=search]';
+  const refresh='[data-part=refresh]',status='[data-part=status]';
+  const count=async(selector,n)=>assert.equal(await browser('get','count',selector),String(n));
+  await dismissIssued();
+  for(let i=0;i<499;i++)await register('fixture.p'+String(i).padStart(3,'0'),i===498?'末页面板':undefined);
+  await browser('click',refresh);
+  await browser('wait',registrySearch);
+  await browser('wait',grantSearch);
+  assert.match(await browser('get','text',listing+' .registry-pages'),/500 项.*20 页/);
+  await count(listing+' [aria-controls=plugin-details]',25);
+  await count(grants+' input[type=checkbox]',25);
+  await browser('fill',registrySearch,'末页');
+  await count(listing+' [aria-controls=plugin-details]',1);
+  await browser('click',listing+' [aria-controls=plugin-details]');
+  await wait(el('#plugin-details > h3')+'?.textContent==="末页面板"');
+  assert.equal(await browser('get','value',grantSearch),'');
+  await browser('fill','[data-part=key-name]','cross-page draft');
+  const first='fixture.p000',second='fixture.p024',last='fixture.p498';
+  await browser('check',checked(first));
+  await browser('click',grants+' .registry-pages button:last-child');
+  await browser('check',checked(second));
+  await browser('fill',grantSearch,last.toUpperCase());
+  await browser('press','Enter');
+  await browser('check',checked(last));
+  assert.equal((await api('plugin-keys')).length,1,'search or navigation created a key');
+  assert.match(await browser('get','text',grants+' summary'),/已选 3/);
+  // Perform a filter change in the same event-loop turn as a real refresh,
+  // before the new network snapshot can settle.
+  const newFilter='fixture.p000';
+  const started=await browser('eval','(()=>{'+el(refresh)+'.click();const q='+el(grantSearch)+';q.focus();q.value="'+newFilter+'";q.dispatchEvent(new Event("input"));return '+el(status)+'.textContent.includes("正在加载");})()');
+  assert.equal(started,'true');
+  await wait(el(status)+'.textContent===""');
+  assert.equal(await browser('get','value',grantSearch),newFilter);
+  assert.equal(await browser('eval','document.activeElement==='+el(grantSearch)),'true');
+  assert.equal(await browser('is','checked',checked(first)),'true');
+  await count(grants+' input[type=checkbox]',1);
+
+  const endpoint=origin+'/api/admin/plugins';
+  await browser('network','route',endpoint,'--abort');
+  try{
+    await browser('click',refresh);
+    await browser('wait',status+' button');
+    assert.match(await browser('get','text',status),/刷新失败/);
+    assert.equal(await browser('is','checked',checked(first)),'true');
+  }finally{await browser('network','unroute',endpoint);}
+  await browser('click',status+' button');
+  await wait(el(status)+'.textContent===""');
+  assert.equal(await browser('get','value',registrySearch),'末页');
+  assert.equal(await browser('get','value',grantSearch),newFilter);
+  await browser('click',grants+' summary');
+  await count(grants+' .registry-review button',3);
+  await browser('click',grants+' .registry-review button:nth-child(2)');
+  await count(grants+' .registry-review button',2);
+  await browser('fill',grantSearch,second);
+  assert.equal(await browser('is','checked',checked(second)),'false');
+  await browser('fill',grantSearch,last);
+  assert.equal(await browser('is','checked',checked(last)),'true');
+  for(const width of [390,760,1260]){
+    await browser('set','viewport',String(width),'850');
+    assert.equal(await browser('eval','document.documentElement.scrollWidth<=innerWidth+1'),'true');
+  }
+  await browser('click',save);
+  await wait('!'+el(issued)+'.hidden');
+  const results=await api('plugin-keys');
+  assert.equal(results.length,2);
+  assert.deepEqual(results.find(row=>row.name==='cross-page draft')?.grants,[first,last]);
+  // A replacement hidden by a different filter invalidates the entire draft.
+  await dismissIssued();
+  await browser('check',checked(last));
+  await browser('fill',grantSearch,second);
+  await browser('check',checked(second));
+  const replaced='plugins/'+last;
+  await api(replaced,'DELETE',undefined,await api(replaced));
+  await register(last,'替换后的面板');
+  await browser('click',refresh);
+  await wait(el(output)+'.textContent.includes("重新选择")');
+  assert.equal(await browser('is','checked',checked(second)),'false');
+  await count(grants+' .registry-review button',0);
+  assert.equal((await api('plugin-keys')).length,2);
+  console.log('PASS 500 registrations: bounded rendering, current filters, failed refresh and retry, cross-page review, exact grants');
+}
+
 try{
   let log='';
   server.stdout.on('data',chunk=>log+=chunk);
@@ -79,6 +167,7 @@ try{
   assert.deepEqual((await api('plugin-keys')).map(r=>r.grants),[[id]]);
   assert.equal((await api('spaces')).length,1);
   console.log('PASS stale grant rejected before key or space creation, explicit reselection and save');
+  await exerciseLargeRegistry();
 }finally{
   await browser('close').catch(()=>{});
   if(server.exitCode===null&&server.signalCode===null){
