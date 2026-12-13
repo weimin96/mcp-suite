@@ -2,10 +2,10 @@ import {join} from 'node:path';
 import type {PluginRuntimeRecord as Registration} from './plugins.js';
 import {Fault} from './model.js';
 import {pluginDataBackup,type BackupRegistry} from './plugin-data-backup.js';
-import type {PluginDockerDriver} from './plugin-docker.js';
+import {dockerFlags,localDocker,type PluginDockerDriver} from './plugin-docker.js';
 import type {EgressPolicy} from './plugin-egress.js';
 import type {ManagedResource} from './plugin-managed-resources.js';
-import {runnerFence, type DockerBackend, type PluginRunnerClient} from './plugin-runner-client.js';
+import {runnerFence, type DockerBackend,PluginRunnerClient} from './plugin-runner-client.js';
 
 type Fence = () => void;
 type ResourceKind = ManagedResource['kind'];
@@ -24,6 +24,22 @@ export interface RuntimeExecutor {
   volumeUsage(owner:string): ReturnType<PluginDockerDriver['volumeUsage']>;
   importOffline?: PluginRunnerClient['importOffline'];
   close(): void;
+}
+
+// Transport selection and its deployment flags stay outside the controller,
+// which only sees the runtime executor contract after composition.
+export function runtimeBackend(env:NodeJS.ProcessEnv):DockerBackend|undefined{
+  const enabled=env.MCP_CONTROL_PLUGIN_DOCKER_ENABLED;
+  if(enabled!==undefined&&enabled!=='0'&&enabled!=='1')throw Error('MCP_CONTROL_PLUGIN_DOCKER_ENABLED 须为 0 或 1');
+  const flags=dockerFlags(env);
+  if(flags.managed&&enabled!=='1')throw Error('托管资源需要启用 Docker');
+  const runnerSocket=env.MCP_CONTROL_RUNNER_SOCKET||undefined;
+  const desktop=env.MCP_CONTROL_DOCKER_DESKTOP;
+  if(desktop!==undefined&&desktop!=='0'&&desktop!=='1')throw Error('MCP_CONTROL_DOCKER_DESKTOP 须为 0 或 1');
+  if(desktop==='1'&&(!runnerSocket||enabled!=='1'))throw Error('MCP_CONTROL_DOCKER_DESKTOP 需要启用容器管理和独立 Runner');
+  if(runnerSocket&&enabled!=='1')throw Error('独立 Runner 需要启用容器管理');
+  if(enabled!=='1')return;
+  return runnerSocket?new PluginRunnerClient(runnerSocket,flags.managed):localDocker(env,flags);
 }
 
 export function runtimeExecutor(backend:DockerBackend | undefined, store:BackupRegistry,

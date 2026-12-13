@@ -7,7 +7,7 @@ import {once} from 'node:events';
 import {createConnection} from 'node:net';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
 import {readEgressPolicy} from './plugin-egress.js';
-import {PluginDockerDriver} from './plugin-docker.js';
+import {localDocker} from './plugin-docker.js';
 import {PluginTrustPolicy} from './plugin-trust.js';
 import {RunnerRegistry} from './plugin-runner-registry.js';
 import {Fault} from './model.js';
@@ -44,6 +44,9 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
   const socket=env.MCP_CONTROL_RUNNER_SOCKET;
   if(!socket||!isAbsolute(socket)||Buffer.byteLength(socket)>100||/[\x00-\x1f]/.test(socket))throw Error('Runner socket 路径无效');
   const egressPolicy=readEgressPolicy(env.MCP_CONTROL_PRIVATE_EGRESS);
+  // Validate driver configuration before taking the process lease. Invalid
+  // options must not keep a subsequent corrected startup locked out.
+  const driver=localDocker(env);
   const root=dirname(socket);
   mkdirSync(root,{recursive:true,mode:0o700});
   const stat=lstatSync(root);
@@ -51,11 +54,16 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
   // A process-scoped exclusive SQLite lock prevents two runners replacing
   // the same socket after a crash. It is independent of the registry lock.
   const lock=new DatabaseSync(socket+'.lock');
-  chmodSync(socket+'.lock',0o600);
-  try{lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');}catch(e){lock.close();throw Error('Runner 已在运行');}
+  try{
+    chmodSync(socket+'.lock',0o600);
+    lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
+  }catch(error){
+    lock.close();
+    if((error as {errcode?:number}).errcode===5)throw Error('Runner 已在运行');
+    throw error;
+  }
   let listening=false;
   let store:RunnerRegistry|undefined;
-  const driver=new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST??'unix:///var/run/docker.sock',undefined,env.MCP_CONTROL_MANAGED_RESOURCES==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined,env.MCP_CONTROL_PLUGIN_OFFLINE==='1');
   const registry=()=>{
     if(!env.MCP_CONTROL_SQLITE_PATH||env.MCP_CONTROL_DATABASE_URL)throw new Fault(503,'未配置 Runner 只读登记文件');
     return store??=new RunnerRegistry(env.MCP_CONTROL_SQLITE_PATH);
@@ -169,14 +177,19 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       }
     })();jobs.add(task);void task.finally(()=>jobs.delete(task));
   });
-  const close=async()=>{
-    shutdown.abort();server.closeAllConnections();
-    if(listening)await new Promise<void>(resolve=>server.close(()=>resolve()));
-    await Promise.allSettled([...jobs]);
-    store?.close();driver.close();
-    if(listening&&existsSync(socket))unlinkSync(socket);
-    lock.close();
-  };
+  let closing:Promise<void>|undefined;
+  const close=()=>closing??=(async()=>{
+    try{
+      shutdown.abort();
+      // Stop accepting requests before closing active connections. net.Server
+      // removes its Unix endpoint on close; do not unlink a replacement file.
+      const stopped=listening?new Promise<void>(resolve=>server.close(()=>resolve())):undefined;
+      server.closeAllConnections();
+      await stopped;
+      await Promise.allSettled([...jobs]);
+      try{store?.close();}finally{driver.close();}
+    }finally{lock.close();}
+  })();
   try{
     if(existsSync(socket)){
       if(!lstatSync(socket).isSocket())throw Error('Runner 路径不是 socket');

@@ -1,6 +1,6 @@
 import {isAbsolute} from 'node:path';
 import {mkdirSync,lstatSync} from 'node:fs';
-import {runtimeExecutor,type RuntimeExecutor} from './plugin-runtime-executor.js';
+import {runtimeBackend,runtimeExecutor,type RuntimeExecutor} from './plugin-runtime-executor.js';
 import {verifyPluginReadiness,type ReadinessProof} from './plugin-upgrade-readiness.js';
 import {UpgradeOperation} from './plugin-upgrade-operation.js';
 import {isLegacyPlugin} from './compat/legacy-products.js';
@@ -16,9 +16,7 @@ import type {PluginTrustPolicy} from './plugin-trust.js';
 import {ContainerReconciler} from './plugin-container-reconciler.js';
 import {PluginResourcePool,resourcePoolKinds} from './plugin-resource-pool.js';
 import type {ResourceKind} from './plugin-resource-address.js';
-import {PluginDockerDriver} from './plugin-docker.js';
 import {readEgressPolicy,type EgressPolicy} from './plugin-egress.js';
-import {PluginRunnerClient,type DockerBackend} from './plugin-runner-client.js';
 
 export type PluginTarget = {mcpUrl?: string; appUrl?: string; upstreamToken?: string};
 export type PluginRuntimeOptions = {
@@ -27,7 +25,7 @@ export type PluginRuntimeOptions = {
   egressPolicy?:EgressPolicy;
   upgradeBackupDir?:string;
   backupEnv?:NodeJS.ProcessEnv;
-  docker?: DockerBackend;
+  docker?: ReturnType<typeof runtimeBackend>;
   executor?: RuntimeExecutor;
   pollMs?: number;
   reconciliationMs?: number;
@@ -42,29 +40,14 @@ export type PluginRuntimeOptions = {
 };
 
 export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptions {
-  const enabled = env.MCP_CONTROL_PLUGIN_DOCKER_ENABLED;
-  if (enabled !== undefined && enabled !== '0' && enabled !== '1') {
-    throw new Error('MCP_CONTROL_PLUGIN_DOCKER_ENABLED 须为 0 或 1');
-  }
-  const offline=env.MCP_CONTROL_PLUGIN_OFFLINE;
-  if(offline!==undefined&&offline!=='0'&&offline!=='1')throw new Error('MCP_CONTROL_PLUGIN_OFFLINE 须为 0 或 1');
-  const managed=env.MCP_CONTROL_MANAGED_RESOURCES;
-  if(managed!==undefined&&managed!=='0'&&managed!=='1')throw new Error('MCP_CONTROL_MANAGED_RESOURCES 须为 0 或 1');
-  if(managed==='1'&&enabled!=='1')throw new Error('托管资源需要启用 Docker');
+  const docker=runtimeBackend(env);
   const upgradeBackupDir=env.MCP_CONTROL_UPGRADE_BACKUP_DIR||undefined;
   if(upgradeBackupDir&&!isAbsolute(upgradeBackupDir))throw Error('升级备份目录须为绝对路径');
-  const runnerSocket=env.MCP_CONTROL_RUNNER_SOCKET||undefined;
-  const desktop=env.MCP_CONTROL_DOCKER_DESKTOP;
-  if(desktop!==undefined&&desktop!=='0'&&desktop!=='1')throw Error('MCP_CONTROL_DOCKER_DESKTOP 须为 0 或 1');
-  if(desktop==='1'&&(!runnerSocket||enabled!=='1'))throw Error('MCP_CONTROL_DOCKER_DESKTOP 需要启用容器管理和独立 Runner');
-  if(runnerSocket&&enabled!=='1')throw Error('独立 Runner 需要启用容器管理');
   return {
     upgradeBackupDir,backupEnv:env,egressPolicy:readEgressPolicy(env.MCP_CONTROL_PRIVATE_EGRESS),
     masterKey: pluginMasterKey(env),
     poolKinds: resourcePoolKinds(env.MCP_CONTROL_RESOURCE_POOL_KINDS),
-    docker: enabled === '1'
-      ? runnerSocket?new PluginRunnerClient(runnerSocket,managed==='1'):new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST ?? 'unix:///var/run/docker.sock',undefined,managed==='1'?{postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine'}:undefined,offline==='1')
-      : undefined,
+    docker,
   };
 }
 

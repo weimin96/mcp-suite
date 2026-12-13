@@ -183,3 +183,15 @@ function transactionBoundaries(store:Store,runner:RunnerRegistry,reader:import('
   // @ts-expect-error checkpointing cannot run arbitrary registration queries
   reader.pluginAccessRead;
 }
+
+test('a failed Runner configuration cannot leave a SQLite lease blocking the next launch',async t=>{
+  const {startPluginRunner}=await import('../src/plugin-runner.js');
+  const dir=mkdtempSync('/tmp/mcp-runner-lock-');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const env={MCP_CONTROL_RUNNER_SOCKET:join(dir,'runner.sock'),MCP_CONTROL_PLUGIN_DOCKER_HOST:'invalid'};
+  await assert.rejects(startPluginRunner(env),/DOCKER_HOST/);
+  await assert.rejects(startPluginRunner(env),/DOCKER_HOST/);
+  for(const key of ['MCP_CONTROL_MANAGED_RESOURCES','MCP_CONTROL_PLUGIN_OFFLINE']){
+    await assert.rejects(startPluginRunner({MCP_CONTROL_RUNNER_SOCKET:env.MCP_CONTROL_RUNNER_SOCKET,[key]:'yes'}),new RegExp(key));
+  }
+});

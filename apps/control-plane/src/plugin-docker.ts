@@ -39,6 +39,23 @@ export const runDocker: DockerCommand = (args, input, timeout = 5000) => new Pro
   child.stdin?.end(input);
 });
 
+export function dockerFlags(env:NodeJS.ProcessEnv){
+  const enabled=(name:string)=>{
+    const flag=env[name];
+    if(flag!==undefined&&flag!=='0'&&flag!=='1')throw Error(name+' 须为 0 或 1');
+    return flag==='1';
+  };
+  return {managed:enabled('MCP_CONTROL_MANAGED_RESOURCES'),offline:enabled('MCP_CONTROL_PLUGIN_OFFLINE')};
+}
+
+export function localDocker(env:NodeJS.ProcessEnv,flags=dockerFlags(env)){
+  const images=flags.managed?{
+    postgres:env.MCP_CONTROL_POSTGRES_IMAGE??'postgres:16-alpine',
+    redis:env.MCP_CONTROL_REDIS_IMAGE??'redis:7-alpine',
+  }:undefined;
+  return new PluginDockerDriver(env.MCP_CONTROL_PLUGIN_DOCKER_HOST??'unix:///var/run/docker.sock',undefined,images,flags.offline);
+}
+
 export class PluginDockerDriver {
   private cliConfig?: string;
 
