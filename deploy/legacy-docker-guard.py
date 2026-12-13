@@ -9,36 +9,66 @@ import subprocess
 ROOT = pathlib.Path('/run/mcp-suite-legacy-guard')
 PROOF = ROOT / 'proof.sock'
 DOCKER_SOCKET = '/var/run/docker.sock'
-RULES = (
-    ('raw', 'PREROUTING', ['!', '-i', 'lo', '-d', '127.0.0.0/8', '-m', 'comment', '--comment', 'mcp-suite-legacy-loopback', '-j', 'DROP']),
-    ('filter', 'FORWARD', ['!', '-i', 'mcps+', '-o', 'mcps+', '-m', 'conntrack', '--ctstate', 'NEW', '-m', 'comment', '--comment', 'mcp-suite-legacy-ingress', '-j', 'DROP']),
-)
+TABLE = 'mcp_suite_legacy_guard'
+# Independent hooks run before legacy iptables/Calico filtering. Drop every
+# forwarded NEW/INVALID/UNTRACKED flow into a Suite bridge from another
+# interface, including other Suite bridges. Replies to outbound flows survive.
+RULESET = """table inet mcp_suite_legacy_guard {
+ chain prerouting {
+  type filter hook prerouting priority -310; policy accept;
+  ip daddr 127.0.0.0/8 iifname != "lo" drop
+ }
+ chain forward {
+  type filter hook forward priority -10; policy accept;
+  oifname "mcps*" ct state { new, invalid, untracked } drop
+ }
+}
+"""
 
-def iptables(table, *args):
-    return subprocess.run(['iptables', '-w', '2', '-t', table, *args],
-                          check=True, capture_output=True, text=True, timeout=3).stdout
+def nft(*args, data=None):
+    return subprocess.run(['nft', *args], input=data, check=True,
+                          capture_output=True, text=True, timeout=2).stdout
+
+def expected_rules():
+    # nft emits canonical expressions and hook priorities; compare complete
+    # structured rules, not a substring, handle, or mutable packet counter.
+    import json
+    return [
+        {'table': {'family': 'inet', 'name': TABLE}},
+        {'chain': {'family': 'inet', 'table': TABLE, 'name': 'prerouting',
+                   'type': 'filter', 'hook': 'prerouting', 'prio': -310, 'policy': 'accept'}},
+        {'rule': {'family': 'inet', 'table': TABLE, 'chain': 'prerouting',
+                  'expr': [{'match': {'op': '==', 'left': {'payload': {'protocol': 'ip', 'field': 'daddr'}},
+                                      'right': {'prefix': {'addr': '127.0.0.0', 'len': 8}}}},
+                           {'match': {'op': '!=', 'left': {'meta': {'key': 'iifname'}}, 'right': 'lo'}},
+                           {'drop': None}]}},
+        {'chain': {'family': 'inet', 'table': TABLE, 'name': 'forward',
+                   'type': 'filter', 'hook': 'forward', 'prio': -10, 'policy': 'accept'}},
+        {'rule': {'family': 'inet', 'table': TABLE, 'chain': 'forward',
+                  'expr': [{'match': {'op': '==', 'left': {'meta': {'key': 'oifname'}}, 'right': 'mcps*'}},
+                           {'match': {'op': '==', 'left': {'ct': {'key': 'state'}},
+                                      'right': {'set': ['invalid', 'new', 'untracked']}}},
+                           {'drop': None}]}},
+    ]
 
 def check_rules(install=False):
-    for table, chain, args in RULES:
-        # A rule after another ACCEPT cannot provide proof. Use a narrow first
-        # rule; do not flush or edit any unrelated firewall policy.
-        lines = [line for line in iptables(table, '-S', chain).splitlines() if line.startswith('-A ')]
-        label = args[args.index('--comment') + 1]
-        first = bool(lines and label in lines[0])
-        if install and not first:
-            iptables(table, '-I', chain, '1', *args)
-            first = True
-        if not first:
-            raise RuntimeError('guard is not first in '+chain)
-        iptables(table, '-C', chain, *args)
-        # Exact canonical match: iptables lists addresses before interface
-        # selectors and renders negation as a separate token.
-        import shlex
-        expected = (['-A',chain,'-d','127.0.0.0/8','!','-i','lo','-m','comment','--comment',label,'-j','DROP']
-            if table=='raw' else ['-A',chain,'!','-i','mcps+','-o','mcps+','-m','conntrack','--ctstate','NEW','-m','comment','--comment',label,'-j','DROP'])
-        actual = next(line for line in iptables(table,'-S',chain).splitlines() if line.startswith('-A '))
-        if shlex.split(actual) != expected:
-            raise RuntimeError('unexpected guard rule in '+chain)
+    import json
+    if install:
+        # Replace only this dedicated table, atomically. No global flush.
+        tables = json.loads(nft('-j', 'list', 'tables'))['nftables']
+        exists = any(t.get('table', {}).get('family') == 'inet' and
+                     t.get('table', {}).get('name') == TABLE for t in tables)
+        nft('-f', '-', data=('delete table inet '+TABLE+'\n' if exists else '')+RULESET)
+    rules = json.loads(nft('-j', 'list', 'table', 'inet', TABLE))['nftables']
+    actual = []
+    for entry in rules:
+        if 'metainfo' in entry:
+            continue
+        for obj in entry.values():
+            obj.pop('handle', None)
+        actual.append(entry)
+    if actual != expected_rules():
+        raise RuntimeError('unexpected nftables guard contract')
 
 def main():
     if os.geteuid() != 0:
@@ -65,7 +95,7 @@ def main():
         while True:
             client, _ = server.accept()
             with client:
-                client.settimeout(1)
+                client.settimeout(2)
                 try:
                     check_rules()
                     client.sendall(('mcp-suite-legacy-guard-v1 '+daemon+'\n').encode())

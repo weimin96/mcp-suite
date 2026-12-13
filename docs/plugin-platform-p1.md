@@ -237,8 +237,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mcp-suite-legacy-guard.service
 ```
 
-防护服务验证实际 Docker 守护进程身份和两条置顶防火墙规则：禁止非 lo 入站的
-127.0.0.0/8 流量，阻止非 MCP 网桥直接发起到 MCP 网桥的新连接。
+防护服务验证实际 Docker 守护进程身份和独立 nftables 表中的两条提前执行的防火墙规则：禁止非 lo 入站的
+127.0.0.0/8 流量，阻止转发至 MCP 网桥的新连接及无有效连接跟踪的流量（宿主机访问与已建立的出站连接回包不受影响）。需要主机安装 nftables；不与 Docker、Calico 争抢规则顺序。
 它不清空其他防火墙规则。Runner 必须只读挂载 `/run/mcp-suite-legacy-guard`，
 Compose 安装设置 `MCP_CONTROL_LEGACY_GUARD_DIR=/run/mcp-suite-legacy-guard`。
 每次托管操作核验实时 proof socket；缺失或不匹配时拒绝操作。旧引擎仅支持
