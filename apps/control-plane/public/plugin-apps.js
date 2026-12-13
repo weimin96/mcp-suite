@@ -1,6 +1,6 @@
 // Admin preview delegates a single selected tool with explicit human approval.
 // The frame receives HTML and tool results, never platform or upstream credentials.
-export function mountAppPreview(root,{request,active}){
+export function mountAppPreview(root,{request,active,localSession=false}){
  const el=(tag,text)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;return node;};
  const heading=el('summary','MCP Apps 预览'),details=el('details');details.append(heading);
  const label=el('label','插件访问密钥'),key=el('input');key.type='password';key.autocomplete='off';label.append(key);
@@ -9,15 +9,18 @@ export function mountAppPreview(root,{request,active}){
  const open=el('button','打开界面');open.type='button';open.hidden=true;
  const status=el('p');status.setAttribute('role','status');
  const approval=el('div');approval.className='plugin-app-approval';approval.hidden=true;
- const stage=el('div');details.append(label,discover,select,open,status,approval,stage);root.append(details);
+ const stage=el('div');
+ if(!localSession)details.append(label);
+ details.append(discover,select,open,status,approval,stage);root.append(details);
  let frame,listener,selected,html,credential,epoch=0,busy=false;
  const dispose=()=>{
-  epoch++;if(listener)removeEventListener('message',listener);listener=undefined;frame?.remove();frame=undefined;html=undefined;busy=false;approval.replaceChildren();approval.hidden=true;stage.replaceChildren();
+  epoch++;if(listener)removeEventListener('message',listener);listener=undefined;frame?.remove();frame=undefined;html=undefined;busy=false;discover.disabled=open.disabled=false;approval.replaceChildren();approval.hidden=true;stage.replaceChildren();
  };
- const valid=()=>active()&&details.isConnected;
+ const valid=()=>active()&&details.isConnected&&details.open;
+ select.onchange=()=>{dispose();status.textContent='';};
  details.addEventListener('toggle',()=>{if(!details.open){dispose();credential=undefined;key.value='';select.hidden=open.hidden=true;}});
  discover.onclick=async()=>{
-  dispose();const generation=epoch;credential=key.value;key.value='';
+  dispose();const generation=epoch;credential=localSession?undefined:key.value;key.value='';
   discover.disabled=true;select.hidden=open.hidden=true;status.textContent='';
   try{
    const result=await request({action:'discover',key:credential});
@@ -25,7 +28,7 @@ export function mountAppPreview(root,{request,active}){
    if(!Array.isArray(result.tools)||!result.tools.length){status.textContent='未发现 MCP Apps 界面';credential=undefined;return;}
    select.replaceChildren(...result.tools.map(tool=>{const option=el('option',tool.title);option.value=tool.name;return option;}));select.hidden=open.hidden=false;
   }catch(error){if(valid()&&generation===epoch){status.textContent=error.message;credential=undefined;}}
-  finally{discover.disabled=false;}
+  finally{if(generation===epoch)discover.disabled=false;}
  };
  open.onclick=async()=>{
   dispose();const generation=epoch;selected=select.value;open.disabled=true;status.textContent='';
@@ -57,23 +60,23 @@ export function mountAppPreview(root,{request,active}){
     const title=el('strong','调用 '+selected),parameters=el('pre',JSON.stringify(m.params.arguments,null,2));
     const approve=el('button','执行工具'),deny=el('button','拒绝');
     approve.type=deny.type='button';
-    const clear=()=>{approval.replaceChildren();approval.hidden=true;};
-    deny.onclick=()=>{if(generation!==epoch)return;clear();busy=false;status.textContent='已拒绝工具调用';reply(null,'用户拒绝调用');};
+    const clear=()=>{approve.disabled=deny.disabled=true;approval.replaceChildren();approval.hidden=true;};
+    deny.onclick=()=>{if(generation!==epoch||deny.disabled||!valid())return;clear();busy=false;status.textContent='已拒绝工具调用';reply(null,'用户拒绝调用');};
     approve.onclick=async()=>{
-      if(generation!==epoch||!valid())return;
+      if(generation!==epoch||approve.disabled||!valid())return;
       clear();
       try{
         const response=await request({action:'call',key:credential,tool:selected,arguments:m.params.arguments});
-        if(generation===epoch&&valid())status.textContent='工具调用完成';
+        if(generation===epoch&&valid())status.textContent=response.result?.isError?'工具返回业务错误':'工具调用完成';
         reply(response.result);
-      }catch(error){reply(null,error.message);}
+      }catch(error){if(generation===epoch&&valid())status.textContent=error.message;reply(null,error.message);}
       finally{if(generation===epoch)busy=false;}
     };
     approval.replaceChildren(title,parameters,approve,deny);approval.hidden=false;approve.focus();
    };
    addEventListener('message',listener);frame.src='/plugin-app-frame';stage.replaceChildren(frame);
   }catch(error){if(valid()&&generation===epoch)status.textContent=error.message;}
-  finally{open.disabled=false;}
+  finally{if(generation===epoch)open.disabled=false;}
  };
  return ()=>{dispose();credential=undefined;key.value='';};
 }

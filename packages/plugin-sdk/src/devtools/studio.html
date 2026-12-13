@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Studio · 本地调试</title>
+  <link href="/studio.css" rel="stylesheet">
+  <script type="module" src="/studio.js"></script>
+</head>
+<body>
+  <header><h1 id="title">MCP Studio</h1><span id="runtime">正在读取本地插件…</span></header>
+  <main hidden>
+    <section>
+      <form id="debug">
+        <h2>工具调试</h2>
+        <label for="tool">工具</label>
+        <select id="tool" required></select>
+        <details open><summary>输入合同</summary><pre id="schema"></pre></details>
+        <details id="output"><summary>输出合同</summary><pre></pre></details>
+        <label for="args">调用参数</label>
+        <textarea id="args" rows="6" spellcheck="false">{}</textarea>
+        <button id="invoke" type="submit">调用工具</button>
+        <span id="status" role="status"></span>
+      </form>
+      <div>
+        <h2>调用结果</h2>
+        <pre id="result">尚未调用</pre>
+        <div id="preview"></div>
+        <details><summary>权限与资源</summary><pre id="manifest"></pre></details>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

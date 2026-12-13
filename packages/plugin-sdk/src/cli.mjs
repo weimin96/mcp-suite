@@ -2,14 +2,17 @@
 import {readFileSync,statSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {resolve,join} from 'node:path';
-import {validatePluginManifest,isImmutablePluginImage,MAX_PLUGIN_MANIFEST_BYTES} from '../dist/plugin-manifest.js';
+import {validatePluginManifest,MAX_PLUGIN_MANIFEST_BYTES} from '../dist/plugin-manifest.js';
 import {packOfflinePlugin} from './offline.mjs';
 import {writeReleasePackage} from './release.mjs';
 import {createProject,buildProject} from './cli-project.mjs';
+import {inspectManifest,readSnapshot,compareSnapshots} from './cli-contract.mjs';
 
 const usage=`Usage: mcp-plugin
   create <new-directory> <id> [js|binary|wasm]
-  dev | test <project-directory>
+  dev <project-directory> [--studio]
+  test <project-directory>
+  compare <baseline.json> <candidate.json> [--check]
   validate | inspect <manifest.json|project-directory>
   build <project-directory> [--check]
   build-image <manifest.json> <build-context>
@@ -26,11 +29,17 @@ function read(path){
 
 async function main([command,path,...args]){
   if(command==='--help'||command==='help'){console.log(usage);return;}
-  const counts={create:[1,2],init:[1,2],dev:[0],test:[0],inspect:[0],validate:[0],build:[0,1],
+  const counts={create:[1,2],init:[1,2],dev:[0,1],test:[0],compare:[1,2],inspect:[0],validate:[0],build:[0,1],
     'build-image':[1],pack:[2],sign:[2],'pack-offline':[2],install:[1]};
   if(!path||!(command==='publish'?args.length>0:Object.hasOwn(counts,command)&&counts[command].includes(args.length)))throw Error(usage);
   const absolute=resolve(path);
   if(command==='create'||command==='init')return createProject(absolute,args);
+  if(command==='compare'){
+    if(args.length===2&&args[1]!=='--check')throw Error(usage);
+    const report=compareSnapshots(readSnapshot(absolute),readSnapshot(resolve(args[0])));
+    if(args[1]==='--check'&&report.requiresReview)process.exitCode=2;
+    return report;
+  }
   if(command==='publish'){
     const {publishCatalog}=await import('./cli-catalog.mjs');
     return publishCatalog(args[0],[absolute,...args.slice(1)]);
@@ -43,16 +52,15 @@ async function main([command,path,...args]){
   const [key,output]=args;
   switch(command){
     case 'validate':return manifest;
-    case 'inspect': {
-      const {id,name,version,capabilities,runtime,permissions,resources,dataSchema,readiness}=manifest;
-      return {id,name,version,capabilities,engine:runtime.engine??runtime.kind,
-        immutableImage:runtime.kind==='container'?isImmutablePluginImage(runtime.image):undefined,
-        network:permissions?.network,targets:permissions?.calls??[],resources,dataSchema,readiness,
-        config:(manifest.config??[]).map(({key,type,required})=>({key,type,required:!!required}))};
-    }
+    case 'inspect':return inspectManifest(manifest);
     case 'test':
     case 'dev': {
       if(!statSync(absolute).isDirectory())throw Error('Expected a local plugin project directory');
+      if(command==='dev'&&args.length){
+        if(args[0]!=='--studio')throw Error(usage);
+        const {launchStudio}=await import('./devtools/server.mjs');
+        return launchStudio(absolute,manifest);
+      }
       const {devProject,probeProject}=await import('./cli-local.mjs');
       return command==='test'?probeProject(absolute,manifest):devProject(absolute,manifest);
     }

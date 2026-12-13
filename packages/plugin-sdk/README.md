@@ -96,9 +96,11 @@ npx --no-install mcp-plugin create ../demo fixture.demo
 npx --no-install mcp-plugin validate ../demo
 npx --no-install mcp-plugin inspect ../demo
 npx --no-install mcp-plugin build ../demo --check
-npx --no-install mcp-plugin test ../demo
-# Set MCP_UPSTREAM_TOKEN in the local development environment first.
-npx --no-install mcp-plugin dev ../demo
+npx --no-install mcp-plugin test ../demo > baseline.json
+npx --no-install mcp-plugin dev ../demo --studio
+# After changing the plugin, stop Studio and capture a second live contract.
+npx --no-install mcp-plugin test ../demo > candidate.json
+npx --no-install mcp-plugin compare baseline.json candidate.json --check
 ```
 
 - `inspect` shows declarations (permission targets, resource requests, field
@@ -108,8 +110,25 @@ npx --no-install mcp-plugin dev ../demo
   and resource contracts. It checks required tool names and reads declared MCP
   App resources, reporting only URI, byte count and SHA-256 for the UI payload.
   It never evaluates App scripts, calls tools or replays inputs. Its JSON output is a contract snapshot, not approval to upgrade.
-  Use `dev` for interactive development. Native/WASI/scoped plugins instead use
+  Native/WASI/scoped plugins instead use
   isolated containers and the native acceptance fixture below.
+- `dev DIR --studio` starts a temporary loopback development host for the
+  selected **trusted JS project**. Open the terminal link, select a tool, edit
+  JSON and invoke it explicitly. MCP Apps use the same opaque sandbox and
+  per-request approval UI as the platform. The local host authenticates an
+  ephemeral MCP connection, checks tools and resources, and shows responses
+  and timings. It does not simulate Docker, resource provisioning, native
+  Viewer identity, or production authorization. The child receives only PATH,
+  loopback host/port and an ephemeral credential. No production Key is used.
+  Treat the link as a temporary local capability; don't share it. Stop with
+  Ctrl+C. Raw `dev DIR` remains available with MCP_UPSTREAM_TOKEN set.
+- `compare BEFORE.json AFTER.json` reads two local `test` snapshots without
+  running code. It reuses the release gate's tool fingerprints and data
+  compatibility rules. It reports removed, new and incompatible tools,
+  App bindings, permission, resource and configuration changes. `--check`
+  exits 2 for manual review, 1 for invalid inputs and 0 when no contract
+  issue was found. It never approves an upgrade or verifies deployed images.
+  Keep snapshots local: they contain declared schemas and resource URIs.
 - The scaffold accepts `js`, `binary` and `wasm` as an optional last argument.
   `build DIR --check` checks local inputs only. `build DIR` runs Docker (and Go
   for native/WASI), then requires a real immutable repository digest. If the image
@@ -210,6 +229,12 @@ destination plugin ID. The entry helper only accepts a live request identity,
 preserves its instance, Space ID and Key ID, signs the Viewer proof, and encodes optional
 product tickets in the fragment. Products remain responsible for the
 authorization of the selected internal session and its data.
+
+## Workspace events
+
+With the workspace export installed, use `createWorkspaceProducer` from
+`@mcp-suite/plugin-sdk/workspace` to publish workspace events. See the
+Suite repository's `docs/workspace-v1.md` for the event contract and limits.
 
 ## Independent plugin acceptance
 

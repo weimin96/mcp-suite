@@ -37,7 +37,9 @@ export function verifyPackedSDK(out,entries){
       }
     }
     const runtime=imports.map((name,i)=>'import * as p'+i+' from '+JSON.stringify(name)+';').join('\n');
-    writeFileSync(join(consumer,'exports.mjs'),runtime);
+    const workspace=imports.includes('@mcp-suite/plugin-sdk/workspace')?
+      "import {createWorkspaceProducer} from '@mcp-suite/plugin-sdk/workspace'; if(typeof createWorkspaceProducer!=='function')throw Error('Missing workspace producer');":'';
+    writeFileSync(join(consumer,'exports.mjs'),runtime+'\n'+workspace);
     execFileSync(process.execPath,['exports.mjs'],{cwd:consumer,stdio:'inherit'});
     const checks=`
       import {readDescriptor, createGuestInvoker, startGuest} from '@mcp-suite/plugin-sdk/runner';
@@ -59,7 +61,7 @@ export function verifyPackedSDK(out,entries){
         createGuestInvoker({...descriptor, engine:'arbitrary'});
       }
     `;
-    writeFileSync(join(consumer,'consumer.mts'),runtime+'\n'+checks);
+    writeFileSync(join(consumer,'consumer.mts'),runtime+'\n'+workspace+'\n'+checks);
     execFileSync(process.execPath,['node_modules/typescript/bin/tsc','--strict','--noEmit','--module','NodeNext','--target','ES2023','consumer.mts'],{cwd:consumer,stdio:'inherit',timeout:60000});
 
     const cli=join(consumer,'node_modules/.bin/mcp-plugin');
@@ -77,6 +79,16 @@ export function verifyPackedSDK(out,entries){
     assert.ok(probe.uiResources[0].bytes>0);
     assert.match(probe.uiResources[0].sha256,/^[a-f0-9]{64}$/);
     assert.ok(!JSON.stringify(probe).includes('<script>'));
+
+    const baseline=join(temp,'probe.json'),candidate=join(temp,'candidate.json');
+    writeFileSync(baseline,JSON.stringify(probe));
+    assert.equal(JSON.parse(run(['compare',baseline,baseline,'--check'])).requiresReview,false);
+    probe.tools[0].inputSchema.required.push('newField');
+    writeFileSync(candidate,JSON.stringify(probe));
+    const diff=JSON.parse(run(['compare',baseline,candidate]));
+    assert.deepEqual(diff.tools.incompatible,['echo']);
+    assert.throws(()=>run(['compare',baseline,candidate,'--check']),error=>error.status===2);
+    execFileSync(process.execPath,['scripts/smoke-plugin-sdk-lab.mjs','--http-only',cli,project],{stdio:'inherit',timeout:30000});
 
     const pair=generateKeyPairSync('ed25519'),signing=join(temp,'private.pem'),signed=join(temp,'release.mcpplug');
     writeFileSync(signing,pair.privateKey.export({format:'pem',type:'pkcs8'}),{mode:0o600});
