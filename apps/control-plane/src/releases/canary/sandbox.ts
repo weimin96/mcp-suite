@@ -67,14 +67,21 @@ async function imageId(cmd:typeof runDocker,spec:ReviewedSlot){
 }
 
 async function create(cmd:typeof runDocker,lease:string,side:Side,spec:ReviewedSlot,image:string,token:string){
+  // Engine 20.10 rejects read-only anonymous volumes. Give each slot a
+  // random, lease-labelled local volume, and verify ownership before use.
+  const name=randomBytes(32).toString('hex');
+  const created=await cmd(['volume','create','--driver','local','--label',label+'='+lease,name]);
+  const owner=await cmd(['volume','inspect','--format','{{.Driver}} {{index .Labels "'+label+'"}} {{if .Options}}1{{else}}0{{end}}',name]);
+  if(created!==name||owner!=='local '+lease+' 0')throw Error('unexpected_canary_volume');
   const id=await cmd(['create','--pull=never','--rm','--name','mcp-canary-'+lease+'-'+side,'--label',label+'='+lease,
     '--network','none','--read-only','--user','1000:1000','--cap-drop','ALL','--security-opt','no-new-privileges=true',
     '--ipc','none','--no-healthcheck','--log-driver','none','--memory','192m','--pids-limit','64','--cpus','0.5',
-    '--mount','type=volume,destination='+root+',readonly','--env-file','/dev/stdin',image],
+    '--mount','type=volume,source='+name+',destination='+root+',readonly','--env-file','/dev/stdin',image],
     'PLUGIN_HOST=127.0.0.1\nPLUGIN_PORT='+spec.port+'\nMCP_UPSTREAM_TOKEN='+token+'\n',15000);
   if(!hex.test(id))throw Error('invalid_canary_container');
   const inspect=async(started:boolean)=>inspectSlot(await cmd(['container','inspect','--format',proof,id]),lease,id,image,started);
   const {volume}=await inspect(false);
+  if(volume!==name)throw Error('unexpected_canary_volume');
   await cmd(['start',id],undefined,15000);
   const first=await inspect(true);
   if(first.volume!==volume)throw Error('replaced_slot_volume');
@@ -130,6 +137,11 @@ export async function withSlots<T>(plan:Review,socket:string,run:(slots:Record<S
       if(owned.length>2||!owned.every(id=>hex.test(id)))throw Error('unexpected_canary_ownership');
       if(owned.length)await docker(['rm','-f','-v',...owned],undefined,15000);
       if((await ids()).length)throw Error('canary_cleanup_incomplete');
+      const volumes=async()=>(await docker(['volume','ls','-q','--filter','label='+label+'='+lease])).split('\n').filter(Boolean);
+      const names=await volumes();
+      if(names.length>2||!names.every(name=>hex.test(name)))throw Error('unexpected_canary_ownership');
+      if(names.length)await docker(['volume','rm',...names],undefined,15000);
+      if((await volumes()).length)throw Error('canary_cleanup_incomplete');
     }finally{await rm(cfg,{recursive:true,force:true});}
   }
 }

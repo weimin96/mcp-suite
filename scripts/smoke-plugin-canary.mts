@@ -5,7 +5,7 @@ import {execFileSync,spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createHash,generateKeyPairSync,randomBytes} from 'node:crypto';
 import {createReadStream} from 'node:fs';
-import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
+import {chmod,mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {extname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -174,6 +174,9 @@ try{
   const data={'fixture-alpha':'sample contents A','fixture-beta':'sample contents B'};
   await writeFile(join(build,'records.json'),JSON.stringify(data));
   await writeFile(join(build,'fixture.mjs'),fixture);
+  // Host umask may be 077. Only these two synthetic files are public inside
+  // the image; neither the private staging directory nor any key is widened.
+  for(const name of ['fixture.mjs','records.json'])await chmod(join(build,name),0o644);
   const releases:string[]=[];
   for(const version of ['1.0.0','1.1.0']){
     const tag='mcp-canary-'+nonce+':'+version;
@@ -204,7 +207,7 @@ try{
   await exercise(false);await exercise(true);
   assert.equal(docker(['container','ls','-aq','--filter','label='+label]),'');
   for(const volume of volumes)assert.equal(docker(['volume','ls','-q','--filter','name='+volume]),'');
-  console.log('PASS all isolated containers and anonymous volumes reclaimed');
+  console.log('PASS all isolated containers and lease-labelled volumes reclaimed');
 }finally{
   try{
     const owned=docker(['container','ls','-aq','--no-trunc','--filter','label='+label]).split('\n').filter(Boolean);

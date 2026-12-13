@@ -61,7 +61,7 @@ API 沿用 `POST /:version/shadow` 和上文的强 `If-Match`。请求体为空�
 
 - 两个已签名的插件发布包（JSON），同一可信 Ed25519 发行者和插件 ID，版本、不可变镜像及本地镜像 ID 均不同。镜像须在本机 Docker 中可按签名摘要解析。命令不拉取镜像。
 - 支持独立的 Node MCP 容器：非 root（UID/GID 1000）、声明端口、本地 HTTP、`serverInfo.name` 等于插件 ID，版本与签名包一致。初始化须返回独立 MCP 会话 ID，拒绝无凭据及错误凭据，使用槽位生成的 `MCP_UPSTREAM_TOKEN`。不接受额外配置、外部服务、持久存储、网络授权、跨插件调用、应用或其他挂载。镜像可在 `/mcp-canary-fixture` 预置脱敏只读测试数据，不声明 Docker `VOLUME`。
-- 两槽分别使用匿名只读卷和临时凭据，根文件系统只读，无网络、宿主挂载或发布端口。执行器只通过 `docker exec` 访问各自容器的 loopback，检查实际镜像、隔离参数、卷和进程代际。槽位没有真实业务数据写入能力。仅运行自己审查过的可信镜像。
+- 两槽分别使用随机命名、带独占租约标签的本地只读卷和临时凭据，根文件系统只读，无网络、宿主挂载或发布端口。执行器只通过 `docker exec` 访问各自容器的 loopback，检查实际镜像、隔离参数、卷和进程代际。槽位没有真实业务数据写入能力。仅运行自己审查过的可信镜像。
 - 从历史**只读**用例人工提取固定、脱敏的回归条件，不复制历史请求。验收清单限 1–16 条。每条显式标注 `readOnly:true`，工具须声明 `readOnlyHint:true`、`openWorldHint:false` 且无破坏性声明。注解本身不授权调用。参数只能是布尔值、安全整数或 `fixture-` 开头的短测试标识；禁止自由文本、路径、嵌套对象和凭据字段。
 - `expected` 是人工确认过的单条文本结果的 UTF-8 SHA-256（小写十六进制），不是由本轮响应自动生成。例：下例预期返回 `golden`，不带换行。
 
@@ -91,7 +91,7 @@ MCP_CONTROL_PLUGIN_DOCKER_HOST=unix:///var/run/docker.sock node --import tsx scr
 | `{"op":"close","session":"<session>"}` | 关闭会话。 |
 | `{"op":"rollback"}` | 立即撤销全部候选会话，保留稳定会话，后续新建会话只去稳定版。 |
 
-候选失联、合同漂移、结果不符时，当前操作失败且**不重放**，自动撤销候选会话。稳定版故障时两槽均停止接流，不自动晋升候选。硬回退或隔离后，需退出并重新通过全部验收才能再次调高候选比例。每次进程启动默认为 0%；最多 32 个并存会话、1024 条操作、10 分钟。结束输入、正常退出、SIGINT 或 SIGTERM 时回收容器与匿名卷。
+候选失联、合同漂移、结果不符时，当前操作失败且**不重放**，自动撤销候选会话。稳定版故障时两槽均停止接流，不自动晋升候选。硬回退或隔离后，需退出并重新通过全部验收才能再次调高候选比例。每次进程启动默认为 0%；最多 32 个并存会话、1024 条操作、10 分钟。结束输入、正常退出、SIGINT 或 SIGTERM 时回收本租约的容器与只读卷。
 
 固定验收入口（本地预缓存 `node:22-bookworm`，或设置 `MCP_CANARY_FIXTURE_BASE=node:22-alpine` 使用预缓存的 Alpine 镜像，不访问真实插件）。旧 Docker 的本地构建无 RepoDigests 时，只为这两个一次性夹具校验本机导出归档、配置摘要和架构；不把旧格式当作可分发的 OCI 交付包，也不降低在线 Runner 对 Docker 版本的要求。
 
@@ -99,6 +99,29 @@ MCP_CONTROL_PLUGIN_DOCKER_HOST=unix:///var/run/docker.sock node --import tsx scr
 node --import tsx --test apps/control-plane/test/plugin-canary.test.ts
 node --import tsx scripts/smoke-plugin-canary.mts
 ```
+
+在不能安装项目依赖的 Linux 验收机上，可只传两个单文件程序。先在有依赖的独立工作树里构建：
+
+~~~sh
+npm run build:contracts
+out="$(mktemp -d)"
+node_modules/.bin/esbuild scripts/plugin-canary.mts scripts/smoke-plugin-canary.mts \
+  --bundle --platform=node --target=node22 --format=esm --out-extension:.js=.mjs --outdir="$out"
+(cd "$out" && shasum -a 256 plugin-canary.mjs smoke-plugin-canary.mjs > SHA256SUMS)
+~~~
+
+通过可信通道复制该目录的两份 .mjs 及摘要清单，核对来源、摘要、预缓存基础镜像和 Docker 版本后，在验收机专属临时目录运行：
+
+~~~sh
+umask 077
+sha256sum -c SHA256SUMS &&
+  MCP_CONTROL_PLUGIN_DOCKER_HOST=unix:///var/run/docker.sock \
+  MCP_CANARY_FIXTURE_BASE=node:22-alpine node ./smoke-plugin-canary.mjs
+~~~
+
+Linux arm64、Node 22.24.0、Docker Engine 20.10.7 / API 1.41 上已在无发布端口模式验证。该版本不能创建匿名只读卷，使用强随机卷名并核对租约、驱动、选项及实际挂载。验收覆盖篡改拒绝、0/50/100% 新会话、旧会话固定、读取后响应丢失不重放、主动回退、重启归零及 SIGTERM 回收。只验证本节的合成样本轨，不代表线上 Runner、宿主端口暴露或生产读写灰度已验收。
+
+若主机掉电、Docker 失联或进程遭 SIGKILL，先按 `io.mcp-suite.readonly-canary` 标签查验本次租约下的容器与卷，确认没有活动进程再只清理该租约。不要全局清理 Docker 资源。
 
 ## 操作与恢复
 
