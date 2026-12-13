@@ -168,9 +168,17 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
   }finally{release?.();await owned?.close();rmSync(configDir,{recursive:true,force:true});}
 }
 
-if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
-  const [action,database,id,directory,...extra]=process.argv.slice(2);
+export async function runPluginDataBackupCli(args:string[]){
+  const [action,database,id,directory,...extra]=args;
   if((action!=='backup'&&action!=='restore'&&action!=='restore-portable')||!database||!id||!directory||extra.length){
-    console.error('用法：plugin-data-backup <backup|restore|restore-portable> <registry.sqlite> <plugin-id> <directory>');process.exitCode=1;
-  }else pluginDataBackup(action,database,id,directory).then(result=>console.log(JSON.stringify(result))).catch(error=>{console.error(error instanceof Error?error.message:'数据备份/恢复失败');process.exitCode=1;});
+    console.error('用法：plugin-data-backup <backup|restore|restore-portable> <registry.sqlite> <plugin-id> <directory>');
+    process.exitCode=1;
+    return;
+  }
+  try{console.log(JSON.stringify(await pluginDataBackup(action,database,id,directory)));}
+  catch(error){console.error(error instanceof Error?error.message:'数据备份/恢复失败');process.exitCode=1;}
+}
+
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  void runPluginDataBackupCli(process.argv.slice(2));
 }
