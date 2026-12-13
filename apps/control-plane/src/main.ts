@@ -1,3 +1,4 @@
+import {startMcpSocket} from './plugin-runtime-ingress.js';
 import {makeApp,config} from './app.js';
 import {PluginRuntimeController,pluginRuntimeOptions} from './plugin-runtime.js';
 import {PluginTrustPolicy} from './plugin-trust.js';
@@ -16,9 +17,11 @@ const controller=new PluginRuntimeController(db,{...runtimeOptions,trustPolicy:n
 const traces=await GatewayTraces.start(sqlitePath(process.env),process.env);
 if(traces.status().storage.degraded||traces.status().exporter.degraded)console.warn('网关追踪降级，请查看管理员追踪状态');
 let app;
+let mcpSocket:Awaited<ReturnType<typeof startMcpSocket>>;
 try{
   if(process.env.MCP_CONTROL_MANAGED_RESOURCES==='1')await runtimeOptions.docker?.daemon();
   app=makeApp(db,secrets,controller,license,traces);controller.start();
+  mcpSocket=await startMcpSocket(app,process.env.MCP_CONTROL_MCP_SOCKET);
 }
 catch{await traces.close();await controller.close();await db.close();console.error('控制面应用或插件运行控制器初始化失败');process.exit(1);}
 const server=app.listen(Number(raw),host,()=>{
@@ -35,7 +38,7 @@ const stop=async(code=0)=>{
   const closed=new Promise<void>(resolve=>server.close(()=>resolve()));
   const drain=setTimeout(()=>server.closeAllConnections(),5000);
   drain.unref();
-  try{await Promise.all([closed,controller.close()]);}
+  try{await Promise.all([closed,mcpSocket?.close(),controller.close()]);}
   finally{clearTimeout(drain);await traces.close();await db.close();process.exitCode=code;}
 };
 server.once('error',()=>{console.error('控制面监听失败');void stop(1);});
