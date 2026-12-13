@@ -1,10 +1,11 @@
-import {createHash,createPublicKey,verify} from 'node:crypto';
+import {createPublicKey,verify} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {isPluginId,validatePluginManifest,isImmutablePluginImage,type PluginManifest} from './plugin-manifest.js';
 
-// Contract v1 is also used to verify historical, multi-file release archives.
-// Sort only object keys. Arrays, UTF-8 encoding and the signed digest are significant.
-export const canonical=(value:unknown):string=>Array.isArray(value)?`[${value.map(canonical).join(',')}]`:value&&typeof value==='object'?`{${Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical((value as Record<string,unknown>)[k])).join(',')}}`:JSON.stringify(value);
+import {canonical,digest} from './plugin-encoding.js';
+export {canonical,digest};
+export {toolDiff, fingerprintToolSchema, isMcpToolName, type ToolShape} from './plugin-tool-contract.js';
+
 export class ReleasePackageError extends Error {
   readonly status:number;
   constructor(status:number,message:string){super(message);this.status=status;}
@@ -28,7 +29,6 @@ export function unpackPluginArchive(input:Buffer){
   }
   if(!ended||!tar.subarray(pos).every(x=>x===0)||files.size===0)throw new ReleasePackageError(400,'插件包归档为空或损坏');return files;
 }
-export function digest(b:Buffer){return createHash('sha256').update(b).digest('hex');}
 export function parsePluginReleasePackage(input:unknown,trustedRaw:string){
   const body=input as Record<string,unknown>;
   if(!body||typeof body!=='object'||typeof body.package!=='string'||typeof body.signature!=='string'||typeof body.publicKey!=='string'||body.package.length>MAX_ENVELOPE||body.publicKey.length>4096||body.signature.length>256)throw new ReleasePackageError(400,'需要 package、signature 与 publicKey');
@@ -61,4 +61,14 @@ export function catalogEntries(input:unknown):PluginCatalogEntry[]{
     seen.add(key);
     return {id,version,...(name===undefined?{}:{name:name as string}),capabilities:capabilities as PluginCatalogEntry['capabilities'],digest};
   });
+}
+
+export function dataCompatibility(current:Pick<PluginManifest,'dataSchema'>,target:Pick<PluginManifest,'dataSchema'>){
+  const before=current.dataSchema,after=target.dataSchema;
+  const from=before?.writeVersion??null,to=after?.writeVersion??null;
+  if(!before&&!after)return {status:'legacy' as const,from,to,requiresCheckpoint:false};
+  if(!before||!after)return {status:'unknown' as const,from,to,requiresCheckpoint:true};
+  const reversible=after.readVersions.includes(before.writeVersion)&&before.readVersions.includes(after.writeVersion);
+  if(!reversible)return {status:'migration_required' as const,from,to,requiresCheckpoint:true};
+  return {status:'compatible' as const,from,to,requiresCheckpoint:from!==to};
 }

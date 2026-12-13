@@ -2,7 +2,8 @@ import {randomUUID} from 'node:crypto';
 import type {PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import {isScopedPluginSecret,signScopedPluginIdentity} from '@mcp-suite/control-contracts/plugin-identity';
 import {digest,Fault} from './model.js';
-import {canonical} from './plugin-trust.js';
+import {fingerprintToolSchema,isMcpToolName,type ToolShape} from '@mcp-suite/control-contracts/plugin-release';
+export {toolDiff} from '@mcp-suite/control-contracts/plugin-release';
 import {PROTOCOLS,readRpc,supported} from './plugin-gateway-aggregate.js';
 import {discard,MAX_RESPONSE_BYTES,mediaType,upstreamRequest,upstreamSession} from './plugin-gateway-transport.js';
 import type {PluginTarget} from './plugin-runtime.js';
@@ -10,45 +11,11 @@ import type {PluginTarget} from './plugin-runtime.js';
 type Item = Record<string,unknown>;
 type Scope = {owner:string;revision:number;appOrigin?:string};
 export type ReadinessSummary = {runtimeRevision:number;version:string;checks:string[];tools:number;resources:number;uiResources:number;protocol?:string};
-type ToolShape = {hash:string;rest:string;properties:Map<string,string>;required:Set<string>};
-export type ReadinessProof = {summary:ReadinessSummary;tools:Map<string,ToolShape>};
+export type ReadinessProof = {summary:ReadinessSummary;tools:Map<string,ToolShape>;serverIdentity?:{nameDigest:string;versionDigest:string}};
 const object=(value:unknown):Item|undefined=>value&&typeof value==='object'&&!Array.isArray(value)?value as Item:undefined;
 const invalid=(check:string):never=>{throw new Fault(503,'插件就绪验证失败：'+check);};
 const appMime='text/html;profile=mcp-app';
 const maxTools=512, maxPages=8, maxUI=16;
-const toolName=/^[A-Za-z0-9_.-]{1,128}$/;
-
-// Keep only fingerprints. Never persist tool descriptions, defaults, sample
-// values, plugin responses, credentials, scope IDs or business content.
-function fingerprint(schema:unknown,output:unknown):ToolShape {
-  const value=object(schema)??invalid('工具输入合同');
-  if(value.type!=='object'||(value.properties!==undefined&&!object(value.properties))||
-    (value.required!==undefined&&(!Array.isArray(value.required)||!value.required.every(k=>typeof k==='string')))||
-    (output!==undefined&&object(output)?.type!=='object'))invalid('工具参数合同');
-  const {properties={},required=[],...rest}=value;
-  if(Object.keys(properties as Item).length>512||(required as unknown[]).length>512)invalid('工具参数数量超限');
-  return {
-    hash:digest(canonical([value,output??null])),rest:digest(canonical([rest,output??null])),
-    properties:new Map(Object.entries(properties as Item).map(([key,child])=>[digest(key),digest(canonical(child))])),
-    required:new Set((required as string[]).map(key=>digest(key))),
-  };
-}
-
-export function toolDiff(before:ReadinessProof,after:ReadinessProof){
-  const added=[...after.tools.keys()].filter(key=>!before.tools.has(key)).sort();
-  const removed=[...before.tools.keys()].filter(key=>!after.tools.has(key)).sort();
-  const changed:string[]=[],incompatible:string[]=[];
-  for(const [name,previous] of before.tools){
-    const next=after.tools.get(name);
-    if(!next||next.hash===previous.hash)continue;
-    changed.push(name);
-    // Conservative: only added optional parameters and relaxed required lists
-    // are automatically compatible. Unknown schema rewrites require review.
-    if(previous.rest!==next.rest||[...next.required].some(key=>!previous.required.has(key))||
-      [...previous.properties].some(([key,hash])=>next.properties.get(key)!==hash))incompatible.push(name);
-  }
-  return {added,removed,changed:changed.sort(),incompatible:incompatible.sort()};
-}
 
 /** A short-lived, isolated session, with no user key or real Space. Only
  * allow discovery and reads of UI resources, never tools/call or prompts/get. */
@@ -56,6 +23,9 @@ export async function verifyPluginReadiness(manifest:PluginManifest,target:Plugi
   signal:AbortSignal,assertCurrent:()=>void):Promise<ReadinessProof> {
   const summary:ReadinessSummary={version:manifest.version,runtimeRevision:scope.revision,checks:[],tools:0,resources:0,uiResources:0};
   const tools=new Map<string,ToolShape>();
+  // Match live, declared server identity across probes. Never persist names or
+  // treat an initialize response as proof of the image or package digest.
+  let serverIdentity:ReadinessProof['serverIdentity'];
   const ui=new Set<string>();
   const scoped=manifest.runtime.kind==='container'&&manifest.runtime.identity==='scoped-v2';
   const identity={pluginId:manifest.id,keyId:randomUUID(),spaceId:randomUUID(),sessionId:'check-'+randomUUID(),
@@ -122,6 +92,7 @@ export async function verifyPluginReadiness(manifest:PluginManifest,target:Plugi
       const info=object(initialized.serverInfo),caps=object(initialized.capabilities);
       if(!supported(initialized.protocolVersion)||!info||typeof info.name!=='string'||!info.name||typeof info.version!=='string'||!info.version||!caps)
         return invalid('initialize 协议或服务身份');
+      serverIdentity={nameDigest:digest(info.name),versionDigest:digest(info.version)};
       for(const key of ['tools','resources','prompts'])if(key in caps&&!object(caps[key]))invalid('initialize 能力合同');
       summary.protocol=protocol=initialized.protocolVersion;
       summary.checks.push('initialize');
@@ -130,9 +101,10 @@ export async function verifyPluginReadiness(manifest:PluginManifest,target:Plugi
       if(!caps.tools&&!caps.resources&&!caps.prompts)invalid('未声明可用的 MCP 能力');
       if(caps.tools)await discover('tools',item=>{
         const name=item.name;
-        if(typeof name!=='string'||!toolName.test(manifest.id+'--'+name)||!toolName.test(name)||tools.has(name))
+        if(!isMcpToolName(manifest.id,name)||tools.has(name))
           return invalid('工具名无效或重复');
-        tools.set(name,fingerprint(item.inputSchema,item.outputSchema));
+        try{tools.set(name,fingerprintToolSchema(item.inputSchema,item.outputSchema));}
+        catch{return invalid('工具参数合同');}
         const meta=object(item._meta),uri=object(meta?.ui)?.resourceUri??meta?.['ui/resourceUri'];
         if(uri!==undefined)addUI(uri);
       });
@@ -185,7 +157,7 @@ export async function verifyPluginReadiness(manifest:PluginManifest,target:Plugi
       summary.checks.push('selfTest');
     }
     check();
-    return {summary,tools};
+    return {summary,tools,...(serverIdentity&&{serverIdentity})};
   } catch(error) {
     if(error instanceof Fault&&(error.status===409||error.status===503))throw error;
     return invalid(stage+(signal.aborted?' 超时或已取消':' 合同不兼容'));
