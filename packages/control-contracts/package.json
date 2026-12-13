@@ -15,6 +15,10 @@
       "types": "./dist/plugin-identity.d.ts",
       "import": "./dist/plugin-identity.js"
     },
+    "./plugin-otlp": {
+      "types": "./dist/plugin-otlp.d.ts",
+      "import": "./dist/plugin-otlp.js"
+    },
     "./plugin-release": {
       "types": "./dist/plugin-release.d.ts",
       "import": "./dist/plugin-release.js"
@@ -24,7 +28,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist src/index.ts src/plugin-manifest.ts src/plugin-identity.ts src/plugin-release.ts",
+    "build": "tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist src/index.ts src/plugin-manifest.ts src/plugin-identity.ts src/plugin-release.ts src/plugin-otlp.ts",
     "prepack": "npm run build"
   }
 }

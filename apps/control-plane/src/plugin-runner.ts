@@ -1,4 +1,5 @@
 import {openOfflineBundle,readOfflineBundle,verifyOfflineImage} from './plugin-offline-bundle.js';
+import {BoundaryTraces} from '@mcp-suite/control-contracts/plugin-otlp';
 import {createServer} from 'node:http';
 import {chmodSync,lstatSync,mkdirSync,unlinkSync,existsSync} from 'node:fs';
 import {dirname,isAbsolute,join} from 'node:path';
@@ -160,19 +161,26 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       return await checked(driver.ensure(owner,revision,manifest.runtime,manifest.resources,values as Record<string,string>,current,()=>{current();},network,manifest.permissions?.network==='private',egressPolicy.get(id)??[]));
     }finally{active.delete(owner);}
   };
+  const telemetry=new BoundaryTraces(env.MCP_CONTROL_TRACE_OTLP,'runner');
   const server=createServer({requestTimeout:10000,headersTimeout:5000},(req,res)=>{
     if(req.method!=='POST'||req.url!=='/v1/operation'||req.headers['content-type']!=='application/json'){res.writeHead(404).end();return;}
     if(jobs.size>=32){res.writeHead(503).end();return;}
     const cancel=new AbortController();res.once('close',()=>{if(!res.writableFinished)cancel.abort();});
     const signal=AbortSignal.any([shutdown.signal,cancel.signal]);
     const task=(async()=>{
+      let span:ReturnType<BoundaryTraces['start']>;
       try{
         const chunks:Buffer[]=[];let size=0;
         for await(const chunk of req){size+=chunk.length;if(size>256*1024)throw new Fault(413,'Runner 请求超过限制');chunks.push(chunk);}
         const payload=object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        // UDS ownership and all operation fences are unchanged. This optional
+        // header never participates in selection, admission or authorization.
+        span=telemetry.start(payload.method,req.headers.traceparent);
         const result=await handle(payload.method,payload.args,signal);
         res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({ok:true,result}));
+        span?.finish(signal.aborted);
       }catch(error){
+        span?.finish(true);
         if(!res.destroyed)res.writeHead(error instanceof Fault?error.status:503,{'content-type':'application/json'}).end(JSON.stringify({ok:false,error:error instanceof Fault?error.message:'Runner 操作失败'}));
       }
     })();jobs.add(task);void task.finally(()=>jobs.delete(task));
@@ -187,6 +195,7 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       server.closeAllConnections();
       await stopped;
       await Promise.allSettled([...jobs]);
+      await telemetry.close();
       try{store?.close();}finally{driver.close();}
     }finally{lock.close();}
   })();
@@ -200,7 +209,7 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
     }
     await driver.daemon();
     server.listen(socket);await once(server,'listening');listening=true;chmodSync(socket,0o600);
-    return {close};
+    return {close,traceStatus:()=>telemetry.status()};
   }catch(e){await close();throw e;}
 }
 

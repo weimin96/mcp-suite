@@ -2,7 +2,7 @@ import {lstatSync,realpathSync} from 'node:fs';
 import {Worker} from 'node:worker_threads';
 import {ensurePrivateDatabase} from './db.js';
 import type {TraceEntry} from './plugin-gateway-trace.js';
-import {TraceQueue} from './plugin-trace-queue.js';
+import {TraceQueue} from '@mcp-suite/control-contracts/plugin-otlp';
 
 type Row={at:number;entry:TraceEntry};
 type SavedRow={at:number;payload:string|null};

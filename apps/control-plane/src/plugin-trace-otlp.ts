@@ -1,7 +1,5 @@
-import {request} from 'node:http';
-import {setTimeout as delay} from 'node:timers/promises';
+import {LoopbackOtlp} from '@mcp-suite/control-contracts/plugin-otlp';
 import type {TraceEntry} from './plugin-gateway-trace.js';
-import {TraceQueue} from './plugin-trace-queue.js';
 
 type Event={entry:TraceEntry;spanId:string};
 
@@ -31,73 +29,11 @@ function span({entry,spanId}:Event){
     attributes:attributes(values),status:{code:['failed','upstream_error','tool_error'].includes(entry.status)?2:0}};
 }
 
-type Reply={accepted:number}|{retryAfterMs:number};
-function post(endpoint:URL,body:string,count:number,signal:AbortSignal){
-  return new Promise<Reply>((resolve,reject)=>{
-    // No redirects, ambient proxy or inherited application headers.
-    const req=request(endpoint,{method:'POST',agent:false,signal,headers:{'Content-Type':'application/json',
-      'Content-Length':Buffer.byteLength(body)}},res=>{
-      res.on('error',reject);
-      const status=res.statusCode??0;
-      if(status!==200){
-        const after=res.headers['retry-after'];
-        const retryAfterMs=after===undefined?0:/^\d+$/.test(after)?Number(after)*1000:Date.parse(after)-Date.now();
-        resolve([429,502,503,504].includes(status)?{retryAfterMs}:{accepted:0});
-        res.destroy();
-        return;
-      }
-      const parts:Buffer[]=[];
-      let bytes=0;
-      res.on('data',(part:Buffer)=>{
-        bytes+=part.length;
-        if(bytes>8192){resolve({accepted:0});res.destroy();return;}
-        parts.push(part);
-      });
-      res.once('end',()=>{
-        try{
-          if(res.headers['content-type']?.split(';')[0].trim().toLowerCase()!=='application/json')throw Error();
-          const data=JSON.parse(Buffer.concat(parts).toString('utf8'));
-          const partial=data?.partialSuccess;
-          if(!data||typeof data!=='object'||Array.isArray(data)||
-            partial!==undefined&&(!partial||typeof partial!=='object'||Array.isArray(partial)))throw Error();
-          const rejected=partial?.rejectedSpans??'0';
-          if((typeof rejected!=='string'&&typeof rejected!=='number')||
-            !/^[0-9]+$/.test(String(rejected))||Number(rejected)>count)throw Error();
-          resolve({accepted:count-Number(rejected)});
-        }catch{resolve({accepted:0});}
-      });
-    });
-    req.once('error',reject);
-    req.end(body);
-  });
-}
-
 export class TraceExporter {
-  private readonly endpoint?:URL;
-  private readonly queue=new TraceQueue<Event>(batch=>this.send(batch));
-  constructor(value:string){
-    // Only an explicitly configured numeric loopback collector is eligible.
-    if(/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}\/v1\/traces$/.test(value)&&URL.canParse(value))this.endpoint=new URL(value);
-  }
-  get enabled(){return Boolean(this.endpoint);}
-  append(entry:TraceEntry,spanId:string){this.queue.push({entry,spanId});}
-  status(){
-    const counters=this.queue.status();
-    return {...counters,mode:this.enabled?'loopback':'invalid',degraded:!this.enabled||counters.degraded};
-  }
-  close(){return this.queue.close();}
-
-  private async send(batch:Event[]){
-    if(!this.endpoint)return 0;
-    const body=JSON.stringify({resourceSpans:[{resource:{attributes:attributes({'service.name':'mcp-suite-control-plane'})},
-      scopeSpans:[{scope:{name:'mcp-suite.gateway'},spans:batch.map(span)}]}]});
-    const signal=AbortSignal.timeout(1200);
-    for(let attempt=0;attempt<2;attempt++){
-      const reply=await post(this.endpoint,body,batch.length,signal).catch(()=>({retryAfterMs:0}));
-      if('accepted' in reply)return reply.accepted;
-      if(attempt||signal.aborted||!Number.isFinite(reply.retryAfterMs)||reply.retryAfterMs>800)break;
-      await delay(Math.max(reply.retryAfterMs,150+Math.random()*100),undefined,{signal});
-    }
-    return 0;
-  }
+  private readonly sink:LoopbackOtlp<Event>;
+  constructor(value:string){this.sink=new LoopbackOtlp(value,'gateway',span);}
+  get enabled(){return this.sink.enabled;}
+  append(entry:TraceEntry,spanId:string){this.sink.append({entry,spanId});}
+  status(){return this.sink.status();}
+  close(){return this.sink.close();}
 }

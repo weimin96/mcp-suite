@@ -1,3 +1,4 @@
+import {BoundaryTraces} from '@mcp-suite/control-contracts/plugin-otlp';
 import {request} from 'node:http';
 import {isAbsolute} from 'node:path';
 import {Fault} from './model.js';
@@ -9,15 +10,29 @@ export type RunnerFence={id:string;owner:string;revision:number};
 export const runnerFence=(r:RuntimeRecord):RunnerFence=>({id:r.registration.manifest.id,owner:r.owner,revision:r.revision});
 export type DockerBackend=PluginDockerDriver|PluginRunnerClient;
 export class PluginRunnerClient {
-  constructor(readonly socket:string,readonly managesResources:boolean){
+  static fromEnvironment(socket:string,managed:boolean,env:NodeJS.ProcessEnv){
+    return new PluginRunnerClient(socket,managed,env.MCP_CONTROL_TRACE_OTLP);
+  }
+  private readonly telemetry:BoundaryTraces;
+  constructor(readonly socket:string,readonly managesResources:boolean,endpoint?:string){
+    this.telemetry=new BoundaryTraces(endpoint,'client');
     if(!isAbsolute(socket)||Buffer.byteLength(socket)>100||/[\x00-\x1f]/.test(socket))throw Error('Runner socket 须为有效的绝对路径');
   }
-  close(){}
-  private invoke<T>(method:string,args:unknown,timeout=120_000,signal?:AbortSignal):Promise<T>{
+  close(){return this.telemetry.close();}
+  traceStatus(){return this.telemetry.status();}
+  private async invoke<T>(method:string,args:unknown,timeout=120_000,signal?:AbortSignal):Promise<T>{
+    const span=this.telemetry.start(method);
+    try{
+      const result=await this.rpc<T>(method,args,timeout,signal,span?.traceparent);
+      span?.finish();
+      return result;
+    }catch(error){span?.finish(true);throw error;}
+  }
+  private rpc<T>(method:string,args:unknown,timeout:number,signal?:AbortSignal,traceparent?:string):Promise<T>{
     return new Promise((resolve,reject)=>{
       const payload=JSON.stringify({method,args});
       if(Buffer.byteLength(payload)>256*1024)return reject(new Fault(413,'Runner 请求超过限制'));
-      const req=request({socketPath:this.socket,path:'/v1/operation',method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(payload)},signal:signal?AbortSignal.any([signal,AbortSignal.timeout(timeout)]):AbortSignal.timeout(timeout)},res=>{
+      const req=request({socketPath:this.socket,path:'/v1/operation',method:'POST',headers:{...(traceparent&&{traceparent}),'content-type':'application/json','content-length':Buffer.byteLength(payload)},signal:signal?AbortSignal.any([signal,AbortSignal.timeout(timeout)]):AbortSignal.timeout(timeout)},res=>{
         let size=0;const chunks:Buffer[]=[];
         res.on('data',chunk=>{size+=chunk.length;if(size>256*1024){req.destroy();reject(new Fault(503,'Runner 响应超过限制'));}else chunks.push(chunk);});
         res.on('error',()=>reject(new Fault(503,'Runner 响应中断')));
