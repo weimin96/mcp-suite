@@ -5,6 +5,7 @@ React + TypeScript + Tailwind CSS 4 + shadcn/ui，使用 Vite 构建。依赖统
 - `hooks/use-resource.ts`：统一请求生命周期、取消过期读取、刷新、轮询和提交互斥。
 - `lib/api.ts`：管理 API 请求与类型；管理令牌仅保存在内存中。
 - `features`：领域页面；组件不得直接重复实现通用控件或绕过请求层。
-- `features/legacy.tsx`：插件管理的临时迁移边界，仍由原控制器处理签名升级、运行态、配置快照、凭据及资源操作。后续迁移应保留并发保护和审批语义，替换后删除旧模块，不新增第二套业务控制器。
+- `features/plugins`：插件管理、配置、授权、资源、监控、仓库及版本升级的 React 领域组件；共用原有管理版本快照和请求取消控制器。MCP Apps 沙箱宿主仍与 SDK 开发工作台共用同一实现。
+- `components/data-controls.tsx`：数据表格、分页、文件上传、复制字段与键值详情。
 
 根目录执行 `npm run build:control-plane` 构建前后端；`npm run dev:control-plane` 构建管理端后启动服务；`npm run test:admin:browser` 执行隔离浏览器回归（需要 agent-browser）。前端产物位于 `public/react-admin`，由现有 control-plane 同源提供，不新增独立运行服务。

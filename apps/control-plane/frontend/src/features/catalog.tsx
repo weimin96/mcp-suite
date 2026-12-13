@@ -7,7 +7,7 @@ import {Checkbox} from '@/components/ui/checkbox'
 import {ConfirmButton,EmptyState,ErrorNotice,Field,Loading,PageHeader,Panel,SelectControl,StatusBadge} from '@/components/common'
 import {formatDate,productNames,type Request} from '@/lib/api'
 import {useAction,useResource} from '@/hooks/use-resource'
-import {type LeaveGuard} from './legacy'
+import {type LeaveGuard} from '@/hooks/use-leave-guard'
 import {cn} from '@/lib/utils'
 type History={items:{revision:number;publishedAt:string;restoredFrom:number|null}[];nextBefore:number|null}
 type CatalogState={product:MapProduct;draft:{revision:number;tree:DefaultLayerTree;updatedAt:string|null};publishedRevision:number;draftMatchesPublished:boolean;history:History}

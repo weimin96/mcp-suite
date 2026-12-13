@@ -44,3 +44,16 @@
   button:not(:disabled) {cursor:pointer}
   [hidden] {display:none!important}
 }
+
+/* Shared SDK preview renderer owns its isolated iframe/message protocol. */
+@layer components {
+ .shared-app-preview details { @apply grid gap-2; }
+ .shared-app-preview summary { @apply cursor-pointer font-medium; }
+ .shared-app-preview details > :not(summary) { @apply mt-2; }
+ .shared-app-preview label { @apply grid gap-1; }
+ .shared-app-preview input, .shared-app-preview select { @apply h-9 w-full rounded-md border border-input bg-background px-3 text-sm min-w-0; }
+ .shared-app-preview button { @apply inline-flex items-center justify-center rounded-md border bg-background px-3 py-2 text-sm font-medium hover:bg-accent disabled:opacity-50 mr-2; }
+ .shared-app-preview .plugin-app-preview { @apply w-full h-96 rounded border; }
+ .shared-app-preview pre { @apply whitespace-pre-wrap break-all max-h-64 overflow-auto bg-muted p-2 text-xs; }
+ .shared-app-preview .plugin-app-approval { @apply rounded border p-3; }
+}

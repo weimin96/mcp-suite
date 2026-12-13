@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 
 type Read={signal:AbortSignal;active():boolean;finish():void};
-const {latestRead}=await import(new URL('../public/latest-read.js',import.meta.url).href) as {
+const {latestRead}=await import(new URL('../frontend/src/features/plugins/latest-read.ts',import.meta.url).href) as {
   latestRead(scope:{read?:AbortController},isVisible?:()=>boolean):Read;
 };
 

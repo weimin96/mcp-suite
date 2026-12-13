@@ -1,25 +1,29 @@
-import {latestRead} from '../latest-read.js';
+import type {Controller,Detail,Request} from './types'
+import {latestRead} from './latest-read.js';
 import {pluginClient} from './api.js';
 
-export const isConflict=error=>error?.status===412||error?.status===428;
+export const isConflict=(error:unknown)=>!!error&&typeof error==='object'&&'status' in error&&(error.status===412||error.status===428);
 
 // Transient reads belong to one page or one selected registration. Mutation
 // ownership survives an A -> B -> A selection cycle until the first task settles.
-export function pluginSession(request,parts){
+export function pluginSession(request:Request):Controller{
   const controller=new AbortController();
-  const pending=new Set();
-  const state={
-    api:pluginClient(request,controller.signal),parts,records:[],reads:new Map(),
+  const pending=new Set<string>();
+  const state:Controller={
+    api:pluginClient(request,controller.signal),records:[],reads:new Map(),
     active:detail=>!controller.signal.aborted&&(!detail||state.detail===detail&&!detail.controller.signal.aborted),
     read(name,detail){
       const slots=(detail??state).reads;
       if(!slots.has(name))slots.set(name,{});
-      return latestRead(slots.get(name),()=>state.active(detail));
+      return latestRead(slots.get(name)!,()=>state.active(detail));
+    },
+    cancelRead(name,detail){
+      const slots=(detail??state).reads;const slot=slots.get(name);slot?.read?.abort();slots.delete(name);
     },
     select(record,fields={}){
       state.clear();
       const controller=new AbortController();
-      const detail={...fields,id:record.manifest.id,record,controller,reads:new Map(),
+      const detail:Detail={...fields,id:record.manifest.id,record,controller,reads:new Map(),
         grantTargets:new Map(state.records.map(item=>[item.manifest.id,item])),
         api:state.api.plugin(record,controller.signal)};
       state.detail=detail;
@@ -38,7 +42,7 @@ export function pluginSession(request,parts){
       detail.controller.abort();
       detail.showConflict?.();
     },
-    async transaction(detail,task){
+    async transaction<T>(detail:Detail,task:()=>Promise<T>){
       if(!state.active(detail))return;
       if(pending.has(detail.id))throw Error('该插件有操作正在执行，请稍后再试');
       pending.add(detail.id);

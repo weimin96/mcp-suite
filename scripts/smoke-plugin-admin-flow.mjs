@@ -43,6 +43,11 @@ async function eventually(label,check){
   throw Error('Timed out waiting for '+label);
 }
 async function confirmAction(name){
+  if(name!=='重新加载'){
+    await click(name);
+    await browser('wait','--fn',`(()=>{const b=[...document.querySelectorAll('[role=dialog] button')].find(e=>e.textContent==='确认');if(!b)return false;const r=b.getBoundingClientRect();return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()`);
+    await click('确认');return;
+  }
   // Keep the browser driver free to acknowledge the native confirm dialog.
   const scheduled=await evaluate('(()=>{const b=[...document.querySelectorAll("button")].find(el=>el.textContent==='+JSON.stringify(name)+'&&el.offsetWidth&&!el.disabled);if(!b)return false;setTimeout(()=>b.click(),25);return true;})()');
   assert.equal(scheduled,true,name+' not available');
@@ -129,6 +134,7 @@ async function exerciseTrace(){
   assert.equal(trace.plugins[0].pluginId,release);
   for(const secret of [marker,key,adminToken,upstreamToken])assert.ok(!JSON.stringify(trace).includes(secret));
   await browser('click','.plugin-traces>summary');
+  await browser('wait','[aria-label="追踪 ID"]');
   await browser('fill','[aria-label="追踪 ID"]',trace.traceId);
   await browser('click','.plugin-traces form button');
   await browser('wait','--fn','document.querySelectorAll(".plugin-trace").length===1');
@@ -280,6 +286,7 @@ async function exerciseRecovery({trace,key}){
   await click('升级验收');
   await browser('wait','.plugin-traces');
   await browser('click','.plugin-traces>summary');
+  await browser('wait','[aria-label="追踪 ID"]');
   await browser('wait','--text','启动恢复');
   await browser('fill','[aria-label="追踪 ID"]',trace.traceId);
   await browser('click','.plugin-traces form button');

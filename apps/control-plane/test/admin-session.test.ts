@@ -20,7 +20,7 @@ type Session={
   read(key:string,detail?:Detail):Read;select(record:Snapshot,fields?:{showConflict?():void}):Detail;
   transaction<T>(detail:Detail,task:()=>Promise<T>):Promise<T|undefined>;
 };
-const {pluginSession}=await import(new URL('../public/admin/state.js',import.meta.url).href) as {
+const {pluginSession}=await import(new URL('../frontend/src/features/plugins/state.ts',import.meta.url).href) as {
   pluginSession(send:(...args:Call)=>Promise<unknown>,parts:object):Session;
 };
 const plugin=(id='source',letter='a'):Snapshot=>({manifest:{id},owner:letter.repeat(32),configRevision:7});

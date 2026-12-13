@@ -33,7 +33,7 @@ export function StatusBadge({active,children}:{active:boolean;children:ReactNode
 }
 export function ConfirmButton({label,description,disabled,onConfirm,destructive=false}:{label:string;description:string;disabled?:boolean;onConfirm:()=>void;destructive?:boolean}){
   const [open,setOpen]=useState(false)
-  return <Dialog open={open} onOpenChange={setOpen}><DialogTrigger asChild><Button type="button" size="sm" variant="outline" disabled={disabled}>{label}</Button></DialogTrigger><DialogContent><DialogHeader><DialogTitle>{label}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={()=>setOpen(false)}>取消</Button><Button type="button" variant={destructive?'destructive':'default'} onClick={()=>{setOpen(false);onConfirm()}}>确认</Button></DialogFooter></DialogContent></Dialog>
+  return <Dialog open={open} onOpenChange={setOpen}><DialogTrigger asChild><Button type="button" size="sm" variant="outline" disabled={disabled}>{label}</Button></DialogTrigger><DialogContent><DialogHeader><DialogTitle>{label}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={()=>setOpen(false)}>取消</Button><Button type="button" variant={destructive?'destructive':'default'} disabled={disabled} onClick={()=>{setOpen(false);onConfirm()}}>确认</Button></DialogFooter></DialogContent></Dialog>
 }
 export function IssuedValue({label,value,onDismiss,inputId,dismissId}:{label:string;value:string;onDismiss:()=>void;inputId?:string;dismissId?:string}){
   const [copied,setCopied]=useState(false)
@@ -41,6 +41,6 @@ export function IssuedValue({label,value,onDismiss,inputId,dismissId}:{label:str
   return <Panel title={label}><div className="flex flex-wrap gap-2"><Input id={inputId} aria-label={label} readOnly value={value} autoComplete="off" className="flex-1 min-w-48 font-mono" onFocus={e=>e.currentTarget.select()}/><Button type="button" variant="outline" onClick={async()=>{try{await navigator.clipboard.writeText(value);setCopied(true);setCopyError('')}catch{setCopyError('请选中并手动复制')}}}>{copied?<Check/>:<Copy/>}{copied?'已复制':'复制'}</Button><Button id={dismissId} type="button" variant="secondary" onClick={onDismiss}>已保存，隐藏</Button></div><ErrorNotice message={copyError}/></Panel>
 }
 
-export function SelectControl<T extends string>({value,options,onChange,label,disabled,id}:{value:T;options:readonly (readonly [T,string])[];onChange:(value:T)=>void;label:string;disabled?:boolean;id?:string}){
-  return <NativeSelect className="max-w-full" id={id} aria-label={label} value={value} disabled={disabled} onChange={e=>onChange(e.target.value as T)}>{options.map(([v,l])=><NativeSelectOption key={v} value={v}>{l}</NativeSelectOption>)}</NativeSelect>
+export function SelectControl<T extends string>({value,options,onChange,label,disabled,id,part}:{value:T;options:readonly (readonly [T,string])[];onChange:(value:T)=>void;label:string;disabled?:boolean;id?:string;part?:string}){
+  return <NativeSelect className="max-w-full" id={id} data-part={part} aria-label={label} value={value} disabled={disabled} onChange={e=>onChange(e.target.value as T)}>{options.map(([v,l])=><NativeSelectOption key={v} value={v}>{l}</NativeSelectOption>)}</NativeSelect>
 }

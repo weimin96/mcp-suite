@@ -8,7 +8,8 @@ import {ErrorNotice,Panel} from '@/components/common'
 import {KeysPage} from '@/features/keys'
 import {SharesPage} from '@/features/shares'
 import {MonitorPage} from '@/features/monitor'
-import {LegacyPage,type LeaveGuard} from '@/features/legacy'
+import {PluginsPage} from '@/features/plugins/page'
+import type {LeaveGuard} from '@/hooks/use-leave-guard'
 import {CatalogPage} from '@/features/catalog'
 import {ApiError,api,errorMessage,type Request,type Session} from '@/lib/api'
 import {cn} from '@/lib/utils'
@@ -43,7 +44,7 @@ function PageView({page,session,guard,onExpired}:{page:Page;session:Session;guar
     try{const data=await api<T>(session.credential,path,method,payload,combined,headers);combined.throwIfAborted();return data}
     catch(error){if(error instanceof ApiError&&error.status===401&&!combined.aborted)onExpired(session);throw error}
   },[session,scope,onExpired])
-  if(page==='/admin/plugins')return <LegacyPage kind="plugins" request={request} products={session.products} guard={guard}/>
+  if(page==='/admin/plugins')return <PluginsPage request={request} guard={guard}/>
   if(page==='/admin/default-layers')return <CatalogPage request={request} products={session.products} guard={guard}/>
   if(page==='/admin/monitor')return <MonitorPage request={request} products={session.products}/>
   if(page==='/admin/shares')return <SharesPage request={request}/>
