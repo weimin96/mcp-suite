@@ -55,6 +55,9 @@ export function pluginRuntimeOptions(env: NodeJS.ProcessEnv): PluginRuntimeOptio
   const upgradeBackupDir=env.MCP_CONTROL_UPGRADE_BACKUP_DIR||undefined;
   if(upgradeBackupDir&&!isAbsolute(upgradeBackupDir))throw Error('升级备份目录须为绝对路径');
   const runnerSocket=env.MCP_CONTROL_RUNNER_SOCKET||undefined;
+  const desktop=env.MCP_CONTROL_DOCKER_DESKTOP;
+  if(desktop!==undefined&&desktop!=='0'&&desktop!=='1')throw Error('MCP_CONTROL_DOCKER_DESKTOP 须为 0 或 1');
+  if(desktop==='1'&&(!runnerSocket||enabled!=='1'))throw Error('MCP_CONTROL_DOCKER_DESKTOP 需要启用容器管理和独立 Runner');
   if(runnerSocket&&enabled!=='1')throw Error('独立 Runner 需要启用容器管理');
   return {
     upgradeBackupDir,backupEnv:env,egressPolicy:readEgressPolicy(env.MCP_CONTROL_PRIVATE_EGRESS),
@@ -86,11 +89,16 @@ function same(a: {owner: string; revision: number}, b: RuntimeRecord) {
   return a.owner === b.owner && a.revision === b.revision;
 }
 
-function targets(manifest: PluginManifest, upstreamToken?: string, hostPort?: number) {
+function targets(manifest: PluginManifest, upstreamToken?: string, hostPort?: number, desktop=false) {
   const {runtime, capabilities} = manifest;
   const hasMcp = capabilities.includes('mcp');
   const hasApp = capabilities.includes('app');
-  const relative = (path: string) => 'http://127.0.0.1:' + hostPort + (path.startsWith('/') ? path : '/' + path);
+  // The Runner only returns the inspected loopback port. No authority or
+  // hostname is accepted from the plugin manifest or RPC response.
+  if(runtime.kind==='container'&&(hostPort===undefined||!Number.isSafeInteger(hostPort)||hostPort<1||hostPort>65535))
+    throw new Fault(503,'插件容器没有有效的随机回环端口');
+  const host=desktop?'host.docker.internal':'127.0.0.1';
+  const relative = (path: string) => 'http://' + host + ':' + hostPort + (path.startsWith('/') ? path : '/' + path);
   const mcpUrl = hasMcp ? runtime.kind === 'remote' ? runtime.url : relative(runtime.mcpPath ?? '/mcp') : undefined;
   const appUrl = hasApp ? runtime.kind === 'remote' ? runtime.appUrl : relative(runtime.appPath ?? '/') : undefined;
   if (!mcpUrl && !appUrl) throw new Fault(503, '插件未声明可用的服务地址');
@@ -320,7 +328,7 @@ export class PluginRuntimeController {
         hostPort=outcome.hostPort;configuration=outcome.configuration;
       }
       if(manifest.runtime.kind==='remote'&&desiredState==='enabled')configuration=this.config.runtime(id);
-      const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort);
+      const {target, healthUrl} = targets(manifest, configuration?.upstreamToken, hostPort, docker?.desktopLoopback);
       // A user-bound legacy adapter can only be tested using a user's key.
       // All native plugins, signed versions and explicit readiness contracts
       // must pass the protocol gate, including manually activated versions.

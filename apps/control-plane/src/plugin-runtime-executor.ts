@@ -15,6 +15,7 @@ type ResourceKind = ManagedResource['kind'];
  * executor owns the side effects; a remote executor must recheck the fence. */
 export interface RuntimeExecutor {
   readonly managesResources: boolean;
+  readonly desktopLoopback?: boolean;
   inspect(): Promise<string>;
   apply(record: Registration, env: Record<string,string>, resources: ManagedResource[], current: Fence): Promise<number>;
   stop(record: Registration, resources: ManagedResource[], current: Fence): Promise<void>;
@@ -41,6 +42,7 @@ export function runtimeExecutor(backend:DockerBackend | undefined, store:Store,
   // deliberately carries no manifest, network policy or Docker arguments.
   if ('stopRecord' in backend) return {
     ...common,
+    desktopLoopback:env.MCP_CONTROL_DOCKER_DESKTOP==='1',
     apply:(record,values,resources) => backend.apply(runnerFence(record),values,resources),
     async stop(record) {await backend.stopRecord(runnerFence(record));},
     checkpoint:(record,_root,operationId,signal) => backend.checkpoint(runnerFence(record),operationId,signal),
