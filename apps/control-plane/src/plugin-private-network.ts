@@ -1,3 +1,4 @@
+import {legacyBridgeName} from './plugin-docker-guard.js';
 import {Fault} from './model.js';
 import type {DockerOperation} from './plugin-managed-resources.js';
 const OWNER='io.mcp-suite.private.owner';
@@ -89,7 +90,7 @@ export class PrivateNetwork {
 const OUTBOUND_OWNER='io.mcp-suite.outbound.owner';
 const outboundName=(owner:string)=>'mcp-outbound-'+owner;
 export class OutboundNetwork {
-  constructor(private readonly command:DockerOperation){}
+  constructor(private readonly command:DockerOperation,private readonly legacy=false){}
   private name(owner:string){
     if(!ownerPattern.test(owner))throw new Fault(503,'插件出站网络归属无效');
     return outboundName(owner);
@@ -98,10 +99,14 @@ export class OutboundNetwork {
     const name=this.name(owner);
     const existing=await this.command('无法读取插件出站网络',['network','ls','--quiet','--filter','name=^'+name+'$']);
     if(!existing){
-      check();await this.command('无法创建插件出站网络',['network','create','--driver','bridge','--label',OUTBOUND_OWNER+'='+owner,name]);
+      check();await this.command('无法创建插件出站网络',['network','create','--driver','bridge','--label',OUTBOUND_OWNER+'='+owner,...(this.legacy?['--opt','com.docker.network.bridge.name='+legacyBridgeName(owner)]:[]),name]);
     }
     const proof=await this.command('无法核对插件出站网络',['network','inspect','--format','{{.Driver}} {{.Internal}} {{index .Labels "'+OUTBOUND_OWNER+'"}}',name]);
     if(proof!=='bridge false '+owner)throw new Fault(503,'插件出站网络归属校验失败');
+    if(this.legacy){
+      const bridge=await this.command('无法核对旧版 Docker 网桥',['network','inspect','--format','{{index .Options "com.docker.network.bridge.name"}} {{.EnableIPv6}}',name]);
+      if(bridge!==legacyBridgeName(owner)+' false')throw new Fault(503,'旧版 Docker 网桥缺少隔离防护');
+    }
     return name;
   }
   async remove(owner:string,check:()=>void){

@@ -22,7 +22,7 @@ EXPOSE 9120
 CMD ["node","dist/main.js"]
 
 # Optional managed deployment includes the Docker CLI, not a Docker daemon.
-FROM docker:29-cli AS docker-cli
+FROM docker:27-cli AS docker-cli
 FROM runtime AS managed
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 FROM runtime AS standard

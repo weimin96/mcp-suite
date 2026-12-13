@@ -61,6 +61,11 @@ services:
       - control-data:/var/lib/mcp-control
       - runner-ipc:/run/mcp-runner
       - type: bind
+        source: "${MCP_CONTROL_LEGACY_GUARD_DIR:-./legacy-guard}"
+        target: /run/mcp-suite-legacy-guard
+        read_only: true
+        bind: {create_host_path: true}
+      - type: bind
         source: "${MCP_CONTROL_DOCKER_SOCKET:-/var/run/docker.sock}"
         target: /var/run/docker.sock
         bind: {create_host_path: false}

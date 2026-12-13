@@ -11,6 +11,7 @@ import {PLUGIN_RESOURCE_LIMITS,isLocalPluginImage,type OfflineImage,type PluginR
 import {Fault} from './model.js';
 import {PrivateEgress,type EgressRoute} from './plugin-egress.js';
 import {PrivateNetwork,OutboundNetwork} from './plugin-private-network.js';
+import {checkLegacyLoopbackGuard} from './plugin-docker-guard.js';
 import {PluginManagedResources,type ManagedImages,type ManagedResource} from './plugin-managed-resources.js';
 
 const OWNER = 'io.mcp-suite.runtime.owner';
@@ -58,8 +59,9 @@ export function localDocker(env:NodeJS.ProcessEnv,flags=dockerFlags(env)){
 
 export class PluginDockerDriver {
   private cliConfig?: string;
+  private legacyEngine=false;
 
-  constructor(private readonly socket: string, private readonly run: DockerCommand = runDocker, private readonly managedImages?:ManagedImages,private readonly offline=false) {
+  constructor(private readonly socket: string, private readonly run: DockerCommand = runDocker, private readonly managedImages?:ManagedImages,private readonly offline=false,private readonly legacyGuard=checkLegacyLoopbackGuard) {
     if (!/^unix:\/\/\/[^\s?#]+$/.test(socket)) {
       throw new Error('MCP_CONTROL_PLUGIN_DOCKER_HOST 须为本机 unix:/// 形式的 Docker 地址');
     }
@@ -84,7 +86,7 @@ export class PluginDockerDriver {
   get managesResources(){return this.managedImages!==undefined;}
   private resourceDriver(){
     if(!this.managedImages)throw new Fault(503,'未启用 Docker 托管资源');
-    return new PluginManagedResources(this.command.bind(this),this.managedImages);
+    return new PluginManagedResources(this.command.bind(this),this.managedImages,this.legacyEngine);
   }
   async ensureResources(owner:string,resources:ManagedResource[],check:()=>void){
     return resources.length?this.resourceDriver().ensure(owner,resources,check):undefined;
@@ -97,10 +99,12 @@ export class PluginDockerDriver {
     const output = await this.command('Docker 守护进程不可用', ['info','--format','{{.ID}} {{.ServerVersion}}']);
     const [id, version] = output.split(/\s+/);
     if (!id || !version || !/^[A-Za-z0-9:_-]{1,128}$/.test(id)) throw new Fault(503, 'Docker 守护进程身份不可用');
-    // Older engines can expose a published localhost port to hosts on the same L2 network.
-    if (!/^\d+\./.test(version) || Number(version.split('.')[0]) < 28) {
-      throw new Fault(503, '容器管理需要 Docker Engine 28 或更新版本');
-    }
+    const match=/^(\d+)\.(\d+)(?:\.|$)/.exec(version);
+    if(!match||Number(match[1])<20||Number(match[1])===20&&Number(match[2])<10)
+      throw new Fault(503,'容器管理需要 Docker Engine 20.10 或更新版本');
+    const legacy=Number(match[1])<28;
+    if(legacy)await this.legacyGuard(id);
+    this.legacyEngine=legacy;
     return id;
   }
 
@@ -290,8 +294,9 @@ export class PluginDockerDriver {
     const memory=resources?.memoryMiB??PLUGIN_RESOURCE_LIMITS.memoryMiB.default;
     if(!Number.isSafeInteger(cpu)||cpu<1||cpu>PLUGIN_RESOURCE_LIMITS.cpuMillis.max||!Number.isSafeInteger(memory)||memory<1||memory>PLUGIN_RESOURCE_LIMITS.memoryMiB.max)throw new Fault(503,'插件资源配额超出平台限制');
     const isolation=new PrivateNetwork(this.command.bind(this));
+    if(privateMode&&this.legacyEngine)throw new Fault(503,'私有隔离网络需要 Docker Engine 28 或更新版本');
     if(privateMode){assertCurrent();markAttempted();network=await isolation.network(owner,assertCurrent);await new PrivateEgress(this.command.bind(this)).ensure(owner,revision,egress,assertCurrent);}
-    else if(!network){assertCurrent();markAttempted();network=await new OutboundNetwork(this.command.bind(this)).ensure(owner,assertCurrent);}
+    else if(!network){assertCurrent();markAttempted();network=await new OutboundNetwork(this.command.bind(this),this.legacyEngine).ensure(owner,assertCurrent);}
     const expectedNetwork=network;
     const conforms=async(id:string,running:boolean)=>{
       const proof=await this.command('无法核对插件网络及配额',['container','inspect','--format','{{.HostConfig.NetworkMode}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{json .NetworkSettings.Networks}}',id]);

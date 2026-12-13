@@ -1,4 +1,5 @@
 import {randomBytes,createHash} from 'node:crypto';
+import {legacyBridgeName} from './plugin-docker-guard.js';
 import {Fault} from './model.js';
 import type {ResourceKind} from './plugin-resource-address.js';
 
@@ -15,16 +16,20 @@ const ownerPattern=/^[a-f0-9]{32}$/;
 const secretPattern=/^[a-f0-9]{64}$/;
 
 export class PluginManagedResources {
-  constructor(private readonly command:DockerOperation,private readonly images:ManagedImages){}
+  constructor(private readonly command:DockerOperation,private readonly images:ManagedImages,private readonly legacy=false){}
   private async network(owner:string,check:()=>void){
     if(!ownerPattern.test(owner))throw new Fault(503,'托管资源归属无效');
     const network=managedNetwork(owner);
     const ids=await this.command('无法读取资源网络',['network','ls','--quiet','--no-trunc','--filter','name=^'+network+'$']);
     if(!ids){
-      check();await this.command('无法创建资源网络',['network','create','--driver','bridge','--label',LABEL+'='+owner,network]);
+      check();await this.command('无法创建资源网络',['network','create','--driver','bridge','--label',LABEL+'='+owner,...(this.legacy?['--opt','com.docker.network.bridge.name='+legacyBridgeName(owner,true)]:[]),network]);
     }
     const proof=await this.command('无法核对资源网络',['network','inspect','--format','{{.Driver}} {{index .Labels "'+LABEL+'"}}',network]);
     if(proof!=='bridge '+owner)throw new Fault(503,'资源网络归属校验失败');
+    if(this.legacy){
+      const bridge=await this.command('无法核对旧版 Docker 资源网桥',['network','inspect','--format','{{index .Options "com.docker.network.bridge.name"}} {{.EnableIPv6}}',network]);
+      if(bridge!==legacyBridgeName(owner,true)+' false')throw new Fault(503,'旧版 Docker 资源网桥缺少隔离防护');
+    }
     return network;
   }
   private async locate(owner:string,kind:ResourceKind){

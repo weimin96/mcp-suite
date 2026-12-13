@@ -3,7 +3,7 @@
 ## 运行方式
 
 控制面保持单实例 SQLite 注册表。容器运行时仅在显式设置
-`MCP_CONTROL_PLUGIN_DOCKER_ENABLED=1` 后启用，连接本机 Docker Engine 28+
+`MCP_CONTROL_PLUGIN_DOCKER_ENABLED=1` 后启用，连接本机 Docker Engine 20.10+（28 以下须启用 Linux 主机网络防护）
 的 Unix socket；远程 MCP 继续使用原来的远程登记方式。Docker socket 等价于主机管理权限，
 不得暴露给插件。推荐同机独立 Runner，通过私有 Unix socket 与控制面通信；托管
 Compose 不给控制面挂载 Docker socket。宿主机原生启动也可采用该模式。
@@ -149,7 +149,7 @@ node scripts/plugin-delivery.mjs verify /absolute/new-desktop-bundle
 包内含带 Docker CLI 的控制面镜像、PostgreSQL 16、Redis 7、备份辅助镜像和所指定的
 本地插件镜像。发布前须为客户目标 CPU 架构准备镜像。设置安装目录 `.env`，
 增加 `MCP_CONTROL_DOCKER_GID`（Docker socket 的数字 GID），可选
-`MCP_CONTROL_DOCKER_SOCKET`；需 Linux Docker Engine 28+ 与 Compose。
+`MCP_CONTROL_DOCKER_SOCKET`；需 Linux Docker Engine 20.10+ 与 Compose（28 以下须启用下述主机网络防护）。
 仅独立 Runner 挂载 Docker socket，网络模式为 none，不传管理员令牌或主密钥。
 控制面经共享 Unix socket 发起操作；双方仍共享控制数据卷，不是互不信任的多主机部署。
 标准托管包使用 Linux host 网络，默认管理端口、插件发布端口均绑定回环。
@@ -223,3 +223,26 @@ Docker 新建容器默认应用 1 CPU / 512 MiB 配额及独立出站 bridge；�
 MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin-container.mjs
 MCP_SMOKE_LICENSE_STOP=1 MCP_SMOKE_MANAGED_RESOURCES=1 node scripts/smoke-plugin-container.mjs
 ```
+
+
+### Docker Engine 20.10–27 兼容部署（原生 Linux）
+
+Docker 28 以前的回环端口发布存在同二层网络越界访问问题。不能仅放宽版本检查。
+在 Docker 主机安装以下防护服务，保留 Docker 自身的 bridge 隔离、iptables 和资源配额配置：
+
+```sh
+sudo install -Dm755 deploy/legacy-docker-guard.py /usr/local/lib/mcp-suite/legacy-docker-guard.py
+sudo install -Dm644 deploy/legacy-docker-guard.service /etc/systemd/system/mcp-suite-legacy-guard.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now mcp-suite-legacy-guard.service
+```
+
+防护服务验证实际 Docker 守护进程身份和两条置顶防火墙规则：禁止非 lo 入站的
+127.0.0.0/8 流量，阻止非 MCP 网桥直接发起到 MCP 网桥的新连接。
+它不清空其他防火墙规则。Runner 必须只读挂载 `/run/mcp-suite-legacy-guard`，
+Compose 安装设置 `MCP_CONTROL_LEGACY_GUARD_DIR=/run/mcp-suite-legacy-guard`。
+每次托管操作核验实时 proof socket；缺失或不匹配时拒绝操作。旧引擎仅支持
+outbound 托管网络，不支持要求 isolated gateway mode 的 private 网络。
+迁移旧部署之前先停用插件，确认旧 daemon 归属清除且全部数据卷完整备份；
+不得直接修改数据库中的 daemon ID。新的旧版 Docker 网桥使用 mcps 前缀，
+现存不具备该保护的旧网桥须停用插件后重建，保留数据卷。

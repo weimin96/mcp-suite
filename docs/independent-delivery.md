@@ -48,7 +48,7 @@ DATABASE_MCP_REPO=/path/to/database-mcp npm run verify:release:local
 ### 构建端和 Linux 验收端分离
 
 默认托管包可以在有依赖缓存的机器上准备，再送到**同架构、全新、可丢弃**的原生
-Linux VM 或主机验证。验收端只需 Node.js 22.18+、Docker Engine 28+、Compose、
+Linux VM 或主机验证。验收端只需 Node.js 22.18+、Docker Engine 28+（完整私有网络门禁；20.10–27 的 outbound 部署需主机防护）、Compose、
 POSIX shell 和 SHA-256 工具，无需 npm install、编译工具、镜像仓库、Docker Desktop
 或 `host.docker.internal`。不要在生产机、共享 Docker 守护进程或已有客户数据的机器上执行。
 
