@@ -3,13 +3,14 @@ import {validatePluginManifest,type PluginManifest} from '@mcp-suite/control-con
 import {isLegacyPlugin} from '../compat/legacy-products.js';
 import {Fault} from '../model.js';
 import {PluginRepository} from '../plugins.js';
+import type {PluginPrecondition} from '../plugin-preconditions.js';
 import {runtimeVolumes} from '../plugin-runtime-volumes.js';
 import {upgradeStatus} from '../plugin-upgrade-operation.js';
 import {canonical,verifyReleaseProof} from '../plugin-trust.js';
 import {digest,unpackPluginArchive,type parsePluginReleasePackage} from '../plugin-release-package.js';
 
 type SignedPackage=ReturnType<typeof parsePluginReleasePackage>;
-export type RegistrationFence={readonly id:string;readonly owner:string|null};
+export type RegistrationFence={readonly id:string}&(PluginPrecondition|{readonly owner:null;readonly configRevision:null});
 export type ReleaseEntry={version:string;digest:string;signer:string;createdAt:string};
 
 /** Transaction-bound operations only. Network/Runner work must run outside
@@ -17,19 +18,24 @@ export type ReleaseEntry={version:string;digest:string;signer:string;createdAt:s
 export class ReleaseRepository {
   constructor(private readonly db:DatabaseSync){}
 
-  private snapshot(id:string){
+  private snapshot(id:string,expected?:RegistrationFence){
     const current=new PluginRepository(this.db).find(id);
-    return {current,registration:{id,owner:current?.owner??null}};
+    const registration:RegistrationFence=current?{id,owner:current.owner,configRevision:current.configRevision}:
+      {id,owner:null,configRevision:null};
+    if(expected&&(expected.id!==id||expected.owner!==registration.owner||expected.configRevision!==registration.configRevision))
+      throw new Fault(412,'插件登记或配置已变更，请刷新后重新导入');
+    // Global uploads have no :pluginId when HTTP middleware runs. Even a
+    // previously accepted registry request can race a later upgrade.
+    if(current&&this.busy(id))throw new Fault(409,'插件正在升级');
+    return {current,registration};
   }
 
   registration(id:string):RegistrationFence {return this.snapshot(id).registration;}
 
   private existing(pkg:SignedPackage,install:boolean,expected?:RegistrationFence) {
     const {id,version}=pkg.manifest;
-    const {current,registration}=this.snapshot(id);
-    if(expected&&(expected.id!==id||registration.owner!==expected.owner))
-      throw new Fault(412,'插件登记已变更，请刷新后重新导入');
-    if(!registration.owner){
+    const {current,registration}=this.snapshot(id,expected);
+    if(!current){
       if(!install)throw new Fault(404,'插件登记不存在');
       if(isLegacyPlugin(id))throw new Fault(409,'内置产品须通过原产品迁移入口登记');
     }

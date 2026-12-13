@@ -94,7 +94,7 @@ test('catalog: proof repair is byte-identical and a corrupt archive or manifest 
   assert.deepEqual(await (await request(path+'/overview')).json(),overview);
 });
 
-test('catalog: delayed registry reply cannot attach a release to a replacement registration',async t=>{
+for(const change of ['registration','revision'])test('catalog: delayed registry reply cannot cross a changed '+change,async t=>{
   const {request,release}=await fixture(t);
   const first=release('1.0.0'),next=release('1.1.0');
   const entered=latch(),resume=latch();
@@ -108,10 +108,18 @@ test('catalog: delayed registry reply cannot attach a release to a replacement r
   const old=await (await request(path+'/state')).json();
   const fetchPending=request(path+'/1.1.0/fetch',{});
   await Promise.race([entered.pending,new Promise((_,reject)=>setTimeout(()=>reject(Error('registry did not receive fetch')),4000).unref())]);
-  assert.equal((await request('plugins/'+id,undefined,pluginManagementTag(old),'DELETE')).status,204);
-  assert.equal((await request('plugin-packages',{package:first.envelope})).status,201);
+  if(change==='registration'){
+    assert.equal((await request('plugins/'+id,undefined,pluginManagementTag(old),'DELETE')).status,204);
+    assert.equal((await request('plugin-packages',{package:first.envelope})).status,201);
+  }else{
+    assert.equal((await request('plugins/'+id+'/desired-state',{desiredState:'enabled'},pluginManagementTag(old),'PUT')).status,200);
+  }
   const current=await (await request(path+'/state')).json();
-  assert.notEqual(old.owner,current.owner);assert.equal(old.configRevision,current.configRevision);
+  if(change==='registration'){
+    assert.notEqual(old.owner,current.owner);assert.equal(old.configRevision,current.configRevision);
+  }else{
+    assert.equal(old.owner,current.owner);assert.ok(current.configRevision>old.configRevision);
+  }
   resume.release();
   assert.equal((await fetchPending).status,412);
   assert.equal((await request(path+'/1.1.0/package')).status,404);
@@ -173,7 +181,7 @@ async function shadowFixture(t:TestContext){
   const shadowPath=(i:number)=>path+'/'+packages[i].manifest.version+'/shadow';
   const body=(i:number)=>({baselineDigest:packages[0].digest,candidateDigest:packages[i].digest,samples:[{tool:'echo',fields:['text']}]});
   const shadow=(i:number,payload:unknown=body(i))=>request(shadowPath(i),payload,tag);
-  return {store,request,entered,resume,received,tag,shadowPath,body,shadow};
+  return {store,request,release,entered,resume,received,tag,shadowPath,body,shadow};
 }
 
 test('shadow samples: only bounded field sets at the exact signed pair and registration may reach the candidate',async t=>{
@@ -240,4 +248,22 @@ test('shadow samples: an in-flight probe cannot return a green report after the 
   assert.equal((await response.json()).regression,undefined);
   assert.ok(store.getPluginRuntime(id).revision>initial.revision);
   assert.equal(store.pluginUpgrade(id),null);
+});
+
+test('catalog: global package uploads and deferred imports cannot bypass an active signed upgrade',async t=>{
+  const {store,request,release,entered,resume,tag}=await shadowFixture(t);
+  const catalog=new ReleaseCatalog(store),incoming=release('2.0.0');
+  const pkg=parsePluginReleasePackage(incoming.envelope),deferred=catalog.preflight(pkg);
+  const pending=request(path+'/upgrade',{version:'1.5.0',confirmBackwardCompatible:true},tag);
+  try{
+    await Promise.race([entered.pending,new Promise((_,reject)=>setTimeout(()=>reject(Error('upgrade not reached')),4000).unref())]);
+    assert.equal(store.pluginUpgrade(id)?.status,'running');
+    const during=await request('plugin-packages',{package:incoming.envelope});
+    assert.equal(during.status,409);
+    assert.throws(()=>catalog.preflight(pkg),{status:409});
+    assert.throws(()=>catalog.save(pkg,true,deferred),{status:412});
+    assert.equal((await request(path+'/2.0.0/package')).status,404);
+  }finally{resume.release();await pending;}
+  assert.equal((await pending).status,200);
+  assert.equal((await request('plugin-packages',{package:incoming.envelope})).status,201);
 });
