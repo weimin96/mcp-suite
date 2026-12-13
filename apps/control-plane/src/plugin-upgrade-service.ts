@@ -93,7 +93,7 @@ export class UpgradeService {
     });
   }
 
-  async shadow(id:string,version:string,expected:PluginPrecondition){
+  async shadow(id:string,version:string,expected:PluginPrecondition,inspect?:(before:ReadinessProof,candidate:ReadinessProof)=>void){
     // Only authenticated, signed, same-origin remote registrations. Never
     // start a second process over a live data volume or send business calls.
     const {target}=this.preflight(id,version,expected,'shadow');
@@ -104,6 +104,8 @@ export class UpgradeService {
       const candidate=await this.controller.shadow(id,target);
       this.preflight(id,version,expected,'shadow');
       const proof=diffResult(before,candidate);
+      // Diagnostics cannot mutate the live proof used by admission/routing.
+      if(inspect)inspect(structuredClone(before),structuredClone(candidate));
       return {...expected,version,proof,compatible:!proof.toolDiff.incompatible.length&&!proof.toolDiff.removed.length};
     } finally {this.shadows.delete(id);}
   }
