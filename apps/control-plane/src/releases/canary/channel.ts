@@ -2,16 +2,18 @@ import {digest,fingerprintToolSchema,isMcpToolName,type ToolShape} from '@mcp-su
 import {object,PROTOCOLS,readRpc,supported} from '../../plugin-gateway-protocol.js';
 import {discard,upstreamSession} from '../../plugin-gateway-transport.js';
 import type {Slot} from './sandbox.js';
-import type {Sample} from './review.js';
+import {fields,type Sample} from './review.js';
 
 const initialize={protocolVersion:PROTOCOLS[0],capabilities:{},clientInfo:{name:'signed-read-only-canary',version:'1.0.0'}};
 
 // Prove the fixture actually consumes the disposable upstream credential.
 // Only this unauthenticated bootstrap probe tolerates connection-refused startup.
 export async function checkCredential(slot:Slot){
-  const reply=await slot.exchange({anonymous:true,body:{jsonrpc:'2.0',id:0,method:'initialize',params:initialize}});
-  discard(reply);
-  if(reply.status!==401&&reply.status!==403)throw Error('missing_slot_authentication');
+  for(const probe of ['anonymous','invalid'] as const){
+    const reply=await slot.exchange({probe,body:{jsonrpc:'2.0',id:0,method:'initialize',params:initialize}});
+    discard(reply);
+    if(reply.status!==401&&reply.status!==403)throw Error('missing_slot_authentication');
+  }
 }
 
 export async function connect(slot:Slot,samples:readonly Sample[]){
@@ -24,7 +26,10 @@ export async function connect(slot:Slot,samples:readonly Sample[]){
     const reply=await slot.exchange({session,protocol,body});
     try{
       const returned=upstreamSession(reply);
-      if(method==='initialize')session=returned;
+      if(method==='initialize'){
+        if(!returned)throw Error('missing_slot_session');
+        session=returned;
+      }
       else if(returned&&returned!==session)throw Error('unexpected_slot_session');
       if(notify){
         if(![202,204].includes(reply.status))throw Error('unconfirmed_slot_initialization');
@@ -61,7 +66,7 @@ export async function connect(slot:Slot,samples:readonly Sample[]){
         const annotations=object(tool.annotations);
         // Hints are a veto, never permission: the signed samples, immutable
         // image and real read-only, networkless sandbox are also mandatory.
-        if(trustedTools.has(name)&&(annotations?.readOnlyHint!==true||annotations.destructiveHint===true||
+        if(trustedTools.has(name)&&(annotations?.readOnlyHint!==true||annotations.destructiveHint!==undefined&&annotations.destructiveHint!==false||
           annotations.openWorldHint!==false))throw Error('unsafe_canary_tool');
         tools.set(name,fingerprintToolSchema(tool.inputSchema,tool.outputSchema));
       }
@@ -81,8 +86,10 @@ export async function connect(slot:Slot,samples:readonly Sample[]){
       await slot.check();
       const result=await rpc('tools/call',{name:sample.tool,arguments:sample.arguments});
       await slot.check();
-      const text=Array.isArray(result.content)&&result.content.length===1&&result.content[0]?.type==='text'?result.content[0].text:undefined;
-      if(result.isError!==undefined&&result.isError!==false||typeof text!=='string'||digest(Buffer.from(text))!==sample.expected)
+      const item=Array.isArray(result.content)&&result.content.length===1?result.content[0]:undefined;
+      if(Object.keys(result).some(key=>key!=='content'&&key!=='isError')||
+        result.isError!==undefined&&result.isError!==false||!fields(item,'type','text')||
+        item.type!=='text'||typeof item.text!=='string'||digest(Buffer.from(item.text))!==sample.expected)
         throw Error('sample_mismatch');
     };
     return {tools,invoke,close,session};

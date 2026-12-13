@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {runDocker} from '../../plugin-docker.js';
 import {requireVerified,type Review,type ReviewedSlot,type Side} from './review.js';
 
-export type Exchange={body?:unknown;session?:string;protocol?:string;anonymous?:true};
+export type Exchange={body?:unknown;session?:string;protocol?:string;probe?:'anonymous'|'invalid'};
 export interface Slot {
   readonly spec:ReviewedSlot;
   exchange(input:Exchange):Promise<Response>;
@@ -21,16 +21,17 @@ const bytes=64*1024;
 // relay receives a bounded request on stdin; neither secrets nor arguments
 // enter process argv. It never follows redirects or retries a business call.
 const relay=[
+  "import {randomBytes} from 'node:crypto';",
   "let raw='';for await(const b of process.stdin)raw+=b;",
-  "const {port,path,body,session,protocol,anonymous}=JSON.parse(raw);",
+  "const {port,path,body,session,protocol,probe}=JSON.parse(raw);",
   "const headers={'content-type':'application/json',accept:'application/json, text/event-stream'};",
-  "if(!anonymous)headers.authorization='Bearer '+process.env.MCP_UPSTREAM_TOKEN;",
+  "if(probe!=='anonymous')headers.authorization='Bearer '+(probe==='invalid'?randomBytes(32).toString('base64url'):process.env.MCP_UPSTREAM_TOKEN);",
   "if(session)headers['mcp-session-id']=session;",
   "if(protocol)headers['mcp-protocol-version']=protocol;",
   "const once=()=>fetch('http://127.0.0.1:'+port+path,{method:body?'POST':'DELETE',headers,redirect:'error',",
   "body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(3500)});",
   "let response;for(let n=0;;n++){try{response=await once();break;}catch(e){",
-  "if(!anonymous||n>=15||e.cause?.code!=='ECONNREFUSED')throw e;await new Promise(r=>setTimeout(r,100));}}",
+  "if(probe!=='anonymous'||n>=15||e.cause?.code!=='ECONNREFUSED')throw e;await new Promise(r=>setTimeout(r,100));}}",
   "const parts=[];let length=0;if(response.body)for await(const part of response.body){",
   "if((length+=part.byteLength)>65536)throw Error('limit');parts.push(part);}",
   "console.log(JSON.stringify({status:response.status,body:Buffer.concat(parts).toString('base64'),",
@@ -99,13 +100,18 @@ async function create(cmd:typeof runDocker,lease:string,side:Side,spec:ReviewedS
 
 /** This is an offline operator action, not an extension of the live Runner.
  * No access to the control DB, host paths, mounts or the product network. */
-export async function withSlots<T>(plan:Review,socket:string,run:(slots:Record<Side,Slot>)=>Promise<T>){
+export async function withSlots<T>(plan:Review,socket:string,run:(slots:Record<Side,Slot>)=>Promise<T>,signal?:AbortSignal){
   requireVerified(plan);
   if(!/^unix:\/\/\/[^\s?#]+$/.test(socket))throw Error('local_unix_socket_required');
   const cfg=await mkdtemp(join(tmpdir(),'canary-docker-'));
-  const cmd:typeof runDocker=async(args,input,timeout)=>{
+  const docker:typeof runDocker=async(args,input,timeout)=>{
     try{return await runDocker(['--config',cfg,'--host',socket,...args],input,timeout);}
     catch{throw Error('docker_'+args[0]+(args[0]==='container'?'_'+args[1]:'')+'_failed');}
+  };
+  // Cancel admission and new exchanges, never the supervisor's teardown.
+  const cmd:typeof runDocker=async(args,input,timeout)=>{
+    signal?.throwIfAborted();
+    return docker(args,input,timeout);
   };
   const lease=randomBytes(16).toString('hex');
   try{
@@ -119,10 +125,10 @@ export async function withSlots<T>(plan:Review,socket:string,run:(slots:Record<S
     return await run({stable:stable.slot,candidate:candidate.slot});
   }finally{
     try{
-      const ids=async()=>(await cmd(['container','ls','-aq','--no-trunc','--filter','label='+label+'='+lease])).split('\n').filter(Boolean);
+      const ids=async()=>(await docker(['container','ls','-aq','--no-trunc','--filter','label='+label+'='+lease])).split('\n').filter(Boolean);
       const owned=await ids();
       if(owned.length>2||!owned.every(id=>hex.test(id)))throw Error('unexpected_canary_ownership');
-      if(owned.length)await cmd(['rm','-f','-v',...owned],undefined,15000);
+      if(owned.length)await docker(['rm','-f','-v',...owned],undefined,15000);
       if((await ids()).length)throw Error('canary_cleanup_incomplete');
     }finally{await rm(cfg,{recursive:true,force:true});}
   }

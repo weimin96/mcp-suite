@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {generateKeyPairSync,randomBytes} from 'node:crypto';
+import {createHash,generateKeyPairSync,randomBytes} from 'node:crypto';
+import {createReadStream} from 'node:fs';
 import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {extname,join} from 'node:path';
@@ -15,6 +16,8 @@ const nonce=randomBytes(12).toString('hex'),label='io.mcp-suite.fixture.canary='
 const socket=process.env.MCP_CONTROL_PLUGIN_DOCKER_HOST??execFileSync('docker',
   ['context','inspect','--format','{{.Endpoints.docker.Host}}'],{encoding:'utf8',timeout:5000}).trim();
 if(!/^unix:\/\/\/[^\s?#]+$/.test(socket)||process.env.DOCKER_HOST||process.env.DOCKER_CONTEXT)throw Error('Use a local Docker context');
+const base=process.env.MCP_CANARY_FIXTURE_BASE??'node:22-bookworm';
+if(!['node:22-bookworm','node:22-alpine'].includes(base))throw Error('Unsupported fixture base');
 const dir=await mkdtemp(join(tmpdir(),'canary-smoke-'));
 const docker=(args:string[])=>execFileSync('docker',['--host',socket,'--config',dir,...args],
   {env:{PATH:process.env.PATH,HOME:dir},encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe']}).trim();
@@ -27,6 +30,34 @@ const pem=key.privateKey.export({type:'pkcs8',format:'pem'});
 const env={PATH:process.env.PATH,MCP_CONTROL_PLUGIN_DOCKER_HOST:socket,
   MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([key.publicKey.export({format:'der',type:'spki'}).toString('base64')])};
 const plan=join(dir,'plan.json');
+
+// A legacy Docker daemon lacks RepoDigests for locally built images. For
+// this *local test only*, bind the signed envelope to an actual untagged
+// docker-save stream and check that its config is exactly the daemon ID.
+// This does not produce, import or endorse a portable OCI delivery bundle.
+async function fixtureImage(tag:string){
+  const digests:string[]|null=JSON.parse(docker(['image','inspect','--format','{{json .RepoDigests}}',tag]));
+  if(digests?.length){
+    assert.match(digests[0],/@sha256:[a-f0-9]{64}$/);
+    return {image:digests[0]};
+  }
+  const [image,platform]=docker(['image','inspect','--format','{{.Id}} {{.Os}}/{{.Architecture}}',tag]).split(' ');
+  assert.match(image,/^sha256:[a-f0-9]{64}$/);assert.match(platform,/^linux\/(arm64|amd64)$/);
+  const archive=join(dir,'local-fixture.tar');
+  try{
+    docker(['image','save','--output',archive,image]);
+    const member=(file:string)=>execFileSync('tar',['-xOf',archive,file],{timeout:30000,maxBuffer:1024*1024});
+    const manifest=JSON.parse(member('manifest.json').toString('utf8'));
+    assert.equal(manifest.length,1);assert.equal(manifest[0].RepoTags?.length??0,0);
+    const configPath=image.slice(7)+'.json';assert.equal(manifest[0].Config,configPath);
+    const config=member(configPath);
+    assert.equal('sha256:'+createHash('sha256').update(config).digest('hex'),image);
+    const {os,architecture}=JSON.parse(config.toString('utf8'));assert.equal(os+'/'+architecture,platform);
+    const hash=createHash('sha256');let bytes=0;
+    for await(const chunk of createReadStream(archive)){bytes+=chunk.length;hash.update(chunk);}
+    return {image,offlineImage:{sha256:hash.digest('hex'),bytes,platform,configId:image}};
+  }finally{await rm(archive,{force:true});}
+}
 
 const fixture=[
   "import {createServer} from 'node:http';import {readFileSync,writeFileSync} from 'node:fs';",
@@ -119,18 +150,25 @@ async function exercise(manual:boolean){
       console.log('PASS candidate failed after dispatch: no replay, sessions revoked, new traffic returned to stable');
     }
     await command('close',{session:stable.session});
-    child.stdin.end();
-    assert.equal((await exit)[0],0,diagnostic);
+    if(manual){
+      child.kill('SIGTERM');
+      assert.equal((await exit)[0],1,diagnostic);
+      assert.match(diagnostic,/operator_stream_interrupted/);
+      console.log('PASS interrupted operator stream closes the isolated slots');
+    }else{
+      child.stdin.end();
+      assert.equal((await exit)[0],0,diagnostic);
+    }
   }finally{
     if(child.exitCode===null&&child.signalCode===null){child.kill('SIGTERM');await exit;}
   }
 }
 
 try{
-  docker(['image','inspect','--format','{{.Id}}','node:22-bookworm']);
+  docker(['image','inspect','--format','{{.Id}}',base]);
   const build=await mkdtemp(join(dir,'build-'));
   await writeFile(join(build,'Dockerfile'),[
-    'FROM node:22-bookworm','COPY fixture.mjs /fixture.mjs','COPY records.json /mcp-canary-fixture/records.json',
+    'FROM '+base,'COPY fixture.mjs /fixture.mjs','COPY records.json /mcp-canary-fixture/records.json',
     'ARG SLOT_VERSION','ENV SLOT_VERSION=$SLOT_VERSION','USER 1000:1000','CMD ["node","/fixture.mjs"]','',
   ].join('\n'));
   const data={'fixture-alpha':'sample contents A','fixture-beta':'sample contents B'};
@@ -139,12 +177,11 @@ try{
   const releases:string[]=[];
   for(const version of ['1.0.0','1.1.0']){
     const tag='mcp-canary-'+nonce+':'+version;
-    docker(['build','--pull=false','--network=none','--label',label,'--build-arg','SLOT_VERSION='+version,'-t',tag,build]);
+    docker(['build','--force-rm','--pull=false','--network=none','--label',label,'--build-arg','SLOT_VERSION='+version,'-t',tag,build]);
     images.push(tag);
-    const image=docker(['image','inspect','--format','{{index .RepoDigests 0}}',tag]);
-    assert.match(image,/@sha256:[a-f0-9]{64}$/);
+    const image=await fixtureImage(tag);
     const {envelope}=createReleasePackage({schemaVersion:1,id,version,capabilities:['mcp'],
-      runtime:{kind:'container',port:8080,image},config:[{key:'MCP_UPSTREAM_TOKEN',required:true,type:'secret'}]},pem);
+      runtime:{kind:'container',port:8080,...image},config:[{key:'MCP_UPSTREAM_TOKEN',required:true,type:'secret'}]},pem);
     const file=join(dir,version+'.json');await writeFile(file,JSON.stringify(envelope));releases.push(file);
   }
   // Frozen, independently reviewed read-only cases: never regenerate
@@ -169,6 +206,13 @@ try{
   for(const volume of volumes)assert.equal(docker(['volume','ls','-q','--filter','name='+volume]),'');
   console.log('PASS all isolated containers and anonymous volumes reclaimed');
 }finally{
-  for(const tag of images)docker(['image','rm',tag]);
-  await rm(dir,{recursive:true,force:true});
+  try{
+    const owned=docker(['container','ls','-aq','--no-trunc','--filter','label='+label]).split('\n').filter(Boolean);
+    assert.ok(owned.length<=2&&owned.every(id=>/^[a-f0-9]{64}$/.test(id)));
+    if(owned.length)docker(['rm','-f','-v',...owned]);
+    for(const tag of images){
+      assert.equal(docker(['image','inspect','--format','{{index .Config.Labels "io.mcp-suite.fixture.canary"}}',tag]),nonce);
+      docker(['image','rm',tag]);
+    }
+  }finally{await rm(dir,{recursive:true,force:true});}
 }

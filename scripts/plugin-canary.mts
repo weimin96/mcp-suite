@@ -2,7 +2,6 @@
 import {sign} from 'node:crypto';
 import {constants} from 'node:fs';
 import {open,writeFile} from 'node:fs/promises';
-import {createInterface} from 'node:readline';
 import {canonical,MAX_ENVELOPE} from '@mcp-suite/control-contracts/plugin-release';
 import {reviewPair,verifyReview} from '../apps/control-plane/src/releases/canary/review.ts';
 import {withSlots} from '../apps/control-plane/src/releases/canary/sandbox.ts';
@@ -18,6 +17,25 @@ async function read(path:string,max:number,privateKey=false){
 }
 const json=async(path:string,max:number):Promise<unknown>=>JSON.parse(await read(path,max));
 const emit=(data:unknown)=>process.stdout.write(JSON.stringify(data)+'\n');
+
+// Bound unfinished lines as bytes arrive, not only after a newline.
+async function* readCommands(){
+  let pending=Buffer.alloc(0),remaining=1024;
+  for await(const part of process.stdin){
+    const chunk=Buffer.from(part);
+    let start=0;
+    while(start<chunk.length){
+      const end=chunk.indexOf(10,start);
+      const bytes=chunk.subarray(start,end<0?chunk.length:end);
+      if(pending.length+bytes.length>2048||!remaining)throw Error('operator_stream_limit');
+      pending=Buffer.concat([pending,bytes]);
+      if(end<0)break;
+      yield pending.toString('utf8');remaining--;
+      pending=Buffer.alloc(0);start=end+1;
+    }
+  }
+  if(pending.length)yield pending.toString('utf8');
+}
 
 async function main(){
   const [action,...args]=process.argv.slice(2);
@@ -37,28 +55,27 @@ async function main(){
   if(action!=='run'||args.length!==1)throw Error('usage_sign_stable_candidate_samples_output_or_run_plan');
   const plan=verifyReview(await json(args[0],2*MAX_ENVELOPE+65536),trusted);
   const socket=process.env.MCP_CONTROL_PLUGIN_DOCKER_HOST??'unix:///var/run/docker.sock';
-  let stopping=false;
-  const stop=()=>{stopping=true;process.stdin.destroy();};
+  const controller=new AbortController(),{signal}=controller;
+  const stop=()=>{controller.abort(Error('operator_stream_interrupted'));process.stdin.destroy();};
   process.on('SIGINT',stop);process.on('SIGTERM',stop);process.stdout.on('error',stop);
   const deadline=setTimeout(stop,10*60_000);
   try{
     await withSlots(plan,socket,async slots=>{
       const command=await openCanary(plan,slots);
-      if(stopping)return;
+      signal.throwIfAborted();
       emit(await command({op:'status'}));
-      const lines=createInterface({input:process.stdin,crlfDelay:Infinity,terminal:false});
-      let remaining=1024;
       try{
-        for await(const line of lines){
-          if(stopping)break;
-          if(--remaining<0||Buffer.byteLength(line)>2048)throw Error('operator_stream_limit');
+        for await(const line of readCommands()){
+          signal.throwIfAborted();
           let request:unknown;
           try{request=JSON.parse(line);}catch{emit({ok:false,error:'invalid_json'});continue;}
-          emit(await command(request));
+          const response=await command(request);
+          signal.throwIfAborted();
+          emit(response);
         }
-      }finally{lines.close();}
-    });
-    if(stopping)throw Error('operator_stream_interrupted');
+      }catch(error){signal.throwIfAborted();throw error;}
+    },signal);
+    signal.throwIfAborted();
   }finally{clearTimeout(deadline);process.stdin.destroy();}
 }
 

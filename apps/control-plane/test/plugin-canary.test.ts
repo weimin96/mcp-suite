@@ -56,22 +56,23 @@ function harness(){
   function slot(side:Side):Slot{
     const spec=plan[side];
     return {spec,async check(){if(faults[side]==='generation')throw Error('generation');},
-      async exchange({anonymous,body}){
+      async exchange({probe,body}){
         const fault=faults[side];
-        if(anonymous)return new Response(null,{status:fault==='auth'?200:401});
+        if(probe)return new Response(null,{status:fault==='auth'||probe==='invalid'&&fault==='auth_any'?200:401});
         if(!body)return new Response(null,{status:204});
         const {id,method,params}=body as {id:number;method:string;params:unknown};
         const response=(result:unknown)=>Response.json({jsonrpc:'2.0',id,result});
         if(method==='initialize')return Response.json({jsonrpc:'2.0',id,result:{protocolVersion:'2025-11-25',capabilities:{tools:{}},
-          serverInfo:{name:spec.id,version:fault==='version'?'other':spec.version}}},{headers:{'mcp-session-id':randomUUID()}});
+          serverInfo:{name:spec.id,version:fault==='version'?'other':spec.version}}},{headers:fault==='no_session'?{}:{'mcp-session-id':randomUUID()}});
         if(method==='notifications/initialized')return new Response(null,{status:202});
         if(method==='tools/list')return response({tools:[{name:'lookup',
-          annotations:{readOnlyHint:fault!=='unsafe',openWorldHint:fault==='network',destructiveHint:fault==='write'},
+          annotations:{readOnlyHint:fault!=='unsafe',openWorldHint:fault==='network',destructiveHint:fault==='invalid_hint'?'no':fault==='write'},
           inputSchema:{type:'object',properties:{id:{type:fault==='schema'?'integer':'string'}},required:['id']}}]});
         assert.equal(method,'tools/call');assert.deepEqual(params,{name:'lookup',arguments:{id:'fixture-one'}});
         reads.push(side);
         if(fault==='lost')throw Error('private fixture result');
-        return response({content:[{type:'text',text:fault==='wrong'?'private fixture result':'golden'}]});
+        return response({content:[{type:'text',text:fault==='wrong'?'private fixture result':'golden'}],
+          ...(fault==='hidden'&&{structuredContent:{unexpected:true}})});
       }};
   }
   const open=()=>openCanary(plan,{stable:slot('stable'),candidate:slot('candidate')});
@@ -79,11 +80,11 @@ function harness(){
 }
 
 test('identity, authentication, schema and read-only vetoes apply before the first call; boot rejects mismatched results',async()=>{
-  for(const issue of ['version','auth','schema','unsafe','network','write','generation','wrong']){
+  for(const issue of ['version','auth','auth_any','no_session','schema','unsafe','network','write','invalid_hint','generation','wrong','hidden']){
     const {open,faults,reads}=harness();
     faults.candidate=issue;
     await assert.rejects(open());
-    assert.deepEqual(reads,issue==='wrong'?['stable','candidate']:[]);
+    assert.deepEqual(reads,issue==='wrong'||issue==='hidden'?['stable','candidate']:[]);
   }
 });
 
