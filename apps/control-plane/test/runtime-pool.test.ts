@@ -7,7 +7,7 @@ import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manife
 import {CONTROL_APPLICATION_ID,CONTROL_MIGRATIONS,CONTROL_SCHEMA_VERSION} from '../src/control-schema.js';
 import {Store} from '../src/db.js';
 import {RunnerRegistry} from '../src/plugin-runner-registry.js';
-import {runnerPoolSpec,runnerSlot} from '../src/plugin-runtime-topology.js';
+import {runnerPoolProbe,runnerPoolSpec,runnerSlot} from '../src/plugin-runtime-topology.js';
 
 const manifest=validatePluginManifest({schemaVersion:1,id:'pool.member',version:'1.0.0',capabilities:['mcp'],
   runtime:{kind:'container',image:'fixture:1',port:8080}});
@@ -30,6 +30,9 @@ test('different roster order changes ownership and cannot be treated as a live r
   assert.notEqual(spec.sockets[slot],flipped.sockets[slot]);
   assert.notEqual(flipped.fingerprint,spec.fingerprint);
   assert.equal(runnerPoolSpec({}),undefined);
+  assert.deepEqual(runnerPoolProbe(env(0),'fixture'),{daemon:'fixture',slot:0,fingerprint:spec.fingerprint});
+  assert.throws(()=>runnerPoolProbe({},'fixture'),{status:409});
+  assert.throws(()=>runnerPoolProbe({...env(1),MCP_CONTROL_RUNNER_SOCKET:'/tmp/not-a-member.sock'},'fixture'),{status:409});
   for(const list of [[],[sockets[0]],[sockets[0],sockets[0]],['../a.sock','../b.sock'],['/tmp/a.sock','/tmp/b/b.sock'],
     ['/tmp/a.sock','/tmp/../tmp/b.sock'],['/tmp/a.sock','/tmp/b.sock/'],Array.from({length:9},(_,n)=>'/tmp/'+n+'.sock')]){
     assert.throws(()=>runnerPoolSpec(pool(list)),/RUNNER_POOL/);

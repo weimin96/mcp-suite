@@ -23,6 +23,22 @@ export function runnerPoolSpec(env:NodeJS.ProcessEnv):RunnerPoolSpec|undefined {
   const fingerprint=createHash('sha256').update(JSON.stringify(['unix-owner-v1',sockets])).digest('hex');
   return Object.freeze({sockets:Object.freeze(sockets),fingerprint});
 }
+export function runnerPoolMember(env:NodeJS.ProcessEnv){
+  const spec=runnerPoolSpec(env);
+  if(!spec)return;
+  const slot=spec.sockets.indexOf(env.MCP_CONTROL_RUNNER_SOCKET??'');
+  if(slot<0)throw new Fault(409,'Runner 未登记在指定的固定分区中');
+  return {spec,slot};
+}
+
+// On-host capability proof, not a remote attestation. No paths, registry
+// records or credentials leave the worker. An old single-runner response
+// cannot be interpreted as agreement to a new topology.
+export function runnerPoolProbe(env:NodeJS.ProcessEnv,daemon:string){
+  const member=runnerPoolMember(env);
+  if(!member)throw new Fault(409,'Runner 未启用固定分区');
+  return {daemon,fingerprint:member.spec.fingerprint,slot:member.slot};
+}
 export function runnerSlot(owner:string,count:number){
   if(!/^[a-f0-9]{32}$/.test(owner))throw new Fault(409,'插件运行归属无效');
   return Number.parseInt(owner.slice(0,8),16)%count;

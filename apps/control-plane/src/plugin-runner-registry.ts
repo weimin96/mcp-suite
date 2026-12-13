@@ -4,7 +4,7 @@ import {isAbsolute} from 'node:path';
 import {validatePluginManifest,type PluginRegistration} from '@mcp-suite/control-contracts/plugin-manifest';
 import {CONTROL_APPLICATION_ID} from './control-schema.js';
 import {Fault} from './model.js';
-import {assertRunnerTopology,readRunnerTopology,runnerPoolSpec,runnerSlot,type RunnerPoolSpec,type RunnerTopology} from './plugin-runtime-topology.js';
+import {assertRunnerTopology,readRunnerTopology,runnerPoolMember,runnerSlot,type RunnerPoolSpec,type RunnerTopology} from './plugin-runtime-topology.js';
 import {runtimeVolumes} from './plugin-runtime-volumes.js';
 
 /**
@@ -20,9 +20,9 @@ export class RunnerRegistry {
   readonly #slot:number;
   readonly #topology:RunnerTopology|undefined;
   constructor(file:string,env:NodeJS.ProcessEnv=process.env) {
-    this.#spec=runnerPoolSpec(env);
-    this.#slot=this.#spec?.sockets.indexOf(env.MCP_CONTROL_RUNNER_SOCKET??'')??-1;
-    if(this.#spec&&this.#slot<0)throw new Fault(409,'Runner 未登记在指定的固定分区中');
+    const member=runnerPoolMember(env);
+    this.#spec=member?.spec;
+    this.#slot=member?.slot??-1;
     if(!isAbsolute(file)) throw Error('Runner 需要绝对登记文件路径');
     const info=lstatSync(file,{bigint:true});
     if(!info.isFile() || (process.platform!=='win32' && (info.mode&0o077n)!==0n))
