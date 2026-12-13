@@ -34,3 +34,27 @@ docker build --target managed -f apps/control-plane/Dockerfile .
 它只证明错误拓扑会停服保留数据，不能算安装成功。Desktop 成功也不代表已在客户 Linux
 主机或两台独立物理主机验收。业务插件另在 MCP App 工程验证。安装、停机恢复步骤见
 [交付手册](./plugin-platform-p1.md)。
+
+### 构建端和 Linux 验收端分离
+
+默认托管包可以在有依赖缓存的机器上准备，再送到**同架构、全新、可丢弃**的原生
+Linux VM 或主机验证。验收端只需 Node.js 22.18+、Docker Engine 28+、Compose、
+POSIX shell 和 SHA-256 工具，无需 npm install、编译工具、镜像仓库、Docker Desktop
+或 `host.docker.internal`。不要在生产机、共享 Docker 守护进程或已有客户数据的机器上执行。
+
+```sh
+# 构建端：在本仓库完成 npm ci 和 npm run build:all 后执行；输出目录必须不存在。
+node scripts/smoke-plugin-managed-delivery.mjs --prepare /tmp/mcp-acceptance
+# 通过可信渠道复制整个目录；不要复制个人密钥、.env 或现有数据卷。
+# Linux 端：使用默认 /var/run/docker.sock，在只含回环网卡的 VM 上也可执行。
+cd /mnt/mcp-acceptance
+node scripts/smoke-plugin-managed-delivery.mjs --from .
+```
+
+验收包是测试工具，不是客户制品。它包含标准 Linux 托管交付包、两个已签名的测试插件
+版本、公钥和独立探针。发布私钥不落盘；许可、管理令牌与主密钥均在目标机临时生成。
+只执行自己构建并通过可信渠道传输的包。工具检查本机内核、Docker 平台架构及空守护进程，
+拒绝 Desktop、异架构或已有镜像、容器、数据卷的目标。它从零载入镜像并通过独立 Runner
+分别导入两个离线版本，再执行上面的回滚和三卷恢复。测试仅清理夹具资源，公共基础镜像
+随临时 VM 一并丢弃。验收日志应标明平台、内核、Engine 和 Compose 版本；分机构建与
+安装并不等于跨宿主机恢复登记实例。

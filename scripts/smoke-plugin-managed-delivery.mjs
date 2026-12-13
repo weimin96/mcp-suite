@@ -4,22 +4,29 @@ import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {mkdir,writeFile,copyFile,stat} from 'node:fs/promises';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
 import {packOfflinePlugin} from '@mcp-suite/plugin-sdk/offline';
 import {deliveryFixture,docker} from './delivery-fixture.mjs';
+import {kitImage,writeKit,readNativeKit} from './managed-delivery-kit.mjs';
 
-const desktop=process.argv[2]==='--desktop',blocked=process.env.MCP_SMOKE_EXPECT_MANAGED_BLOCKED==='1';
-assert.ok(process.argv.length===2||process.argv.length===3&&desktop);assert.ok(!desktop||!blocked);
+const [option,path]=process.argv.slice(2);
+const desktop=option==='--desktop',prepare=option==='--prepare',from=option==='--from';
+const blocked=process.env.MCP_SMOKE_EXPECT_MANAGED_BLOCKED==='1';
+assert.ok(process.argv.length===2||!blocked&&(process.argv.length===3&&desktop||process.argv.length===4&&(prepare||from)&&path),
+  'usage: smoke-plugin-managed-delivery.mjs [--desktop | --prepare <new-directory> | --from <trusted-kit>]');
+const output=path&&resolve(path),prepared=from?await readNativeKit(output):undefined;
 const id='fixture.managed',base='plugins/'+id;
-const {dir,project,origin,api,install,build,compose,cleanup,signedPackage,privateKey,admin}
-  =await deliveryFixture(id,desktop?'build-managed-desktop':'build-managed');
+const {dir,project,origin,api,install,build,pack,compose,cleanup,signedPackage,privateKey,admin}
+  =await deliveryFixture(id,desktop?'build-managed-desktop':'build-managed',{output,prepared});
 const fixture='mcp-managed-app:'+project,candidate=fixture+'-candidate';
 const runtimeLabel='io.mcp-suite.runtime.owner',resourceLabel='io.mcp-suite.resource.owner';
 const marker=randomBytes(16).toString('hex');
-let owner,offlineId;
+let owner;
+const offlineIds=new Set();
 const imageLabel='io.mcp-suite.test.delivery';
+const publisher=prepared?.project??project;
 const manifest=(image,version,writeVersion)=>({
   schemaVersion:1,id,version,capabilities:['mcp'],runtime:{kind:'container',image,port:8080,healthPath:'/health'},
   resources:{services:['postgres','redis'],storage:{mountPath:'/data'}},
@@ -42,7 +49,7 @@ async function setState(desiredState){
 }
 async function invoke(key,value){
   const client=new Client({name:'delivery-proof',version:'1.0.0'},{versionNegotiation:{mode:'legacy'}});
-  const transport=new StreamableHTTPClientTransport(new URL(origin+'/mcp/'+id),{requestInit:{headers:{authorization:'Bearer '+key}}});
+  const transport=new StreamableHTTPClientTransport(new URL(origin+'/mcp/'+id),{requestInit:{headers:{connection:'close',authorization:'Bearer '+key}}});
   try{
     await client.connect(transport,{timeout:10000});
     const result=await client.callTool({name:'proof',arguments:value?{value}:{}},undefined,{timeout:10000});
@@ -64,15 +71,27 @@ function checkResources(write){
 }
 function removeImage(ref){
   if(!ref)return;
-  const found=docker(['image','ls','-q','--filter','label='+imageLabel+'='+project,'--no-trunc']);
+  const found=docker(['image','ls','-q','--filter','label='+imageLabel+'='+publisher,'--no-trunc']);
   if(!found)return;
   // The tag could have been removed after packaging. Only remove our own
   // label-bound image; never resolve a daemon's other dangling images.
   let proof;
   try{proof=docker(['image','inspect','--format','{{index .Config.Labels "'+imageLabel+'"}}',ref]);}
   catch{return;}
-  assert.equal(proof,project);
+  assert.equal(proof,publisher);
   docker(['image','rm',ref]);
+}
+
+async function upload(file,{imageId}){
+  assert.throws(()=>docker(['image','inspect',imageId]));
+  offlineIds.add(imageId);
+  const response=await fetch(origin+'/api/admin/plugin-packages/offline',{method:'POST',redirect:'error',duplex:'half',
+    headers:{connection:'close',authorization:'Bearer '+admin,'content-type':'application/vnd.mcp-suite.offline','content-length':String((await stat(file)).size)},
+    body:createReadStream(file),signal:AbortSignal.timeout(180000)});
+  const uploaded=await response.json();
+  assert.equal(response.status,201,uploaded.error);
+  assert.equal(uploaded.imageId,imageId);assert.equal(uploaded.alreadyPresent,false);
+  offlineIds.add(uploaded.daemonImageId);
 }
 
 async function drill(){
@@ -84,8 +103,12 @@ async function drill(){
   assert.ok(mounts(runner).some(m=>m.Destination==='/var/run/docker.sock'));
   assert.equal(docker(['inspect','--format','{{.HostConfig.NetworkMode}}',runner]),'none');
   compose('exec','-T','runner','node','-e','if(process.env.MCP_CONTROL_ADMIN_TOKEN||process.env.MCP_CONTROL_PLUGIN_MASTER_KEY)process.exit(1)');
-  const pinned=docker(['image','inspect','--format','{{index .RepoDigests 0}}',fixture]);
-  await api('plugin-packages','POST',{package:signedPackage(manifest(pinned,'1.0.0',1))},201);
+  assert.equal(docker(['inspect','--format','{{.HostConfig.NetworkMode}}',controller]),desktop?'bridge':'host');
+  if(prepared)await upload(kitImage(output,0),prepared.images[0]);
+  else{
+    const pinned=docker(['image','inspect','--format','{{index .RepoDigests 0}}',fixture]);
+    await api('plugin-packages','POST',{package:signedPackage(manifest(pinned,'1.0.0',1))},201);
+  }
   owner=(await api(base)).owner;assert.match(owner,/^[a-f0-9]{32}$/);
   await setState('enabled');
   const {key}=await api('plugin-keys','POST',{name:'delivery',grants:[id]},201);
@@ -93,18 +116,13 @@ async function drill(){
   await invoke(key,marker);checkResources(true);
   console.log('PASS '+(desktop?'Docker Desktop bridge':'Docker host network')+' Compose: isolated Runner, authenticated MCP tool, PostgreSQL, Redis and file writes');
 
-  const file=join(dir,'candidate.mcpoffline');
-  const packed=await packOfflinePlugin(manifest(candidate,'1.1.0',2),privateKey,file);
-  removeImage(candidate);
-  assert.throws(()=>docker(['image','inspect',packed.imageId]));
-  offlineId=packed.imageId;
-  const response=await fetch(origin+'/api/admin/plugin-packages/offline',{method:'POST',redirect:'error',duplex:'half',
-    headers:{authorization:'Bearer '+admin,'content-type':'application/vnd.mcp-suite.offline','content-length':String((await stat(file)).size)},
-    body:createReadStream(file),signal:AbortSignal.timeout(180000)});
-  const uploaded=await response.json();
-  assert.equal(response.status,201,uploaded.error);
-  assert.equal(uploaded.imageId,packed.imageId);assert.equal(uploaded.alreadyPresent,false);
-  offlineId=uploaded.daemonImageId;
+  if(prepared)await upload(kitImage(output,1),prepared.images[1]);
+  else{
+    const file=join(dir,'candidate.mcpoffline');
+    const packed=await packOfflinePlugin(manifest(candidate,'1.1.0',2),privateKey,file);
+    removeImage(candidate);
+    await upload(file,packed);
+  }
   const plan=await api(base+'/releases/1.1.0/upgrade-plan');
   assert.ok(plan.automaticAllowed&&plan.requiresCheckpoint&&plan.checkpointAvailable);
   console.log('PASS signed offline candidate imported from absent image through controller and Runner');
@@ -151,24 +169,35 @@ async function drill(){
   console.log('PASS standalone backup CLI, refusal to overwrite or partially restore corrupt data, cold checkpoint recovery and reads from all three recreated volumes');
 }
 
-try{
+async function buildImages(){
   const imageDir=join(dir,'image');await mkdir(imageDir);
   await copyFile('scripts/fixtures/managed-delivery.cjs',join(imageDir,'app.cjs'));
   await writeFile(join(imageDir,'Dockerfile'),[
     'FROM node:24-bookworm-slim','COPY app.cjs /app.cjs','ARG BROKEN=0','ENV BROKEN=$BROKEN',
     'LABEL '+imageLabel+'='+project,'RUN mkdir /data && chown node:node /data','USER node','CMD ["node","/app.cjs"]','',
   ].join('\n'));
-  if(!blocked)for(const image of [fixture,candidate]){
+  for(const image of [fixture,candidate]){
     docker(['build','--pull=false','--build-arg','BROKEN='+(image===candidate?'1':'0'),'-t',image,imageDir]);
   }
-  await build(...(blocked?[]:[fixture]));
-  if(blocked){
+}
+
+try{
+  if(prepare)await mkdir(output,{mode:0o700});
+  if(!blocked&&!prepared)await buildImages();
+  if(prepare){
+    await pack();
+    await writeKit(output,project,privateKey,[manifest(fixture,'1.0.0',1),manifest(candidate,'1.1.0',2)]);
+    console.log('Prepared signed offline fixture; run --from on an empty, same-architecture Linux daemon');
+  }else if(blocked){
+    await build();
     assert.throws(()=>install('install'),/Managed installation requires working Docker host networking/);
     assert.equal(compose('ps','--status','running','-q').trim(),'');
     assert.ok(compose('ps','--all','-q','control-plane').trim());
     console.log('PASS incompatible Linux host networking blocked; controller and Runner stopped, volume retained');
   }else{
-    removeImage(fixture);install('install');await drill();
+    await build(...(prepared?[]:[fixture]));
+    if(!prepared)removeImage(fixture);
+    install('install');await drill();
   }
 }finally{
   try{await cleanup();}
@@ -181,6 +210,6 @@ try{
         for(const id of docker(['network','ls','-q',...owned]).split(/\s+/).filter(Boolean))docker(['network','rm',id]);
       }
     }
-    for(const ref of [fixture,candidate,offlineId])removeImage(ref);
+    for(const ref of [fixture,candidate,...offlineIds])removeImage(ref);
   }
 }

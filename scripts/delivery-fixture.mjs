@@ -1,11 +1,12 @@
 // Local-only acceptance using the same installer and SDK an operator receives.
 import assert from 'node:assert/strict';
-import {generateKeyPairSync,randomBytes,sign} from 'node:crypto';
+import {createPublicKey,generateKeyPairSync,randomBytes,sign} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {mkdtemp,mkdir,writeFile,readFile,chmod,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,chmod,rm,stat} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {createReleasePackage} from '@mcp-suite/plugin-sdk/release';
@@ -15,27 +16,34 @@ const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>!/^MCP
 const run=(bin,args,options={})=>execFileSync(bin,args,{encoding:'utf8',timeout:240000,stdio:'pipe',env,...options});
 export const docker=(args,input)=>run('docker',args,{input}).trim();
 
-export async function deliveryFixture(plugin,mode){
+export function localEndpoint(){
   // DOCKER_CONTEXT takes precedence over DOCKER_HOST in the Docker CLI.
   const endpoint=(!env.DOCKER_CONTEXT&&env.DOCKER_HOST)||docker(['context','inspect','--format','{{.Endpoints.docker.Host}}']);
   assert.match(endpoint,/^unix:\/\/\//,'delivery smoke requires a local Docker socket');
+  return endpoint;
+}
+
+export async function deliveryFixture(plugin,mode,{output,prepared}={}){
+  localEndpoint();
   const managed=mode!=='build',desktop=mode==='build-managed-desktop';
   const project='mcp-delivery-'+randomBytes(8).toString('hex');
-  const dir=await mkdtemp(join(tmpdir(),project+'-')),bundle=join(dir,'bundle'),root=join(dir,'install');
+  const dir=await mkdtemp(join(tmpdir(),project+'-')),bundle=join(output??dir,'bundle'),root=join(dir,'install');
   const controlEnv={...env,MCP_CONTROL_INSTALL_DIR:root,MCP_CONTROL_COMPOSE_PROJECT:project};
   const compose=(...args)=>run('docker',['compose','-p',project,'--project-directory',root,'--env-file',join(root,'.env'),'-f',join(root,'compose.yml'),...args]);
   const install=(...args)=>run('sh',[join(bundle,'install.sh'),...args],{cwd:bundle,env:controlEnv});
   const admin=randomBytes(32).toString('base64url'),master=randomBytes(32).toString('hex');
-  const signing=generateKeyPairSync('ed25519'),privateKey=signing.privateKey.export({type:'pkcs8',format:'pem'});
+  const signing=prepared?{publicKey:createPublicKey(prepared.publicKey)}:generateKeyPairSync('ed25519');
+  const privateKey=signing.privateKey?.export({type:'pkcs8',format:'pem'});
   const signedPackage=manifest=>createReleasePackage(manifest,privateKey).envelope;
   const server=createServer().listen(0,'127.0.0.1');await once(server,'listening');
   const port=server.address().port;await new Promise(r=>server.close(r));
   const origin='http://127.0.0.1:'+port;
   const tags=new Set();
+  const delivery=fileURLToPath(new URL('./plugin-delivery.mjs',import.meta.url));
   async function pack(...images){
-    run(process.execPath,['scripts/plugin-delivery.mjs',mode,bundle,...images],
+    if(!prepared)run(process.execPath,[delivery,mode,bundle,...images],
       {stdio:'inherit',env:{...env,MCP_CONTROL_ADMIN_TOKEN:'do-not-package-me'}});
-    run(process.execPath,['scripts/plugin-delivery.mjs','verify',bundle],{stdio:'inherit'});
+    run(process.execPath,[delivery,'verify',bundle],{stdio:'inherit'});
     const composeBytes=await readFile(join(bundle,'compose.yml'));
     assert.ok(composeBytes.includes('${MCP_CONTROL_ADMIN_TOKEN:?')&&!composeBytes.includes('do-not-package-me')&&!composeBytes.includes(dir));
     const {services}=JSON.parse(composeBytes);
@@ -65,8 +73,11 @@ export async function deliveryFixture(plugin,mode){
       'MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS='+JSON.stringify([signing.publicKey.export({type:'spki',format:'der'}).toString('base64')]),
       'MCP_CONTROL_INSTALLATION_ID='+project,'MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY="'+pub.replace(/\n/g,'\\n')+'"'];
     if(managed){
-      const gid=docker(['run','--rm','--pull','never','--network','none','--mount','type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock,readonly',
-        '--entrypoint','sh','docker:29-cli','-c','stat -c %g /var/run/docker.sock']);
+      // The target must not require an extra unbundled docker:cli image.
+      // On Desktop the mounted socket belongs to a separate Linux VM.
+      const gid=process.platform==='linux'?String((await stat('/var/run/docker.sock')).gid):
+        docker(['run','--rm','--pull','never','--network','none','--mount','type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock,readonly',
+          '--entrypoint','sh','docker:29-cli','-c','stat -c %g /var/run/docker.sock']);
       assert.match(gid,/^\d+$/);vars.push('MCP_CONTROL_DOCKER_GID='+gid);
     }
     await mkdir(root,{mode:0o700});
@@ -77,7 +88,9 @@ export async function deliveryFixture(plugin,mode){
   async function api(path,method='GET',body,status=200){
     const expected=method!=='GET'&&path.startsWith('plugins/'+plugin+'/')?await api('plugins/'+plugin):undefined;
     const response=await fetch(origin+'/api/admin/'+path,{method,redirect:'error',signal:AbortSignal.timeout(180000),
-      headers:{authorization:'Bearer '+admin,'content-type':'application/json',...(expected&&{'If-Match':pluginManagementTag(expected)})},
+      // Synchronous Compose stop/start blocks the event loop; a pooled socket
+      // can still point to the old PID. Never retry a mutation after restart.
+      headers:{connection:'close',authorization:'Bearer '+admin,'content-type':'application/json',...(expected&&{'If-Match':pluginManagementTag(expected)})},
       body:body===undefined?undefined:JSON.stringify(body)});
     const data=await response.json();
     assert.equal(response.status,status,path+': '+(data.error??data.status??response.status));return data;
