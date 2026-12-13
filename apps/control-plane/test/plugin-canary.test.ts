@@ -63,7 +63,7 @@ function harness(){
         const {id,method,params}=body as {id:number;method:string;params:unknown};
         const response=(result:unknown)=>Response.json({jsonrpc:'2.0',id,result});
         if(method==='initialize')return Response.json({jsonrpc:'2.0',id,result:{protocolVersion:'2025-11-25',capabilities:{tools:{}},
-          serverInfo:{name:spec.id,version:fault==='version'?'other':spec.version}}},{headers:fault==='no_session'?{}:{'mcp-session-id':randomUUID()}});
+          serverInfo:{name:spec.id,version:fault==='version'?'other':spec.version}}},{headers:fault==='no_session'?{}:{'mcp-session-id':fault==='duplicate'?'repeated-upstream-id':randomUUID()}});
         if(method==='notifications/initialized')return new Response(null,{status:202});
         if(method==='tools/list')return response({tools:[{name:'lookup',
           annotations:{readOnlyHint:fault!=='unsafe',openWorldHint:fault==='network',destructiveHint:fault==='invalid_hint'?'no':fault==='write'},
@@ -124,4 +124,30 @@ test('no second dispatch after loss, drift or mismatched output; failure of stab
     assert.equal((await command({op:'open'})).error,'stable_unavailable');
     assert.equal((await command({op:'status'})).activeSessions,0);
   }
+});
+
+test('admission serializes a handshake, limits concurrent sessions and never reuses a closed handle',async()=>{
+  const {open}=harness(),command=await open();
+  const pending=command({op:'open'});
+  assert.deepEqual(await command({op:'traffic',candidatePercent:100}),{ok:false,error:'operation_in_progress'});
+  const {side,session}=await pending;
+  assert.equal(side,'stable');
+  for(let i=1;i<32;i++)assert.equal((await command({op:'open'})).ok,true);
+  assert.equal((await command({op:'open'})).error,'session_limit');
+  assert.equal((await command({op:'close',session})).ok,true);
+  assert.equal((await command({op:'sample',session,sample:'known'})).error,'invalid_session');
+  assert.notEqual((await command({op:'open'})).session,session);
+  assert.equal((await command({op:'status'})).activeSessions,32);
+});
+
+test('a duplicate upstream ID quarantines that slot rather than aliasing two sessions',async()=>{
+  const {open,reads,faults}=harness(),command=await open();
+  await command({op:'traffic',candidatePercent:100});
+  faults.candidate='duplicate';
+  const {session,side}=await command({op:'open'});
+  assert.equal(side,'candidate');
+  assert.deepEqual(await command({op:'open'}),{ok:false,error:'slot_failed',side:'candidate'});
+  assert.equal((await command({op:'sample',session,sample:'known'})).error,'invalid_session');
+  assert.equal((await command({op:'open'})).side,'stable');
+  assert.deepEqual(reads,['stable','candidate']);
 });
