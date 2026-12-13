@@ -36,7 +36,7 @@ const executor = {
 const directory = await mkdtemp(join(tmpdir(), 'workspace-control-'))
 const store = new Store(join(directory, 'control.sqlite'))
 const server = createServer()
-let controller
+let controller, application
 try {
   await store.init()
   controller = new PluginRuntimeController(store, {
@@ -52,11 +52,16 @@ try {
   const admin = randomBytes(32).toString('hex')
   const app = makeApp(store, { admin, tokens: new Map(), sharePublicBase: undefined }, controller)
   server.on('request', app)
+  // Match the control process: HTTP alone can load a shell, but native
+  // viewers also depend on the authenticated application WebSocket upgrade.
+  application = app.locals.pluginApplicationGateway
+  application.attach(server)
   controller.start()
   const closed = once(process, 'disconnect')
   process.send({ origin, admin })
   await closed
 } finally {
+  application?.close()
   server.close()
   server.closeAllConnections()
   await controller?.close()
