@@ -32,16 +32,16 @@
 }
 ```
 
-从仓库根目录构建并本机运行，只需 OpenLayers 的构建入口。下面命令不会启动 Cesium、Modra 或控制面。独立模式不要配置 `MCP_CONTROL_URL` 或 `MCP_CONTROL_ADAPTER_TOKEN`；如果产品目录有 `.env`，同样要检查。
+在独立的 OpenLayers MCP 仓库根目录构建并本机运行，不在 MCP Suite 仓库中构建产品。下面命令不会启动 Cesium、Modra 或控制面。独立模式不要配置 `MCP_CONTROL_URL` 或 `MCP_CONTROL_ADAPTER_TOKEN`；如果产品目录有 `.env`，同样要检查。
 
 ```sh
-npm run build:openlayers
+npm run build
 NODE_ENV=production OPENLAYERS_HOST=127.0.0.1 OPENLAYERS_RUNTIME_PORT=9110 \
   OPENLAYERS_DEFAULT_LAYERS_PATH=/data/maps/openlayers.defaults.json \
-  node products/openlayers-mcp/apps/runtime/dist/cli.js
+  npm run start -w @openlayers-mcp/runtime
 ```
 
-打开本机 `http://127.0.0.1:9110/`。配置文件由 Runtime 读取，不需要放入 Viewer 的静态目录。未设置本地路径就没有默认树；已有 `business-layers.json` 仍是可供用户**自行添加**的来源，不是自动下发的图层树。需要保留个人会话时按 [OpenLayers 文档](../products/openlayers-mcp/README.md) 设置 `OPENLAYERS_STATE_PATH`，不要指向控制面的数据库。
+打开本机 `http://127.0.0.1:9110/`。配置文件由 Runtime 读取，不需要放入 Viewer 的静态目录。未设置本地路径就没有默认树；已有 `business-layers.json` 仍是可供用户**自行添加**的来源，不是自动下发的图层树。需要保留个人会话时按 独立 OpenLayers MCP 仓库的 README 设置 `OPENLAYERS_STATE_PATH`，不要指向控制面的数据库。
 
 Cesium 独立使用同样的 JSON 结构，将 `product` 改为 `cesium`，用 `CESIUM_DEFAULT_LAYER_TREE_FILE` 指定它自己的路径。两个产品可以使用相同节点 ID，这不代表它们是同一份图层。
 
@@ -84,17 +84,19 @@ curl -fsS -X POST \
 
 ## 本地验收
 
-需仓库支持的 Node.js（22.18+）与本机 Chrome/Chromium。测试创建临时目录、临时 SQLite、随机 loopback 端口及独立浏览器配置；请在没有产品 `.env` 的干净工作树执行。浏览器阻断非本机流量，测试内的瓦片和 Cesium 演示资源均来自本机。若系统找不到 Chrome，请设置 `CHROME_PATH` 为可执行文件。
+产品的构建、浏览器与业务验收在各自独立仓库执行；平台只验证发布合同、权限与目录代次。使用各仓库支持的 Node.js 版本和独立测试配置，不使用真实用户数据。
 
 ```sh
-# 不要求构建或启动 Cesium / Control Plane
-npm run build:openlayers
-node scripts/smoke-default-layer-trees.mjs # Run in MCP App --openlayers-only
+# OpenLayers MCP 仓库根目录：独立默认图层验收
+npm run build
+node scripts/smoke-p123.mjs --default-layers-only
 
-# 验证两个产品分别发布、管理界面、权限、回滚和重启
-npm run build:control-plane
-npm run build:cesium
-node scripts/smoke-default-layer-trees.mjs # Run in MCP App
+# Cesium MCP 仓库根目录：控制面合同与 Viewer 验收
+npm run build
+node --import tsx scripts/control-browser-smoke.mts
+
+# MCP Suite 仓库根目录：平台发布、权限及目录代次回归
+npm run test:control-plane
 ```
 
-单产品阶段检查实际 XYZ / WMS / WMTS 请求和 OpenLayers 画布像素。双产品阶段使用真实控制台、真实 MCP 资源签发的 Viewer 和独立发布内容；检查发布、刷新、切换、用户可见性和个人标记、产品间隔离及 SQLite 重启。它是本地功能验收，不代表已经构建 Docker 镜像、部署或完成线上验收。
+产品浏览器脚本检查独立 Runtime 与 Viewer 的行为；控制面测试验证发布、权限、回滚及目录代次。分开的测试不等同于跨产品真实联调，也不代表 Docker 镜像或线上部署已经验收。托管产品的联调使用各独立仓库的原生插件验收入口。
