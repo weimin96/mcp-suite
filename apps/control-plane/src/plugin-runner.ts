@@ -90,6 +90,7 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
       if(signal.aborted||shutdown.signal.aborted)throw new Fault(409,'Runner 操作已取消');
       const r=db.getPluginRuntime(id);
       if(r.owner!==owner||r.revision!==revision||r.registration.manifest.runtime.kind!=='container')throw new Fault(409,'Runner 实例或运行代际已变更');
+      if(r.containerDaemon!==initial.containerDaemon)throw new Fault(409,'Runner 守护进程归属已变更');
       if(method==='apply'&&r.registration.desiredState!=='enabled')throw new Fault(409,'Runner 启动意图已变更');
       return r;
     };

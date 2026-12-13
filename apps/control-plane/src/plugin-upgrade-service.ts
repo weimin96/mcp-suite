@@ -2,7 +2,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import {validatePluginManifest,type PluginManifest,type PluginRegistration} from '@mcp-suite/control-contracts/plugin-manifest';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
-import {PluginRepository,nextPluginUpdate} from './plugins.js';
+import {PluginRepository} from './plugins.js';
 import {assertPluginPrecondition,type PluginPrecondition} from './plugin-preconditions.js';
 import {canonical,trustedPluginKeys,verifyReleaseProof} from './plugin-trust.js';
 import {digest,unpackPluginArchive} from './plugin-release-package.js';
@@ -61,13 +61,10 @@ export class UpgradeService {
     assertPluginPrecondition(db,id,context.expected??observed);
     const record=new PluginRepository(db).runtime(id);
     const current=record.registration.manifest;
-    const operation=context.op?.ensure(db);
-    const busy=!operation&&Boolean(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id));
+    const busy=!context.op&&Boolean(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id));
     const version=requested??db.prepare('SELECT previous_version FROM mcp_plugin_release_state WHERE plugin_id=?').get(id)?.previous_version;
     if(typeof version!=='string')throw new Fault(409,'没有可回滚的插件版本');
-    if(operation&&!(operation.phase==='switching'&&operation.from_version===current.version&&operation.to_version===version||
-      operation.phase==='rolling_back'&&operation.to_version===current.version&&operation.from_version===version))
-      throw new Fault(409,'升级操作目标已变更');
+    const operation=context.op?.assertSwitch(db,id,record.owner,current.version,version);
     if(canonical(this.release(db,id,current.version))!==canonical(current))throw new Fault(409,'当前版本与签名包不一致，不能安全回滚');
     const target=this.release(db,id,version);
     const externalResources=Boolean(db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='external' LIMIT 1").get(record.owner));
@@ -122,11 +119,7 @@ export class UpgradeService {
       const version=target.version;
       if(current.version===version)return {id,version,desiredState:'disabled'};
       this.controller.config.migrateKeys(db,id,record.owner,rename);
-      const now=nextPluginUpdate(record.registration.updatedAt);
-      const changed=db.prepare(`UPDATE mcp_plugins SET manifest=?,runtime_revision=runtime_revision+1,updated_at=?
-        WHERE id=? AND runtime_owner=? AND runtime_revision=? AND desired_state='disabled' AND container_daemon IS NULL`)
-        .run(JSON.stringify(target),now,id,record.owner,record.revision);
-      if(changed.changes!==1)throw new Fault(409,'插件状态已变更');
+      const now=new PluginRepository(db).switchRelease(record,target,context.op);
       db.prepare(`INSERT INTO mcp_plugin_release_state(plugin_id,current_version,previous_version,updated_at) VALUES(?,?,?,?)
         ON CONFLICT(plugin_id) DO UPDATE SET current_version=excluded.current_version,
         previous_version=excluded.previous_version,updated_at=excluded.updated_at`).run(id,version,current.version,now);

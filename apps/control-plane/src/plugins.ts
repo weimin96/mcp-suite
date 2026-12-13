@@ -2,6 +2,7 @@ import {randomBytes} from 'node:crypto';
 import type {DatabaseSync, SQLOutputValue} from 'node:sqlite';
 import type {PluginDesiredState, PluginManifest, PluginRegistration} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
+import type {UpgradeOperation} from './plugin-upgrade-operation.js';
 import {assertPluginEdit,type PluginPrecondition} from './plugin-preconditions.js';
 
 export function nextPluginUpdate(previous: string) {
@@ -32,10 +33,15 @@ function runtimeRecord(row:Record<string, SQLOutputValue>) {
   };
 }
 
+export type PluginRuntimeRecord=ReturnType<typeof runtimeRecord>;
 type PluginEdit=
-  | {kind:'intent_changed';desiredState:PluginDesiredState}
   | {kind:'config_changed';upstreamChanged:boolean}
   | {kind:'resource_bound'|'resource_rotated'|'restart_requested'};
+type LifecycleChange=PluginEdit
+  | {kind:'intent_changed';desiredState:PluginDesiredState}
+  | {kind:'release_switched';revision:number;target:PluginManifest}
+  | {kind:'portable_restored';revision:number;createdAt:string}
+  | {kind:'upgrade_interrupted';operationId:string};
 
 export class PluginRepository {
   constructor(private readonly db: DatabaseSync) {}
@@ -67,7 +73,9 @@ export class PluginRepository {
   setContainerDaemon(id: string, owner: string, revision: number, daemon: string | null) {
     return this.db.prepare(`
       UPDATE mcp_plugins SET container_daemon=? WHERE id=? AND runtime_owner=? AND runtime_revision=?
-    `).run(daemon, id, owner, revision).changes === 1;
+        AND json_extract(manifest,'$.runtime.kind')='container'
+        AND (? IS NULL OR (desired_state='enabled' AND (container_daemon IS NULL OR container_daemon=?)))
+    `).run(daemon,id,owner,revision,daemon,daemon).changes===1;
   }
 
   register(manifest: PluginManifest) {
@@ -81,50 +89,96 @@ export class PluginRepository {
     return registration(result);
   }
 
-  /** Single generation policy for ordinary management operations. The
-   * snapshot is read and advanced in the caller's write transaction; release
-   * changes and recovery additionally have their own operation fences. */
-  applyEdit(current:PluginRegistration,change:PluginEdit) {
-    const desired=change.kind==='intent_changed'?change.desiredState:current.desiredState;
+  /** Single writer of registration generations. All callers are in the
+   * same BEGIN IMMEDIATE as admission and any related allocation/proof.
+   * Even interruption of an already disabled intent invalidates old work. */
+  private advance(current:PluginRegistration,change:LifecycleChange) {
+    const desired=change.kind==='intent_changed'?change.desiredState:
+      change.kind==='upgrade_interrupted'?'disabled':current.desiredState;
     const rotate=change.kind!=='config_changed'||change.upstreamChanged||current.manifest.runtime.kind==='container';
+    const stopped=change.kind==='resource_bound'||change.kind==='resource_rotated'||
+      change.kind==='release_switched'||change.kind==='portable_restored';
+    const revision='revision' in change?change.revision:null;
+    const target=change.kind==='release_switched'?change.target:undefined;
     if(change.kind==='restart_requested'){
       if(current.desiredState!=='enabled')throw new Fault(409,'请先启用插件');
       if(current.manifest.runtime.kind!=='container')throw new Fault(409,'远程插件进程由部署方管理');
     }
-    if((change.kind==='resource_bound'||change.kind==='resource_rotated')&&current.desiredState!=='disabled'){
-      throw new Fault(409,'资源修改需要先停用插件');
-    }
-    // A runtime change advances config_revision via the v19 DB trigger.
-    // Editing a remote, non-runtime value advances just the editor snapshot.
+    if(stopped&&current.desiredState!=='disabled')throw new Fault(409,'此操作要求插件已停用');
+    if(target&&target.id!==current.manifest.id)throw new Fault(409,'切换目标与当前插件身份不一致');
+    const updatedAt=nextPluginUpdate(current.updatedAt);
+    // v19 advances config_revision on a generation change; a remote
+    // metadata-only edit must only invalidate the editor snapshot.
     const updated=this.db.prepare(`UPDATE mcp_plugins
-      SET desired_state=?, updated_at=?, runtime_revision=runtime_revision+?, config_revision=config_revision+?
-      WHERE id=? AND runtime_owner=? AND config_revision=? RETURNING runtime_revision`)
-      .get(desired,nextPluginUpdate(current.updatedAt),Number(rotate),Number(!rotate),
-        current.manifest.id,current.owner,current.configRevision);
-    if(!updated)throw new Fault(412,'插件已被修改或重新登记，请重新加载后再提交');
-    if(change.kind!=='intent_changed'){
-      this.db.prepare('INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,runtime_revision,event) VALUES(?,?,?,?)')
-        .run(current.manifest.id,current.owner,updated.runtime_revision,change.kind);
+      SET desired_state=?, manifest=COALESCE(?,manifest), updated_at=?,
+          runtime_revision=runtime_revision+?, config_revision=config_revision+?
+      WHERE id=? AND runtime_owner=? AND config_revision=?
+        AND (? IS NULL OR runtime_revision=?)
+        AND (?=0 OR (desired_state='disabled' AND container_daemon IS NULL))
+      RETURNING runtime_revision`)
+      .get(desired,target?JSON.stringify(target):null,updatedAt,Number(rotate),Number(!rotate),
+        current.manifest.id,current.owner,current.configRevision,revision,revision,Number(stopped));
+    if(!updated){
+      if(revision!==null)throw new Fault(409,'插件运行状态已变更');
+      throw new Fault(412,'插件已被修改或重新登记，请重新加载后再提交');
     }
+    if(change.kind!=='intent_changed'){
+      const detail=change.kind==='portable_restored'?change.createdAt:
+        change.kind==='upgrade_interrupted'?change.operationId:target?.version??null;
+      this.db.prepare('INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,runtime_revision,event,detail) VALUES(?,?,?,?,?)')
+        .run(current.manifest.id,current.owner,updated.runtime_revision,change.kind,detail);
+    }
+    return updatedAt;
   }
 
-  setDesiredState(id: string, desiredState: PluginDesiredState, expected?:PluginPrecondition) {
+  applyEdit(current:PluginRegistration,change:PluginEdit) {
+    assertPluginEdit(this.db,current.manifest.id,current);
+    this.advance(current,change);
+  }
+
+  switchRelease(record:PluginRuntimeRecord,target:PluginManifest,operation?:UpgradeOperation) {
+    const {id,version}=record.registration.manifest;
+    if(operation)operation.assertSwitch(this.db,id,record.owner,version,target.version);
+    else assertPluginEdit(this.db,id,record.registration);
+    return this.advance(record.registration,{kind:'release_switched',revision:record.revision,target});
+  }
+
+  restorePortable(record:PluginRuntimeRecord,source:string,daemon:string,managedCount:number,createdAt:string){
+    assertPluginEdit(this.db,record.registration.manifest.id,record.registration);
+    const updated=this.db.prepare("UPDATE mcp_plugin_resources SET daemon=? WHERE runtime_owner=? AND mode='managed' AND daemon=?")
+      .run(daemon,record.owner,source);
+    if(Number(updated.changes)!==managedCount)throw new Fault(409,'恢复过程中资源登记发生变化');
+    this.advance(record.registration,{kind:'portable_restored',revision:record.revision,createdAt});
+  }
+
+  interrupt(operation:UpgradeOperation){
+    const registration=this.get(operation.id);
+    operation.ensure(this.db);
+    this.advance(registration,{kind:'upgrade_interrupted',operationId:operation.operationId});
+  }
+
+  setDesiredState(id:string,desiredState:PluginDesiredState,expected?:PluginPrecondition,operation?:UpgradeOperation){
     if(expected)assertPluginEdit(this.db,id,expected);
-    const current = this.get(id);
-    if (current.desiredState === desiredState) return current;
-    this.applyEdit(current,{kind:'intent_changed',desiredState});
+    const current=this.get(id);
+    if(operation)operation.assertIntent(this.db,id,current.owner,desiredState);
+    else if(!expected)assertPluginEdit(this.db,id,current);
+    if(current.desiredState===desiredState)return current;
+    this.advance(current,{kind:'intent_changed',desiredState});
     return this.get(id);
   }
 
-  restart(id: string, expected?:PluginPrecondition) {
+  restart(id:string,expected?:PluginPrecondition) {
     if(expected)assertPluginEdit(this.db,id,expected);
-    this.applyEdit(this.get(id),{kind:'restart_requested'});
+    const current=this.get(id);
+    if(!expected)assertPluginEdit(this.db,id,current);
+    this.advance(current,{kind:'restart_requested'});
     return this.runtime(id);
   }
 
   unregister(id: string, owner?: string, revision?: number, expected?:PluginPrecondition) {
     if(expected)assertPluginEdit(this.db,id,expected);
     const current = this.runtime(id);
+    if(!expected)assertPluginEdit(this.db,id,current.registration);
     if (current.registration.desiredState !== 'disabled') throw new Fault(409, '请先将插件的期望状态设为停用');
     if (current.containerDaemon || (owner !== undefined && (owner !== current.owner || revision !== current.revision))) {
       throw new Fault(409, '插件运行状态已变更，请确认停用完成后重试');

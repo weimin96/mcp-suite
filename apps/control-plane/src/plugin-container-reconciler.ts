@@ -10,7 +10,9 @@ type Outcome={state:'stopped'}|{state:'started';hostPort:number;configuration:Re
 // External side effects are confined to this boundary. The caller owns the
 // durable intent, revision fence, scheduling, health and access decisions.
 export class ContainerReconciler {
-  constructor(private readonly store:Store,private readonly config:PluginConfig,private readonly pool:PluginResourcePool,private readonly executor?:RuntimeExecutor){}
+  constructor(private readonly store:Pick<Store,'notePluginContainer'>,
+    private readonly config:Pick<PluginConfig,'managed'|'runtime'>,private readonly pool:Pick<PluginResourcePool,'allocate'>,
+    private readonly executor?:Pick<RuntimeExecutor,'inspect'|'managesResources'|'stop'|'apply'>){}
   async reconcile(record:RuntimeRecord,current:()=>void,blocked:boolean):Promise<Outcome>{
     const {registration:{manifest,desiredState},owner,revision,containerDaemon}=record;
     if(manifest.runtime.kind!=='container'||!this.executor)throw new Fault(503,'未启用容器管理');

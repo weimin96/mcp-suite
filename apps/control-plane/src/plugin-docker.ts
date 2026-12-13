@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import {pipeline} from 'node:stream/promises';
 import type {FileHandle} from 'node:fs/promises';
 import {offlineImageChunks,type OfflineBundle} from './plugin-offline-bundle.js';
-import {createHash} from 'node:crypto';
+import {runtimeVolumeName} from './plugin-runtime-volumes.js';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -252,7 +252,7 @@ export class PluginDockerDriver {
   }
 
   private async volume(owner: string, path: string) {
-    const name = 'mcp-plugin-' + owner + '-' + createHash('sha256').update(path).digest('hex').slice(0, 32);
+    const name = runtimeVolumeName(owner,path);
     await this.command('无法准备插件数据卷', ['volume','create','--driver','local','--label',OWNER+'='+owner,name]);
     const proof = await this.command('无法核对插件数据卷', [
       'volume','inspect','--format','{{.Driver}} {{index .Labels "' + OWNER + '"}} {{json .Options}}',name,

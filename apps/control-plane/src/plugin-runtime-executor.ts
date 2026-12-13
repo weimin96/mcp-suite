@@ -1,13 +1,12 @@
 import {join} from 'node:path';
-import type {Store} from './db.js';
+import type {PluginRuntimeRecord as Registration} from './plugins.js';
 import {Fault} from './model.js';
-import {pluginDataBackup} from './plugin-data-backup.js';
+import {pluginDataBackup,type BackupRegistry} from './plugin-data-backup.js';
 import type {PluginDockerDriver} from './plugin-docker.js';
 import type {EgressPolicy} from './plugin-egress.js';
 import type {ManagedResource} from './plugin-managed-resources.js';
 import {runnerFence, type DockerBackend, type PluginRunnerClient} from './plugin-runner-client.js';
 
-type Registration = ReturnType<Store['getPluginRuntime']>;
 type Fence = () => void;
 type ResourceKind = ManagedResource['kind'];
 
@@ -27,7 +26,7 @@ export interface RuntimeExecutor {
   close(): void;
 }
 
-export function runtimeExecutor(backend:DockerBackend | undefined, store:Store,
+export function runtimeExecutor(backend:DockerBackend | undefined, store:BackupRegistry,
   egress?:EgressPolicy, env:NodeJS.ProcessEnv=process.env): RuntimeExecutor | undefined {
   if (!backend) return;
   const common = {

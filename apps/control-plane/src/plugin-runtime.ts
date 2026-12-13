@@ -1,7 +1,6 @@
 import {isAbsolute} from 'node:path';
 import {mkdirSync,lstatSync} from 'node:fs';
 import {runtimeExecutor,type RuntimeExecutor} from './plugin-runtime-executor.js';
-import {PluginRepository} from './plugins.js';
 import {verifyPluginReadiness,type ReadinessProof} from './plugin-upgrade-readiness.js';
 import {UpgradeOperation} from './plugin-upgrade-operation.js';
 import {isLegacyPlugin} from './compat/legacy-products.js';
@@ -195,10 +194,7 @@ export class PluginRuntimeController {
       const now=Date.now();
       if(now>=this.nextReconciliation){
         // Registration snapshot and event watermark must refer to the same read.
-        const {records,seq}=this.store.pluginAccessRead(db=>({
-          records:new PluginRepository(db).runtimes(),
-          seq:Number(db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM mcp_plugin_events').get()?.seq),
-        }));
+        const {records,seq}=this.store.pluginRuntimeSnapshot();
         const ids=new Set(records.map(record=>record.registration.manifest.id));
         for(const id of this.observations.keys())if(!ids.has(id))this.forget(id);
         for(const record of records)this.schedule(record.registration.manifest.id,false,record);
@@ -207,9 +203,7 @@ export class PluginRuntimeController {
       }else{
         // One indexed tail read on idle ticks, irrespective of registry size.
         // A retention gap is repaired by an immediate full snapshot.
-        const events=this.store.pluginAccessRead(db=>db.prepare(
-          'SELECT seq,plugin_id,event FROM mcp_plugin_events WHERE seq>? ORDER BY seq LIMIT 1024'
-        ).all(this.lastSequence));
+        const events=this.store.pluginEventsAfter(this.lastSequence);
         if(events.length&&Number(events[0].seq)>this.lastSequence+1){this.nextReconciliation=0;return;}
         for(const row of events){
           if(row.event==='release_imported'){
@@ -332,8 +326,7 @@ export class PluginRuntimeController {
       // A user-bound legacy adapter can only be tested using a user's key.
       // All native plugins, signed versions and explicit readiness contracts
       // must pass the protocol gate, including manually activated versions.
-      observed.requiresProof??=!isLegacyPlugin(id)||Boolean(manifest.readiness)||this.store.pluginAccessRead(db=>Boolean(
-        db.prepare('SELECT 1 FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,manifest.version)));
+      observed.requiresProof??=!isLegacyPlugin(id)||Boolean(manifest.readiness)||this.store.hasPluginRelease(id,manifest.version);
       const fallback=observed.requiresProof?undefined:target.mcpUrl??target.appUrl;
       const endpoint=healthUrl??fallback;
       if(endpoint){
@@ -491,13 +484,7 @@ export class PluginRuntimeController {
     if(operationId===undefined)this.store.assertNoPluginUpgrade(id);
     if(state==='enabled')this.assertRunnable(id);
     if(operationId===undefined)this.store.setPluginDesiredState(id,state,expected);
-    else this.store.pluginAccessWrite(db=>{
-      const repo=new PluginRepository(db),record=repo.runtime(id);
-      const active=new UpgradeOperation(id,record.owner,operationId).ensure(db);
-      if(state==='enabled'?(active.phase!=='starting'&&active.phase!=='rolling_back'):
-        (active.phase!=='stopping'&&active.phase!=='rolling_back'))throw new Fault(409,'升级操作阶段不允许切换运行意图');
-      repo.setDesiredState(id,state);
-    });
+    else UpgradeOperation.setIntent(this.store,id,state,operationId);
     this.schedule(id, true);
     return this.get(id);
   }

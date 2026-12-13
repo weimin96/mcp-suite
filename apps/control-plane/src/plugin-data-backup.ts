@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
 import type {Store} from './db.js';
+import {assertVolumeCoverage} from './plugin-runtime-volumes.js';
 
 const runtimeLabel='io.mcp-suite.runtime.owner',resourceLabel='io.mcp-suite.resource.owner',kindLabel='io.mcp-suite.resource.kind';
 type Volume={name:string;label:string;kind?:string;serviceImage?:string;file:string;sha256:string;bytes:number};
@@ -15,9 +16,7 @@ const hashPattern=/^[a-f0-9]{64}$/;
 const sha=async(path:string)=>{const h=createHash('sha256');for await(const c of createReadStream(path))h.update(c);return h.digest('hex');};
 const fail=(message:string):never=>{throw Error(message);};
 
-type BackupRegistry=Pick<Store,'getPluginRuntime'|'pluginUpgrade'> & (
-  Pick<Store,'pluginAccessRead'> | {resources(owner:string):Array<{kind:'postgres'|'redis';mode:'external'|'managed';daemon:string|null}>}
-);
+export type BackupRegistry=Pick<Store,'getPluginRuntime'|'pluginUpgrade'|'resources'>;
 export async function pluginDataBackup(action:'backup'|'restore'|'restore-portable',database:string|BackupRegistry,id:string,directory:string,env:NodeJS.ProcessEnv=process.env,upgrade?:{operationId:string;signal:AbortSignal}){
   const internal=typeof database!=='string';
   if((!internal&&!isAbsolute(database))||!isAbsolute(directory)||!isPluginId(id)||internal!==Boolean(upgrade)||(internal&&action!=='backup'))throw Error('必须提供绝对数据库路径、插件 ID 和绝对备份目录');
@@ -50,18 +49,31 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
   try{
     // The lock must be obtained from the actual registry, not a copied snapshot.
     // This prevents the normal controller from restarting a volume during backup.
-    if(internal){
-      if(upgrade!.signal.aborted||store.pluginUpgrade(id)?.status!=='running'||store.pluginUpgrade(id)?.operationId!==upgrade!.operationId)fail('升级备份上下文已失效');
-    }else release=owned!.acquirePluginRuntime();
+    if(!internal)release=owned!.acquirePluginRuntime();
+    const checkOperation=()=>{
+      if(!upgrade){owned!.assertNoPluginUpgrade(id);return;}
+      const active=store.pluginUpgrade(id);
+      if(upgrade.signal.aborted||active?.status!=='running'||active.phase!=='checkpointing'||
+        active.operationId!==upgrade.operationId)fail('升级备份上下文已失效');
+    };
+    checkOperation();
     const record=store.getPluginRuntime(id);
     if(record.registration.manifest.runtime.kind!=='container'||record.registration.desiredState!=='disabled'||record.containerDaemon)fail('请先停用容器插件并确认停止，再停止控制面');
-    owned?.assertNoPluginUpgrade(id);
     const owner=record.owner;
     if(!ownerPattern.test(owner))fail('插件归属无效');
     const daemon=docker(['info','--format','{{.ID}}']);
     const portable=action==='restore-portable';
-    const resources='resources' in store ? store.resources(owner) : store.pluginAccessRead(db=>
-      db.prepare("SELECT kind,mode,daemon FROM mcp_plugin_resources WHERE runtime_owner=?").all(owner));
+    const resources=store.resources(owner);
+    // Docker and hashing can take minutes. Never publish a checkpoint or
+    // continue a restore on a new registration, operation or allocation.
+    const current=()=>{
+      checkOperation();
+      const live=store.getPluginRuntime(id);
+      if(live.owner!==owner||live.revision!==record.revision||live.containerDaemon||
+        live.registration.configRevision!==record.registration.configRevision||
+        live.registration.desiredState!=='disabled'||JSON.stringify(store.resources(owner))!==JSON.stringify(resources))
+        fail('数据归档期间插件或资源登记发生变化');
+    };
     if((portable||internal)&&resources.some(r=>r.mode==='external'))fail('外部或共享资源需要独立备份与恢复，拒绝物理迁移');
     const allocations=resources.filter(r=>r.mode==='managed');
     if(!portable&&allocations.some(row=>row.daemon!==daemon))fail('当前 Docker 守护进程与资源记录不一致');
@@ -105,18 +117,20 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
           proof(v,owner);volumes.push(v);
         }
       }
+      current();
+      assertVolumeCoverage(record,resources,volumes);
       if(!volumes.length&&internal)return {volumes:0,directory:null};
       if(!volumes.length||volumes.length>10)fail('没有可备份数据卷或数量超过限制');
-      for(const allocation of allocations)if(!volumes.some(v=>v.kind===allocation.kind))fail('托管资源卷缺失');
       mkdirSync(directory,{mode:0o700});
       // Write manifest last. An interrupted backup is never accepted as a complete restore source.
       for(const v of volumes){
         const path=join(directory,v.file);
-        if(upgrade?.signal.aborted)fail('升级备份已取消');
+        current();
         await archive(v,path,false);
         v.bytes=lstatSync(path).size;
         v.sha256=await sha(path);
       }
+      current();
       const manifest:Backup={schemaVersion:1,pluginId:id,owner,daemon,pluginVersion:record.registration.manifest.version,createdAt:new Date().toISOString(),volumes};
       writeFileSync(join(directory,'manifest.json'),JSON.stringify(manifest,null,2)+'\n',{flag:'wx',mode:0o600});
       return {volumes:volumes.length,directory};
@@ -129,7 +143,7 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
     if(portable&&(!/^[A-Za-z0-9:_-]{1,128}$/.test(manifest.daemon)||manifest.daemon===daemon||allocations.some(row=>row.daemon!==manifest.daemon)))fail('便携恢复要求源守护进程身份一致且与目标不同');
     if(portable&&(docker(['container','ls','--all','--quiet','--filter','label='+runtimeLabel+'='+owner])||docker(['container','ls','--all','--quiet','--filter','label='+resourceLabel+'='+owner])))fail('目标存在插件或业务容器，拒绝便携恢复');
     if(new Set(manifest.volumes.map(v=>v.name)).size!==manifest.volumes.length)fail('备份包含重复数据卷');
-    for(const allocation of allocations)if(!manifest.volumes.some(v=>v.kind===allocation.kind))fail('备份缺少托管资源卷');
+    assertVolumeCoverage(record,resources,manifest.volumes);
     // Preflight all archives before creating any volume. Refuse existing targets;
     // recovery never destroys or overwrites a live or retained data volume.
     const existing=new Set(lines(docker(['volume','ls','--quiet'])));
@@ -145,19 +159,14 @@ export async function pluginDataBackup(action:'backup'|'restore'|'restore-portab
     const created:Volume[]=[];
     try{
       for(const v of manifest.volumes){
+        current();
         const labels=['--label',v.label+'='+owner,...(v.kind?['--label',kindLabel+'='+v.kind]:[])];
         docker(['volume','create','--driver','local',...labels,v.name]);
         created.push(v);proof(v,owner);
         await archive(v,join(directory,v.file),true);
       }
-      if(portable)owned!.pluginAccessWrite(db=>{
-        const current=db.prepare("SELECT runtime_owner,runtime_revision,desired_state,container_daemon FROM mcp_plugins WHERE id=?").get(id);
-        if(!current||current.runtime_owner!==owner||current.runtime_revision!==record.revision||current.desired_state!=='disabled'||current.container_daemon)fail('恢复过程中插件登记发生变化');
-        const updated=db.prepare("UPDATE mcp_plugin_resources SET daemon=? WHERE runtime_owner=? AND mode='managed' AND daemon=?").run(daemon,owner,manifest.daemon);
-        if(Number(updated.changes)!==allocations.length)fail('恢复过程中资源登记发生变化');
-        db.prepare("UPDATE mcp_plugins SET runtime_revision=runtime_revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?").run(id);
-        db.prepare("INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,event,detail) VALUES(?,?,?,?)").run(id,owner,'portable_restored',String(manifest.createdAt).slice(0,64));
-      });
+      current();
+      if(portable)owned!.restorePluginPortable(record,manifest.daemon,daemon,allocations.length,String(manifest.createdAt).slice(0,64));
     }catch(error){
       // Only volumes created by this invocation are candidates for cleanup.
       // The original backup remains untouched, even if cleanup cannot complete.

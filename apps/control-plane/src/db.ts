@@ -6,13 +6,18 @@ import type {PluginDesiredState,PluginManifest} from '@mcp-suite/control-contrac
 import type {ShareCreateRequest,ShareProduct,ShareUpdateRequest} from '@mcp-suite/share-contracts';
 import {CatalogRepository} from './default-layers.js';
 import {Fault,type Key} from './model.js';
-import {PluginRepository} from './plugins.js';
+import {PluginRepository,type PluginRuntimeRecord} from './plugins.js';
+import {runtimeVolumes} from './plugin-runtime-volumes.js';
+import {PluginRuntimeRepository,type ObservationPhase} from './plugin-runtime-repository.js';
+import {UpgradeOperation,upgradeStatus} from './plugin-upgrade-operation.js';
 import {RegistryRepository} from './registry.js';
 import {RuntimeObservationRepository} from './runtime-observations.js';
 import {ShareRepository} from './shares.js';
 import {CONTROL_APPLICATION_ID as APP_ID,migrateControlSchema,supportedControlSchema} from './control-schema.js';
 import type {PluginPrecondition} from './plugin-preconditions.js';
 import type {ListWindow} from './list-window.js';
+
+type TransactionResult<T>=T extends PromiseLike<unknown>?never:T;
 
 export function sqlitePath(env:NodeJS.ProcessEnv):string {
   if(env.MCP_CONTROL_DATABASE_URL)
@@ -54,8 +59,9 @@ export class Store {
           db.exec('PRAGMA application_id='+APP_ID);
         }
         migrateControlSchema(db,version);
-      });
+      },'bootstrap');
       if(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode!=='wal')throw new Error('SQLite WAL 不可用；请使用本机持久化磁盘');
+      db.exec('PRAGMA query_only=ON');
     }catch(e){db.close();this.conn=undefined;throw e;}
   }
   async close(){this.conn?.close();this.conn=undefined;}
@@ -66,22 +72,34 @@ export class Store {
   }
   async ready(){this.checkState();}
   // No await in this scope. BEGIN IMMEDIATE serializes mutations with the CLI and other connections.
-  private tx<T>(fn:()=>T,readOnly=false):T {
-    const db=this.db;db.exec(readOnly?'BEGIN':'BEGIN IMMEDIATE');
-    try{const result=fn();db.exec('COMMIT');return result;}catch(e){
-      try{db.exec('ROLLBACK');}catch{
-        // Some SQLite I/O errors abort a transaction automatically. Never reuse a connection of uncertain state.
+  private tx<T>(fn:()=>T,mode:'read'|'write'|'bootstrap'='write'):T {
+    const db=this.db;
+    if(db.isTransaction)throw new Error('控制面不允许嵌套事务');
+    // BEGIN is deferred, not read-only. Restrict the connection between
+    // writes too: a prepared statement retained after a read must not be
+    // able to bypass the freeze. This is a programming guard, not a sandbox.
+    try{
+      if(mode==='write')db.exec('PRAGMA query_only=OFF');
+      db.exec(mode==='read'?'BEGIN':'BEGIN IMMEDIATE');
+      const result=fn();
+      db.exec('COMMIT');
+      return result;
+    }catch(e){
+      if(db.isTransaction)try{db.exec('ROLLBACK');}catch{
+        // Never reuse a connection in uncertain transaction state.
         this.conn=undefined;db.close();
       }
       throw e;
+    }finally{
+      if(mode==='write'&&this.conn===db)db.exec('PRAGMA query_only=ON');
     }
   }
   private write<T>(fn:()=>T){return this.tx(()=>{if(this.checkState()!==0)throw new Fault(409,'管理写入已冻结');return fn();});}
   private get catalogs(){return new CatalogRepository(this.db);}
-  catalogState(product:MapProduct){return this.tx(()=>this.catalogs.state(product),true);}
+  catalogState(product:MapProduct){return this.tx(()=>this.catalogs.state(product),'read');}
   catalogHistory(product:MapProduct,before?:number){return this.catalogs.history(product,before);}
   catalogRelease(product:MapProduct,revision?:number){return this.catalogs.release(product,revision);}
-  catalogEpoch(){return this.tx(()=>this.catalogs.epoch(),true);}
+  catalogEpoch(){return this.tx(()=>this.catalogs.epoch(),'read');}
   // Rotating the catalog generation is a management write, so it obeys the same freeze as edits.
   rotateCatalogEpoch(){return this.write(()=>this.catalogs.rotateEpoch());}
   saveCatalog(product:MapProduct,expected:number,tree:DefaultLayerTree){return this.write(()=>this.catalogs.save(product,expected,tree));}
@@ -100,7 +118,7 @@ export class Store {
   async freezeAndExport(){
     return this.tx(()=>{
       this.checkState();
-      if(this.db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE status='running' LIMIT 1").get())throw new Fault(409,'插件正在升级，暂不能冻结管理写入');
+      if(UpgradeOperation.anyRunning(this.db))throw new Fault(409,'插件正在升级，暂不能冻结管理写入');
       this.db.exec('UPDATE mcp_control_state SET writes_frozen=1 WHERE singleton=1');
       return {version:2,keys:this.registry.rows()};
     });
@@ -118,42 +136,31 @@ export class Store {
     catch{lock.close();throw new Error('此控制面数据库已由其他插件运行控制器管理');}
     return ()=>lock.close();
   }
-  pluginAccessRead<T>(fn:(db:DatabaseSync)=>T):T{return this.tx(()=>fn(this.db),true);}
-  pluginAccessWrite<T>(fn:(db:DatabaseSync)=>T):T{return this.write(()=>fn(this.db));}
-  pluginUpgrade(id:string){
-    return this.pluginAccessRead(db=>db.prepare('SELECT operation_id AS operationId,from_version AS fromVersion,to_version AS toVersion,status,phase,error,checkpoint,updated_at AS updatedAt FROM mcp_plugin_upgrades WHERE plugin_id=?').get(id)??null);
-  }
+  pluginAccessRead<T>(fn:(db:DatabaseSync)=>TransactionResult<T>):T{return this.tx(()=>fn(this.db),'read');}
+  pluginAccessWrite<T>(fn:(db:DatabaseSync)=>TransactionResult<T>):T{return this.write(()=>fn(this.db));}
+  pluginUpgrade(id:string){return this.pluginAccessRead(db=>upgradeStatus(db,id));}
   assertNoPluginUpgrade(id:string){
     if(this.pluginUpgrade(id)?.status==='running')throw new Fault(409,'插件正在升级');
   }
   interruptPluginUpgrades(){
     // Called under the exclusive runtime lock, before any enabled plugin is started.
-    if(!this.pluginAccessRead(db=>db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE status='running' LIMIT 1").get()))return;
-    this.pluginAccessWrite(db=>{
-      db.exec(`UPDATE mcp_plugins SET desired_state='disabled',runtime_revision=runtime_revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        WHERE EXISTS(SELECT 1 FROM mcp_plugin_upgrades u WHERE u.plugin_id=mcp_plugins.id AND u.runtime_owner=mcp_plugins.runtime_owner AND u.status='running');
-        UPDATE mcp_plugin_upgrades SET status='interrupted',phase='completed',error='控制面在升级期间中断，插件已停用；请确认数据兼容性后手动回滚或启用',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status='running';`);
-    });
+    if(this.pluginAccessRead(UpgradeOperation.anyRunning))this.pluginAccessWrite(UpgradeOperation.interrupt);
   }
   notePluginContainer(id:string,owner:string,revision:number,daemon:string|null){
     return this.tx(()=>this.plugins.setContainerDaemon(id,owner,revision,daemon));
   }
-  notePluginObservation(id:string,owner:string,revision:number,phase:'starting'|'checking'|'stopping'|'ready'|'stopped'|'error',failureCount:number,error?:string){
-    return this.tx(()=>{
-      const current=this.db.prepare('SELECT 1 FROM mcp_plugins WHERE id=? AND runtime_owner=? AND runtime_revision=?').get(id,owner,revision);
-      if(!current)return false;
-      const previous=this.db.prepare('SELECT runtime_owner,runtime_revision,phase,error FROM mcp_plugin_runtime_observation WHERE plugin_id=?').get(id);
-      const now=new Date().toISOString();
-      this.db.prepare(`INSERT INTO mcp_plugin_runtime_observation(plugin_id,runtime_owner,runtime_revision,phase,failure_count,updated_at,error)
-        VALUES(?,?,?,?,?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET runtime_owner=excluded.runtime_owner,runtime_revision=excluded.runtime_revision,phase=excluded.phase,failure_count=excluded.failure_count,updated_at=excluded.updated_at,error=excluded.error`).run(id,owner,revision,phase,failureCount,now,error??null);
-      if(!previous||previous.runtime_owner!==owner||previous.runtime_revision!==revision||previous.phase!==phase||previous.error!==(error??null))
-        this.db.prepare('INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,runtime_revision,event,detail) VALUES(?,?,?,?,?)').run(id,owner,revision,'runtime_'+phase,error??null);
-      return true;
-    });
+  notePluginObservation(id:string,owner:string,revision:number,phase:ObservationPhase,failureCount:number,error?:string){
+    return this.tx(()=>new PluginRuntimeRepository(this.db).note(id,owner,revision,phase,failureCount,error));
   }
   pluginRuntimeHistory(id:string,before:number,limit:number){
-    return this.pluginAccessRead(db=>({observation:db.prepare('SELECT runtime_owner AS owner,runtime_revision AS revision,phase,failure_count AS failures,updated_at AS updatedAt,error FROM mcp_plugin_runtime_observation WHERE plugin_id=?').get(id)??null,
-      events:db.prepare('SELECT seq,event,runtime_owner AS owner,runtime_revision AS revision,detail,occurred_at AS occurredAt FROM mcp_plugin_events WHERE plugin_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(id,before,limit)}));
+    return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).history(id,before,limit));
+  }
+  pluginRuntimeSnapshot(){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).snapshot());}
+  pluginEventsAfter(seq:number){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).eventsAfter(seq));}
+  hasPluginRelease(id:string,version:string){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).hasRelease(id,version));}
+  resources(owner:string){return this.pluginAccessRead(db=>runtimeVolumes(db,owner));}
+  restorePluginPortable(record:PluginRuntimeRecord,source:string,daemon:string,managedCount:number,createdAt:string){
+    this.write(()=>this.plugins.restorePortable(record,source,daemon,managedCount,createdAt));
   }
   getPluginRuntime(id:string){return this.plugins.runtime(id);}
   listPluginRuntimes(window?:{limit:number;offset:number}){return this.plugins.runtimes(window);}
@@ -171,8 +178,8 @@ export class Store {
   async monitor(configured:ReadonlySet<ControlProduct>){return this.observations.read(configured);}
 
   private get shares(){return new ShareRepository(this.db);}
-  async listShares(page?:ListWindow){return this.tx(()=>this.shares.list(page),true);}
-  async getShare(id:string){return this.tx(()=>this.shares.get(id),true);}
+  async listShares(page?:ListWindow){return this.tx(()=>this.shares.list(page),'read');}
+  async getShare(id:string){return this.tx(()=>this.shares.get(id),'read');}
   async createShare(input:ShareCreateRequest,publicBase:string){return this.write(()=>this.shares.create(input,publicBase));}
   async updateShare(id:string,patch:ShareUpdateRequest){return this.write(()=>this.shares.update(id,patch));}
   async revokeShare(id:string){return this.write(()=>this.shares.revoke(id));}

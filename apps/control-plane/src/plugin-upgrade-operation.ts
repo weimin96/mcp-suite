@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import type {Store} from './db.js';
+import type {PluginDesiredState} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
 import {PluginRepository} from './plugins.js';
 import type {ReadinessSummary,toolDiff} from './plugin-upgrade-readiness.js';
@@ -19,9 +20,15 @@ const next:Record<ActivePhase,readonly (ActivePhase|Terminal)[]>={
 };
 const conflict=():never=>{throw new Fault(409,'插件升级操作或阶段已变更');};
 
+const fields=`operation_id AS operationId,from_version AS fromVersion,to_version AS toVersion,
+    status,phase,error,checkpoint,updated_at AS updatedAt`;
+
+export function upgradeStatus(db:DatabaseSync,id:string) {
+  return db.prepare('SELECT '+fields+' FROM mcp_plugin_upgrades WHERE plugin_id=?').get(id)??null;
+}
+
 export function currentUpgrade(db:DatabaseSync,id:string) {
-  const row=db.prepare(`SELECT operation_id AS operationId,from_version AS fromVersion,to_version AS toVersion,
-    status,phase,error,checkpoint,updated_at AS updatedAt,proof FROM mcp_plugin_upgrades WHERE plugin_id=?`).get(id);
+  const row=db.prepare('SELECT '+fields+',proof FROM mcp_plugin_upgrades WHERE plugin_id=?').get(id);
   if(!row)return null;
   return {...row,proof:row.proof?JSON.parse(String(row.proof)) as Verification:null};
 }
@@ -30,7 +37,40 @@ export function currentUpgrade(db:DatabaseSync,id:string) {
  * registration owner and predecessor phase fence every external completion. */
 export class UpgradeOperation {
   constructor(readonly id:string,readonly owner:string,readonly operationId:string){}
+  static anyRunning(db:DatabaseSync){
+    return Boolean(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE status='running' LIMIT 1").get());
+  }
+  static interrupt(db:DatabaseSync){
+    const plugins=new PluginRepository(db);
+    const rows=db.prepare("SELECT plugin_id,runtime_owner,operation_id FROM mcp_plugin_upgrades WHERE status='running'").all();
+    for(const row of rows){
+      const op=new UpgradeOperation(String(row.plugin_id),String(row.runtime_owner),String(row.operation_id));
+      plugins.interrupt(op);
+      const result=db.prepare(`UPDATE mcp_plugin_upgrades SET status='interrupted',phase='completed',
+        error='控制面在升级期间中断，插件已停用；请确认数据兼容性后手动回滚或启用',updated_at=?
+        WHERE plugin_id=? AND runtime_owner=? AND operation_id=? AND status='running'`)
+        .run(new Date().toISOString(),op.id,op.owner,op.operationId);
+      if(result.changes!==1)conflict();
+    }
+  }
+  assertIntent(db:DatabaseSync,id:string,owner:string,state:PluginDesiredState){
+    if(id!==this.id||owner!==this.owner)conflict();
+    const {phase}=this.ensure(db);
+    if(state==='enabled'?(phase!=='starting'&&phase!=='rolling_back'):
+      (phase!=='stopping'&&phase!=='rolling_back'&&phase!=='verifying_rollback'))conflict();
+  }
+  assertSwitch(db:DatabaseSync,id:string,owner:string,from:string,to:string){
+    if(id!==this.id||owner!==this.owner)conflict();
+    const active=this.ensure(db);
+    if(!(active.phase==='switching'&&active.from_version===from&&active.to_version===to||
+      active.phase==='rolling_back'&&active.to_version===from&&active.from_version===to))
+      throw new Fault(409,'升级操作目标已变更');
+    return active;
+  }
   static begin(db:DatabaseSync,id:string,owner:string,from:string,to:string,before:ReadinessSummary) {
+    const live=new PluginRepository(db).runtime(id);
+    if(live.owner!==owner||live.registration.manifest.version!==from||before.version!==from||
+       before.runtimeRevision!==live.revision||!before.checks.length||from===to)conflict();
     const op=new UpgradeOperation(id,owner,randomUUID());
     const result=db.prepare(`INSERT INTO mcp_plugin_upgrades(plugin_id,operation_id,runtime_owner,from_version,to_version,status,phase,error,updated_at,proof)
       VALUES(?,?,?,?,?,'running','stopping',NULL,?,?) ON CONFLICT(plugin_id) DO UPDATE SET
@@ -65,7 +105,7 @@ export class UpgradeOperation {
         WHERE p.id=? AND p.runtime_owner=? AND p.runtime_revision=? AND p.desired_state='enabled'
           AND json_extract(p.manifest,'$.version')=?`).get(this.id,this.owner,evidence.runtimeRevision,evidence.version))conflict();
     }
-    if(step==='failed')new PluginRepository(db).setDesiredState(this.id,'disabled');
+    if(step==='failed')new PluginRepository(db).setDesiredState(this.id,'disabled',undefined,this);
     const result=db.prepare(`UPDATE mcp_plugin_upgrades SET phase=?,status=?,error=COALESCE(?,error),
       proof=json_patch(COALESCE(proof,'{}'),?),updated_at=?
       WHERE plugin_id=? AND operation_id=? AND runtime_owner=? AND status='running' AND phase=?`)
@@ -80,7 +120,13 @@ export class UpgradeOperation {
     db.prepare("INSERT INTO mcp_plugin_events(plugin_id,runtime_owner,event,detail) VALUES(?,?,'upgrade_checkpoint',?)")
       .run(this.id,this.owner,this.operationId);
   }
-  static verifying(store:Store,id:string,owner:string,revision:number) {
+  static setIntent(store:Pick<Store,'pluginAccessWrite'>,id:string,state:PluginDesiredState,operationId:string){
+    store.pluginAccessWrite(db=>{
+      const repo=new PluginRepository(db),record=repo.runtime(id);
+      repo.setDesiredState(id,state,undefined,new UpgradeOperation(id,record.owner,operationId));
+    });
+  }
+  static verifying(store:Pick<Store,'pluginAccessWrite'|'pluginUpgrade'>,id:string,owner:string,revision:number) {
     const op=store.pluginUpgrade(id);
     if(!op||op.status!=='running'||(op.phase!=='starting'&&op.phase!=='rolling_back'))return;
     store.pluginAccessWrite(db=>{
