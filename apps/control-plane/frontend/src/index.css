@@ -1,0 +1,46 @@
+@import "tailwindcss";
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-popover: var(--card);
+  --color-popover-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--border);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+:root {
+  --radius: .55rem;
+  --background: oklch(.985 .002 250);
+  --foreground: oklch(.22 .015 250);
+  --card: white;
+  --primary: oklch(.44 .15 252);
+  --primary-foreground: white;
+  --secondary: oklch(.96 .006 250);
+  --muted: oklch(.96 .006 250);
+  --muted-foreground: oklch(.49 .02 250);
+  --accent: oklch(.94 .017 250);
+  --destructive: oklch(.55 .20 26);
+  --border: oklch(.90 .01 250);
+  --ring: oklch(.62 .10 250);
+}
+@layer base {
+  * { @apply border-border; }
+  body { @apply bg-background text-foreground text-sm antialiased; font-family: system-ui, sans-serif; }
+  button:not(:disabled) {cursor:pointer}
+  [hidden] {display:none!important}
+}

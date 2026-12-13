@@ -1,19 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MCP 管理中心</title><link rel="stylesheet" href="/assets/app.css"><link rel="stylesheet" href="/assets/collaboration/workspace.css"><script type="module" src="/assets/app.js"></script></head><body>
-<header><h1>MCP 管理中心</h1><nav aria-label="管理导航"><a href="/admin/keys">API Key</a><a href="/admin/monitor">运行监控</a><a href="/admin/shares">分享链接</a><a href="/admin/plugins">插件管理</a><a id="catalog-link" hidden href="/admin/default-layers">默认图层树</a></nav><button id="signout" hidden>退出</button></header>
-<main><p role="status" id="status" aria-live="polite"></p>
-<form id="login"><h2>管理登录</h2><label>管理密钥<input required type="password" id="token" autocomplete="off"></label><button>登录</button></form>
-<section hidden id="keys"><h2>API Key</h2>
-<details id="collaboration"><summary>项目协作</summary><div id="workspace"></div></details>
-<form id="create"><label>平台名称<input required id="name" maxlength="80"></label><fieldset><legend>产品授权</legend><div id="grants"></div></fieldset><button>创建 Key</button></form>
-<div id="issued" hidden><label>新密钥（仅显示一次）<input id="plain" readonly autocomplete="off"></label><button id="dismiss">已保存，隐藏</button></div><div id="records"></div></section>
-<section hidden id="monitor"><div class="row"><h2>运行监控</h2><button id="refresh">刷新</button></div>
-<p><span id="monitor-status" role="status"></span><span id="monitor-sample" hidden>最后成功采样 <time id="monitor-sampled-at"></time></span></p><div id="runtimes"></div></section>
-<section id="catalog" hidden aria-label="默认图层树"></section>
-<section hidden id="shares"><div class="row"><h2>分享链接</h2><button id="share-refresh">刷新</button></div>
-<div id="share-issued" hidden><label>新公开链接（仅显示一次）<input id="share-link" readonly autocomplete="off"></label><button id="share-copy">复制</button><button id="share-dismiss">已保存，隐藏</button></div>
-<div id="share-records"></div></section>
-<section id="plugins" hidden aria-label="插件管理"></section>
-<template id="plugin-admin-template">
+
   <div class="row"><h2>插件管理</h2><button type="button" data-part="refresh">刷新</button><button type="button" data-part="add" aria-expanded="false" aria-controls="plugin-add-form">添加插件</button></div>
   <form id="plugin-add-form" data-part="add-form" hidden>
     <label>导入 JSON 文件<input type="file" accept=".json,application/json" data-part="file"></label>
@@ -45,5 +30,3 @@
   </form>
   <div data-part="issued" hidden></div>
   <div data-part="keys"></div>
-</template>
-</main></body></html>

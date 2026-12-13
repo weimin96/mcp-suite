@@ -54,7 +54,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountLegacyControl(app,store,adapters,secrets.sharePublicBase,license);
   const pub=fileURLToPath(new URL('../public/',import.meta.url));
-  app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers','/admin/shares','/admin/plugins'],(_req,res)=>res.sendFile('index.html',{root:pub}));
+  app.get(['/','/admin','/admin/keys','/admin/monitor','/admin/default-layers','/admin/shares','/admin/plugins'],(_req,res)=>res.sendFile('react-admin/index.html',{root:pub}));
   // Opaque-origin sandbox shell: never serves arbitrary plugin HTML in the admin origin.
   app.get('/plugin-app-frame',(_req,res)=>res.set({
     'X-Frame-Options':'SAMEORIGIN',

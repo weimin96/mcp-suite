@@ -24,51 +24,43 @@ test('workspace editor: member changes, explicit approval, no implicit execution
     await browser('wait','#collaboration summary');
     await browser('click','#collaboration summary');
     await browser('wait','#workspace .workspace-member');
-    const proof=await browser('eval',`(async()=>{
-      const root=document.querySelector('#workspace');
-      const chosen=${JSON.stringify(f.spaceId)};
-      const contains=value=>root.textContent.includes(value);
-      const wait=async predicate=>{
-        const end=performance.now()+4000;
-        while(!predicate()){
-          if(performance.now()>end)throw Error('workspace view did not settle');
-          await new Promise(resolve=>requestAnimationFrame(resolve));
-        }
+    await browser('select','[aria-label="工作空间"]',f.spaceId);
+    await browser('wait','--fn','document.querySelector("[aria-label=项目说明]")?.value==="测试片区"');
+    assert.equal(await browser('get','count','.workspace-member'),'4');
+    await browser('find','role','button','click','--name','批准此步骤','--exact');
+    await browser('wait','[role=dialog]');
+    await browser('find','role','button','click','--name','取消','--exact');
+    await browser('wait','--fn','!document.querySelector("[role=dialog]")');
+    assert.match(await browser('get','text','#workspace'),/等待审批/);
+    await browser('fill','[aria-label="项目说明"]','浏览器验收');
+    await browser('select','[aria-label^="Scoped "][aria-label$=" 的角色"]','viewer');
+    await browser('find','role','button','click','--name','保存成员与说明','--exact');
+    await browser('wait','--fn',`(()=>{const b=[...document.querySelectorAll('[role=dialog] button')].find(e=>e.textContent==='确认');if(!b)return false;const r=b.getBoundingClientRect();return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()`);
+    await browser('find','role','button','click','--name','确认','--exact');
+    await browser('wait','--text','项目已保存');
+    await browser('find','role','button','click','--name','批准此步骤','--exact');
+    await browser('wait','--fn',`(()=>{const b=[...document.querySelectorAll('[role=dialog] button')].find(e=>e.textContent==='确认');if(!b)return false;const r=b.getBoundingClientRect();return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()`);
+    await browser('find','role','button','click','--name','确认','--exact');
+    await browser('wait','--text','已批准，等待创建人执行');
+    await browser('click','#collaboration summary');
+    await browser('wait','--fn','document.querySelector("#workspace").childElementCount===0');
+    // Delay the real spaces response even if fetch has resolved. Closing the
+    // React view must abort its request and ignore a delayed successful reply.
+    await browser('eval',`(()=>{
+      const original=window.fetch;
+      window.fetch=async(...args)=>{
+        const response=await original(...args);
+        if(args[0]==='/api/admin/spaces')return new Promise(resolve=>{window.__releaseWorkspace=()=>resolve(response)});
+        return response;
       };
-      let permission=false,prompts=0;
-      window.confirm=()=>{prompts++;return permission;};
-      const input=()=>root.querySelector('[aria-label="项目说明"]');
-      const spaces=root.querySelector('[aria-label="工作空间"]');
-      spaces.value=chosen;
-      spaces.dispatchEvent(new Event('change'));
-      await wait(()=>input()?.value==='测试片区');
-      if(root.querySelectorAll('.workspace-member').length!==4)throw Error('unexpected member count');
-      const click=label=>Array.from(root.querySelectorAll('button')).find(b=>b.textContent===label).click();
-      click('批准此步骤');
-      if(!contains('等待审批')||prompts!==1)throw Error('declined approval was not respected');
-      permission=true;
-      input().value='浏览器验收';
-      const role=root.querySelector('[aria-label^="Scoped "][aria-label$=" 的角色"]');
-      role.value='viewer';
-      click('保存成员与说明');
-      await wait(()=>contains('项目已保存'));
-      click('批准此步骤');
-      await wait(()=>contains('已批准，等待创建人执行'));
-      if(prompts!==3)throw Error('missing explicit decisions');
-      document.querySelector('#collaboration').open=false;
-      await wait(()=>root.childElementCount===0);
-      const {workspaceAdmin}=await import('/assets/collaboration/workspace.js');
-      const text=(tag,value)=>Object.assign(document.createElement(tag),{textContent:value});
-      const panel=workspaceAdmin(root,text);
-      let finish;
-      const pending=panel.open(()=>new Promise(resolve=>{finish=resolve;}));
-      panel.close();
-      finish([{id:chosen,name:'late'}]);
-      await pending;
-      if(root.childElementCount!==0)throw Error('stale data rendered after closing');
-      return 'workspace-browser-ok';
+      window.__restoreWorkspace=()=>{window.fetch=original};
     })()`);
-    assert.match(proof,/workspace-browser-ok/);
+    await browser('click','#collaboration summary');
+    await browser('wait','--fn','typeof window.__releaseWorkspace==="function"');
+    await browser('click','#collaboration summary');
+    await browser('wait','--fn','document.querySelector("#workspace").childElementCount===0');
+    await browser('eval','window.__releaseWorkspace();window.__restoreWorkspace()');
+    assert.equal(await browser('get','count','#workspace *'),'0');
     const project=await f.api(f.path,f.admin);
     assert.equal(project.description,'浏览器验收');
     assert.equal(project.keys.find((key:{keyId:string})=>key.keyId===f.narrow.record.id).role,'viewer');

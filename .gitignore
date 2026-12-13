@@ -14,3 +14,5 @@ node_modules/
 **/deploy/secrets/
 **/.idea/
 .mcp-suite
+
+/apps/control-plane/public/react-admin/
