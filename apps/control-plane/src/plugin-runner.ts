@@ -11,6 +11,7 @@ import {readEgressPolicy} from './plugin-egress.js';
 import {localDocker} from './plugin-docker.js';
 import {PluginTrustPolicy} from './plugin-trust.js';
 import {RunnerRegistry} from './plugin-runner-registry.js';
+import {runnerPoolProbe} from './plugin-runtime-topology.js';
 import {Fault} from './model.js';
 import {pluginDataBackup} from './plugin-data-backup.js';
 import type {ManagedResource} from './plugin-managed-resources.js';
@@ -67,14 +68,19 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
   let store:RunnerRegistry|undefined;
   const registry=()=>{
     if(!env.MCP_CONTROL_SQLITE_PATH||env.MCP_CONTROL_DATABASE_URL)throw new Fault(503,'未配置 Runner 只读登记文件');
-    return store??=new RunnerRegistry(env.MCP_CONTROL_SQLITE_PATH);
+    return store??=new RunnerRegistry(env.MCP_CONTROL_SQLITE_PATH,env);
   };
   let importing=false;
   const active=new Set<string>(),jobs=new Set<Promise<void>>(),shutdown=new AbortController();
   const handle=async(method:unknown,raw:unknown,signal:AbortSignal)=>{
     const args=object(raw);
-    if(method==='daemon')return driver.daemon();
+    if(method==='daemon'){
+      if(!Object.keys(args).length)return driver.daemon();
+      if(Object.keys(args).length!==1||args.poolProbe!==true)throw new Fault(400,'Runner 状态参数无效');
+      return runnerPoolProbe(env,await driver.daemon());
+    }
     if(method==='importOffline'){
+      if(env.MCP_CONTROL_RUNNER_POOL!==undefined)throw new Fault(409,'固定 Runner 池不提供离线镜像导入');
       if(importing)throw new Fault(429,'Runner 正在导入离线镜像');
       if(Object.keys(args).join(',')!=='slot'||typeof args.slot!=='string')throw new Fault(400,'离线导入参数无效');
       importing=true;
@@ -105,7 +111,7 @@ export async function startPluginRunner(env:NodeJS.ProcessEnv=process.env){
     };
     const r=current(),manifest=r.registration.manifest;
     if(manifest.runtime.kind!=='container')throw new Fault(409,'Runner 仅管理容器');
-    const daemon=await driver.daemon();current();
+    const daemon=await driver.daemon();current();db.assertDaemon(daemon);
     if(r.containerDaemon&&r.containerDaemon!==daemon)throw new Fault(503,'Runner 守护进程身份不一致');
     const kinds=db.resources(owner).filter(row=>row.mode==='managed');
     if(kinds.some(k=>k.daemon!==daemon))throw new Fault(503,'Runner 资源守护进程身份不一致');

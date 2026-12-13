@@ -50,6 +50,7 @@ export class PluginRunnerClient {
   }
   importOffline(slot:string,signal:AbortSignal){return this.invoke<{imageId:string;daemonImageId:string;alreadyPresent:boolean}>('importOffline',{slot},25*60_000,signal);}
   daemon(){return this.invoke<string>('daemon',{},5000);}
+  poolProbe(){return this.invoke<{daemon:string;fingerprint:string;slot:number}>('daemon',{poolProbe:true},5000);}
   apply(fence:RunnerFence,env:Record<string,string>,resources:ManagedResource[]){return this.invoke<number>('apply',{fence,env,resources});}
   stopRecord(fence:RunnerFence){return this.invoke<null>('stop',{fence});}
   sample(owner:string,kinds:('postgres'|'redis')[]){return this.invoke<Awaited<ReturnType<PluginDockerDriver['sample']>>>('sample',{owner,kinds},15000);}
