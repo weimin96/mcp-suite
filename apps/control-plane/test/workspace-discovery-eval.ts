@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type {TestContext} from 'node:test';
+import type {DiscoveryModel} from '../src/workspace-semantic.js';
 import {base,fixture,ids} from './workspace-fixture.js';
 
 // These are synthetic declarations, not product contracts. All selectable
@@ -86,8 +87,9 @@ export const verification:Task[]=[
 
 type Hit={pluginId:string;name:string};
 type Measure=(value:unknown)=>number;
-export async function evaluate(t:TestContext,tasks:Task[],countTokens?:Measure){
-  const f=await fixture(t,{tools});
+export async function evaluate(t:TestContext,tasks:Task[],countTokens?:Measure,discovery?:DiscoveryModel){
+  const f=await fixture(t,{tools,discovery});
+  const mode=discovery?{mode:'hybrid'}:{};
   const catalog=base+'/capabilities',auth=f.editor.key;
   const inventoryStart=performance.now();
   const inventory=await f.api(catalog,auth);
@@ -121,12 +123,18 @@ export async function evaluate(t:TestContext,tasks:Task[],countTokens?:Measure){
     full.push({pluginId:id,tools:list});
   }
   let relevant=0,found=0,selected=0,wrong=0,complete=0,negative=0,falsePositive=0,bytes=0,tokens=0;
-  const latency:number[]=[],discovery:number[]=[];
+  const latency:number[]=[],withDetails:number[]=[];
   const missedTasks:number[]=[],falseRecommendations:number[]=[];
+  let modelQueries=0,accepted=0;
+  const fallbacks:Record<string,number>={};
   for(const [index,{query,expected}] of tasks.entries()){
     const start=performance.now();
-    const {results,unavailable}=await f.api(catalog+'/search',auth,'POST',{query,limit:3});
+    const {results,unavailable,ranking}=await f.api(catalog+'/search',auth,'POST',{query,limit:3,...mode});
     const searchMs=performance.now()-start;
+    if(discovery){
+      if(ranking.mode==='hybrid'){modelQueries++;if(ranking.accepted)accepted++;}
+      else fallbacks[ranking.reason]=(fallbacks[ranking.reason]??0)+1;
+    }else assert.equal(ranking,undefined);
     latency.push(searchMs);
     assert.equal(unavailable,0);
     assert.ok(!JSON.stringify(results).includes('inputSchema'));
@@ -157,12 +165,22 @@ export async function evaluate(t:TestContext,tasks:Task[],countTokens?:Measure){
       assert.equal(result.content[0].text,key(hit));
       delivered.push(result.content[0].text);
     }
-    discovery.push(searchMs+detailsMs);
+    withDetails.push(searchMs+detailsMs);
     if(expected.every(id=>delivered.includes(id)))complete++;
     else missedTasks.push(index+1);
     const payload={catalog:inventory.plugins,results,contracts};
     bytes+=Buffer.byteLength(JSON.stringify(payload));
     if(countTokens)tokens+=countTokens(payload);
+  }
+  // Separate denominator for a valid project key without these two grants.
+  let denied=0;
+  for(const pluginId of [ids[0],ids[2]]){
+    const query=tools(pluginId)[0].name;
+    const result=await f.api(catalog+'/search',f.narrow.key,'POST',{query,pluginId,...mode},403);
+    assert.equal(result.results,undefined);
+    const detail=await f.api(catalog+'/'+pluginId+'/'+query,f.narrow.key,'GET',undefined,403);
+    assert.equal(detail.tool,undefined);
+    denied+=2;
   }
   assert.equal(f.calls.length,selected);
   for(const [id,headers] of sessions)assert.equal((await f.raw('/mcp/'+id,auth,'DELETE',undefined,headers)).status,204);
@@ -173,10 +191,11 @@ export async function evaluate(t:TestContext,tasks:Task[],countTokens?:Measure){
     return {p50:quantile(.5),p95:quantile(.95)};
   };
   const positives=tasks.length-negative;
-  return {queries:tasks.length,relevant,found,wrong,selected,complete,positives,falsePositive,negative,
+  return {queries:tasks.length,relevant,found,wrong,selected,complete,positives,falsePositive,negative,denied,
+    ...(discovery&&{modelQueries,accepted,fallbacks}),
     recallAt3:found/relevant,wrongSelectionRate:selected?wrong/selected:null,firstPass:complete/positives,
     missedTasks,falseRecommendations,fullListMs:round(fullListMs),catalogMs:round(catalogMs),
-    searchMs:quantiles(latency),searchAndDetailsMs:quantiles(discovery),
+    searchMs:quantiles(latency),searchAndDetailsMs:quantiles(withDetails),
     fullBytes:Buffer.byteLength(JSON.stringify(full)),meanSelectedBytes:Math.round(bytes/positives),
     ...(countTokens&&{fullTokens:countTokens(full),meanSelectedTokens:Math.round(tokens/positives)})};
 }

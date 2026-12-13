@@ -1,6 +1,7 @@
 import {Fault} from './model.js';
 import {MAX_TOOLS,TOOL_NAME} from './plugin-gateway-protocol.js';
 import {fields,granted,plain,pluginId,scoped,type WorkspaceContext,type WorkspaceKey} from './workspace-policy.js';
+import type {Retrieval} from './workspace-semantic.js';
 
 type Capability={pluginId:string;name:string;title:string;summary:string;tags:string[]};
 type Tool=Record<string,unknown>&{name:string};
@@ -29,6 +30,7 @@ function describe(id:string,tool:Tool):Capability{
 }
 function byId(a:{pluginId:string},b:{pluginId:string}){return a.pluginId.localeCompare(b.pluginId);}
 function byName(a:Capability,b:Capability){return byId(a,b)||a.name.localeCompare(b.name);}
+const capabilityText=(entry:Capability)=>[entry.title,entry.summary,...entry.tags].filter(Boolean).join('。')||entry.name;
 
 // Rank only the live, authorized corpus. A repeated boilerplate term must not
 // outweigh a rarer subject, and an isolated mention in a long description
@@ -80,6 +82,29 @@ function unavailable(failure:unknown){
     failure instanceof Error&&['AbortError','TimeoutError'].includes(failure.name);
 }
 
+// Do not mix the scale of lexical scores with model-dependent cosine values.
+// Require a confident winner before fusing ranks. Never outrank an exact name.
+function fuse(entries:Capability[],lexical:ReturnType<typeof rank>,query:string,limit:number,
+              {similarities,minimum}:Exclude<Retrieval,{reason:string}>){
+  const vector=entries.map((entry,i)=>({entry,score:similarities[i]}))
+    .sort((a,b)=>b.score-a.score||byName(a.entry,b.entry));
+  if(!vector.length||vector[0].score<minimum||vector.length>1&&vector[0].score-vector[1].score<0.04)
+    return {results:lexical,ranking:{mode:'hybrid',accepted:false}};
+  const key=(c:Capability)=>c.pluginId+'\0'+c.name;
+  const exact=lower(query.trim());
+  const pool=new Map<string,Capability&{score:number}>();
+  for(const [i,entry] of lexical.entries()){
+    pool.set(key(entry),{...entry,score:(lower(entry.name)===exact?1:0)+1/(5+i)});
+  }
+  for(const [i,{entry,score}] of vector.slice(0,limit).entries()){
+    if(score<minimum)break;
+    pool.set(key(entry),{...entry,score:(pool.get(key(entry))?.score??0)+.75/(5+i)});
+  }
+  const results=[...pool.values()].sort((a,b)=>b.score-a.score||byName(a,b)).slice(0,limit)
+    .map(entry=>({...entry,score:Math.round(entry.score*10_000)/10_000}));
+  return {results,ranking:{mode:'hybrid',accepted:true}};
+}
+
 async function toolsFor(context:WorkspaceContext,key:WorkspaceKey,id:string,signal:AbortSignal) {
   const binding=scoped(context,key,false,undefined,(_db,who)=>granted(who,id));
   const check=()=>scoped(context,key,false,undefined,(_db,who)=>{
@@ -100,9 +125,11 @@ export async function contract(context:WorkspaceContext,key:WorkspaceKey,id:stri
 }
 
 // Optional discovery: never changes tools/list, populates a cross-key cache or
-// sends a user's search text upstream. Fanout, time, snippets and output are bounded.
+// sends a user's search text to plugins. Embedding requires explicit opt-in.
 export async function catalog(context:WorkspaceContext,key:WorkspaceKey,input:unknown,signal:AbortSignal){
-  const body=input===undefined?undefined:fields(input,['query','pluginId','limit','tags']);
+  const body=input===undefined?undefined:fields(input,['query','pluginId','limit','tags','mode']);
+  const mode=body?.mode===undefined?'lexical':body.mode;
+  if(mode!=='lexical'&&mode!=='hybrid')throw new Fault(400,'发现模式无效');
   const filter=body?.pluginId===undefined?undefined:pluginId(body.pluginId);
   const limit=body?.limit===undefined?12:body.limit;
   const task=body?.query??'',requestedTags=body?.tags??[];
@@ -110,6 +137,7 @@ export async function catalog(context:WorkspaceContext,key:WorkspaceKey,input:un
     !Array.isArray(requestedTags)||requestedTags.length>8||!requestedTags.every(t=>typeof t==='string'&&t.trim().length>0&&t.length<=36))
     throw new Fault(400,'任务查询参数无效');
   const terms=lexical(task),expected=requestedTags.map(tag=>lower(tag.trim()));
+  if(mode==='hybrid'&&!terms.size)throw new Fault(400,'混合发现需要任务内容');
   if(body&&!terms.size&&!expected.length&&!filter)throw new Fault(400,'请指定任务、标签或插件');
   const grants=scoped(context,key,false,undefined,(_db,who)=>filter?[granted(who,filter)]:Array.from(who.grants.values()));
   const plugins:{pluginId:string;name:string;toolCount:number;tags:string[]}[]=[];
@@ -141,22 +169,51 @@ export async function catalog(context:WorkspaceContext,key:WorkspaceKey,input:un
   await Promise.all(Array.from({length:Math.min(4,grants.length)},worker));
   // A fast result may be stale by the time a slow peer finishes. Revision,
   // workload health and upgrades can change without a version/owner change.
-  await Promise.all([...generations].map(async([id,identity])=>{
-    try{
-      if((await context.gateway.targetFor(id,key,'catalog')).identity!==identity)generations.delete(id);
-    }catch(failure){
-      if(!unavailable(failure))throw failure;
-      generations.delete(id);
+  async function current(){
+    await Promise.all([...generations].map(async([id,identity])=>{
+      try{
+        if((await context.gateway.targetFor(id,key,'catalog')).identity!==identity)generations.delete(id);
+      }catch(failure){
+        if(!unavailable(failure))throw failure;
+        generations.delete(id);
+      }
+    }));
+    return scoped(context,key,false,undefined,(_db,who)=>{
+      for(const g of grants){
+        const actual=who.grants.get(g.pluginId);
+        if(actual?.owner!==g.owner||actual.version!==g.version)generations.delete(g.pluginId);
+      }
+      return new Set(generations.keys());
+    });
+  }
+  let ids=await current();
+  const visible=()=>matches.filter(entry=>ids.has(entry.pluginId));
+  let semantic:Retrieval|undefined;
+  if(mode==='hybrid'){
+    const discovery=context.discovery;
+    const approved=visible();
+    if(!discovery)semantic={reason:'disabled'};
+    else if(approved.length){
+      const stillAllowed=async()=>ids.size===(await current()).size;
+      const lookup=()=>discovery(task,approved.map(capabilityText),deadline,stillAllowed);
+      semantic=await (context.trace?context.trace.measure('discovery',lookup):lookup());
+      // Recheck even on the fallback path. The set only shrinks; any change
+      // invalidates all model scores, including those for surviving plugins.
+      const latest=await current();
+      if(latest.size!==ids.size)semantic={reason:'scope_changed'};
+      ids=latest;
     }
-  }));
-  const ids=scoped(context,key,false,undefined,(_db,who)=>new Set(grants.filter(g=>{
-    const actual=who.grants.get(g.pluginId);
-    return generations.has(g.pluginId)&&actual?.owner===g.owner&&actual.version===g.version;
-  }).map(g=>g.pluginId)));
+  }
   const missing=grants.length-ids.size;
   if(missing)context.trace?.mark(ids.size?'partial':'failed');
   const summary=()=>({unavailable:missing,elapsedMs:Math.round(performance.now()-started)});
   if(!body)return {plugins:plugins.filter(p=>ids.has(p.pluginId)).sort(byId),...summary()};
-  const results=rank(matches.filter(m=>ids.has(m.pluginId)),terms,task,limit);
+  const entries=visible();
+  const results=rank(entries,terms,task,limit);
+  if(mode==='hybrid'){
+    if(semantic&&!('reason' in semantic))return {...fuse(entries,results,task,limit,semantic),...summary()};
+    if(semantic&&ids.size)context.trace?.mark('partial');
+    return {results,ranking:{mode:'lexical',reason:semantic?.reason??'empty'},...summary()};
+  }
   return {results,...summary()};
 }

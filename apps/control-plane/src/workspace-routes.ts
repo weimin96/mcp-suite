@@ -51,7 +51,7 @@ export function mountWorkspace(app:Express,context:WorkspaceHost,admin:string){
   const request=(res:Response,method:string):WorkspaceContext=>{
     const call=trace(res);
     call.method(method);
-    return {store,license:context.license,trace:call,gateway:context.gateway.forWorkspace(call)};
+    return {store,license:context.license,trace:call,gateway:context.gateway.forWorkspace(call),discovery:context.discovery};
   };
   const send=(res:Response,value:unknown)=>{trace(res).responding();res.json(value);};
   app.use(path,context.gateway.workspaceTrace,(req,res,next)=>{
@@ -77,7 +77,7 @@ export function mountWorkspace(app:Express,context:WorkspaceHost,admin:string){
     return {spaceId:who.spaceId,memberId:who.memberId,role:who.role,grants:[...who.grants.keys()],name,description,revision};
   })));
   app.get(path+'/capabilities',async(_req,res)=>send(res,await catalog(request(res,'discover'),key(res),undefined,signal(res))));
-  app.post(path+'/capabilities/search',async(req,res)=>send(res,await catalog(request(res,'capabilities/search'),key(res),fields(req.body,['query','pluginId','tags','limit']),signal(res))));
+  app.post(path+'/capabilities/search',async(req,res)=>send(res,await catalog(request(res,'capabilities/search'),key(res),fields(req.body,['query','pluginId','tags','limit','mode']),signal(res))));
   app.get(path+'/capabilities/:pluginId/:name',async(req,res)=>{
     send(res,await contract(request(res,'capabilities/contract'),key(res),pluginId(req.params.pluginId),String(req.params.name),signal(res)));
   });

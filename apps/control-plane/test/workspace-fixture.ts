@@ -12,6 +12,7 @@ import {Store} from '../src/db.js';
 import {digest} from '../src/model.js';
 import {issuePluginKey} from '../src/plugin-access.js';
 import {PluginRuntimeController} from '../src/plugin-runtime.js';
+import type {DiscoveryModel} from '../src/workspace-semantic.js';
 
 export const mime={map:'application/geo+json',model:'model/gltf-binary',slides:'application/vnd.openxmlformats-officedocument.presentationml.presentation'};
 export const ids=['studio.map','studio.model','studio.slides'];
@@ -43,6 +44,7 @@ type Data={stepId:string;inputDigest:string;file:string;key:string};
 // Real HTTP listeners, MCP initialization and SQLite; only domain products and
 // their binary payloads are synthetic. No business repository, live DB or Docker.
 export async function fixture(t:TestContext, options:{
+  discovery?:DiscoveryModel;
   tools?:(plugin:string)=>{name:string}[];
   observe?:(plugin:string,method:string,traceId?:string)=>void;
   beforeList?:(plugin:string)=>Promise<void>;
@@ -154,7 +156,7 @@ export async function fixture(t:TestContext, options:{
   const start=async()=>{
     controller.start();
     await Promise.all(ids.map(id=>controller.waitForState(id,'ready',4000)));
-    origin=await listen(t,makeApp(store,{admin,tokens:new Map(),sharePublicBase:undefined},controller));};
+    origin=await listen(t,makeApp(store,{admin,tokens:new Map(),sharePublicBase:undefined,discovery:options.discovery},controller));};
   await start();
   const raw=async(path:string,token:string,method='GET',body?:unknown,headers:Record<string,string>={})=>
     fetch(origin+path,{method,headers:{authorization:'Bearer '+token,...(body===undefined?{}:{'content-type':'application/json'}),...headers},body:JSON.stringify(body)});

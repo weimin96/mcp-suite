@@ -7,6 +7,7 @@ import {applicationGateway} from './plugin-application-gateway.js';
 import {mountPluginGateway} from './plugin-gateway.js';
 import type {GatewayTraces} from './plugin-gateway-trace.js';
 import {mountWorkspace} from './workspace-routes.js';
+import {discoveryModel} from './workspace-semantic.js';
 import {PluginRuntimeController} from './plugin-runtime.js';
 import {mountPlugins} from './plugin-routes.js';
 import {mountPluginResources} from './plugin-resource-routes.js';
@@ -25,7 +26,8 @@ export function config(env:NodeJS.ProcessEnv){
     try{sharePublicBase=validateSharePublicBase(env.MCP_SHARE_PUBLIC_ORIGIN);}
     catch{throw new Error('MCP_SHARE_PUBLIC_ORIGIN 必须是不含凭据、查询和片段的 HTTP(S) 地址');}
   }
-  return {admin:admin!,tokens,sharePublicBase};
+  const discovery=discoveryModel(env);
+  return {admin:admin!,tokens,sharePublicBase,...(discovery&&{discovery})};
 }
 export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller=new PluginRuntimeController(store),license?:PluginLicense,traces?:GatewayTraces){
   const app=express();app.disable('x-powered-by');
@@ -48,7 +50,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   mountPluginResources(app,store,controller);
   mountPluginReleases(app,store,controller);
   const gateway=mountPluginGateway(app,store,controller,secrets,license,appGateway,traces);
-  mountWorkspace(app,{store,gateway,license},secrets.admin);
+  mountWorkspace(app,{store,gateway,license,discovery:secrets.discovery},secrets.admin);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountLegacyControl(app,store,adapters,secrets.sharePublicBase,license);
   const pub=fileURLToPath(new URL('../public/',import.meta.url));

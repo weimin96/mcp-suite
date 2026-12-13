@@ -7,6 +7,7 @@ import type {GatewayCredential,PluginAccessStore} from './plugin-access.js';
 import type {PluginLicense} from './plugin-license.js';
 import type {Target} from './plugin-gateway-transport.js';
 import type {GatewayTrace} from './plugin-gateway-trace.js';
+import type {DiscoveryModel} from './workspace-semantic.js';
 
 export type WorkspaceKey = Extract<GatewayCredential,{kind:'plugin'}> & {spaceId:string};
 export type WorkspaceGateway = {
@@ -15,7 +16,7 @@ export type WorkspaceGateway = {
   runPluginTool(key:GatewayCredential,id:string,spec:{method:'tools/list'|'tools/call';params?:Record<string,unknown>},
                 signal:AbortSignal,beforeDispatch?:()=>void):Promise<Record<string,unknown>>;
 };
-export type WorkspaceContext = {store:PluginAccessStore; gateway:WorkspaceGateway; license?:PluginLicense; trace?:GatewayTrace};
+export type WorkspaceContext = {store:PluginAccessStore; gateway:WorkspaceGateway; license?:PluginLicense; trace?:GatewayTrace; discovery?:DiscoveryModel};
 export type Role = 'viewer'|'editor'|'approver';
 export type Binding = {pluginId:string; owner:string; version:string};
 export type Actor = {spaceId:string; memberId:string; role:Role; projectRevision:number; grants:Map<string,Binding>};
