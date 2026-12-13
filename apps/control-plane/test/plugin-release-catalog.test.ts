@@ -58,9 +58,12 @@ async function fixture(t:TestContext){
 test('catalog: proof repair is byte-identical and a corrupt archive or manifest never receives a repaired proof',async t=>{
   const {store,request,release}=await fixture(t);
   const first=release('1.0.0'),next=release('1.1.0');
+  const hasNext=()=>store.pluginAccessRead(db=>new ReleaseRepository(db).hasRelease(id,next.manifest.version));
   assert.equal((await request(path,next.envelope)).status,404);
+  assert.equal(hasNext(),false);
   assert.equal((await request('plugin-packages',{package:first.envelope})).status,201);
   assert.equal((await request(path,next.envelope)).status,201);
+  assert.equal(hasNext(),true);
   const overview=await (await request(path+'/overview')).json();
   const {operation,releases,...state}=overview;
   assert.equal(operation,null);

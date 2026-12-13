@@ -3,6 +3,8 @@ import {validatePluginManifest,type PluginManifest} from '@mcp-suite/control-con
 import {isLegacyPlugin} from '../compat/legacy-products.js';
 import {Fault} from '../model.js';
 import {PluginRepository} from '../plugins.js';
+import {runtimeVolumes} from '../plugin-runtime-volumes.js';
+import {upgradeStatus} from '../plugin-upgrade-operation.js';
 import {canonical,verifyReleaseProof} from '../plugin-trust.js';
 import {digest,unpackPluginArchive,type parsePluginReleasePackage} from '../plugin-release-package.js';
 
@@ -15,14 +17,16 @@ export type ReleaseEntry={version:string;digest:string;signer:string;createdAt:s
 export class ReleaseRepository {
   constructor(private readonly db:DatabaseSync){}
 
-  registration(id:string):RegistrationFence {
-    const owner=this.db.prepare('SELECT runtime_owner AS owner FROM mcp_plugins WHERE id=?').get(id)?.owner;
-    return {id,owner:typeof owner==='string'?owner:null};
+  private snapshot(id:string){
+    const current=new PluginRepository(this.db).find(id);
+    return {current,registration:{id,owner:current?.owner??null}};
   }
+
+  registration(id:string):RegistrationFence {return this.snapshot(id).registration;}
 
   private existing(pkg:SignedPackage,install:boolean,expected?:RegistrationFence) {
     const {id,version}=pkg.manifest;
-    const registration=this.registration(id);
+    const {current,registration}=this.snapshot(id);
     if(expected&&(expected.id!==id||registration.owner!==expected.owner))
       throw new Fault(412,'插件登记已变更，请刷新后重新导入');
     if(!registration.owner){
@@ -37,7 +41,7 @@ export class ReleaseRepository {
       if(!pkg.archive.equals(row.package as Uint8Array)||canonical(JSON.parse(String(row.manifest)))!==canonical(pkg.manifest))
         throw new Fault(503,'已存储插件包与签名版本不一致');
     }
-    return {registration,present:Boolean(row)};
+    return {registration,current,present:Boolean(row)};
   }
 
   preflight(pkg:SignedPackage):RegistrationFence {
@@ -46,7 +50,7 @@ export class ReleaseRepository {
 
   save(pkg:SignedPackage,install:boolean,expected?:RegistrationFence) {
     const {id,version}=pkg.manifest;
-    const {registration,present}=this.existing(pkg,install,expected);
+    const {current:installed,present}=this.existing(pkg,install,expected);
     // Offline loading can outlive a trust change. Re-evaluate under the write
     // lock, even when an identical release already exists.
     if(expected)verifyReleaseProof(pkg);
@@ -54,8 +58,7 @@ export class ReleaseRepository {
       this.db.prepare('UPDATE mcp_plugin_releases SET signature=?,public_key=? WHERE plugin_id=? AND version=?')
         .run(pkg.signature,pkg.publicKey,id,version);
     }else{
-      const repo=new PluginRepository(this.db);
-      const current=registration.owner?repo.get(id):repo.register(pkg.manifest);
+      const current=installed??new PluginRepository(this.db).register(pkg.manifest);
       const now=new Date().toISOString();
       this.db.prepare(`INSERT INTO mcp_plugin_releases(plugin_id,version,manifest,digest,signer,package,created_at,signature,public_key)
         VALUES(?,?,?,?,?,?,?,?,?)`).run(id,version,JSON.stringify(pkg.manifest),pkg.digest,pkg.signer,pkg.archive,now,pkg.signature,pkg.publicKey);
@@ -85,6 +88,10 @@ export class ReleaseRepository {
       previousVersion:release?.previous_version??null,updatedAt:release?.updated_at??null};
   }
 
+  hasRelease(id:string,version:string):boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version));
+  }
+
   releaseDigest(id:string,version:string):string {
     const row=this.db.prepare('SELECT digest FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
     if(!row)throw new Fault(404,'插件版本不存在');
@@ -94,11 +101,11 @@ export class ReleaseRepository {
   previousVersion(id:string):string|null {return this.head(id)?.previous_version??null;}
 
   busy(id:string):boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id));
+    return upgradeStatus(this.db,id)?.status==='running';
   }
 
   hasExternalResources(owner:string):boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='external' LIMIT 1").get(owner));
+    return runtimeVolumes(this.db,owner).some(row=>row.mode==='external');
   }
 
   recordSwitch(id:string,version:string,previous:string,updatedAt:string):void {
