@@ -27,6 +27,7 @@ export const CONTROL_MIGRATIONS = [
   '019-plugin-management.sql',
   '020-plugin-upgrade-proof.sql',
   '021-workspace.sql',
+  '022-runner-topology.sql',
 ] as const;
 
 export const CONTROL_SCHEMA_VERSION = CONTROL_MIGRATIONS.length;

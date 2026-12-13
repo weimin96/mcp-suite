@@ -4,6 +4,7 @@ import {isAbsolute} from 'node:path';
 import {validatePluginManifest,type PluginRegistration} from '@mcp-suite/control-contracts/plugin-manifest';
 import {CONTROL_APPLICATION_ID} from './control-schema.js';
 import {Fault} from './model.js';
+import {assertRunnerTopology,readRunnerTopology,runnerPoolSpec,runnerSlot,type RunnerPoolSpec,type RunnerTopology} from './plugin-runtime-topology.js';
 import {runtimeVolumes} from './plugin-runtime-volumes.js';
 
 /**
@@ -15,7 +16,13 @@ export class RunnerRegistry {
   readonly #connection:DatabaseSync;
   readonly #file:string;
   readonly #identity:{dev:bigint;ino:bigint};
-  constructor(file:string) {
+  readonly #spec:RunnerPoolSpec|undefined;
+  readonly #slot:number;
+  readonly #topology:RunnerTopology|undefined;
+  constructor(file:string,env:NodeJS.ProcessEnv=process.env) {
+    this.#spec=runnerPoolSpec(env);
+    this.#slot=this.#spec?.sockets.indexOf(env.MCP_CONTROL_RUNNER_SOCKET??'')??-1;
+    if(this.#spec&&this.#slot<0)throw new Fault(409,'Runner 未登记在指定的固定分区中');
     if(!isAbsolute(file)) throw Error('Runner 需要绝对登记文件路径');
     const info=lstatSync(file,{bigint:true});
     if(!info.isFile() || (process.platform!=='win32' && (info.mode&0o077n)!==0n))
@@ -24,9 +31,11 @@ export class RunnerRegistry {
     this.#identity={dev:info.dev,ino:info.ino};
     this.#connection=new DatabaseSync(file,{readOnly:true});
     try {
-      this.#db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000');
-      if(this.#db.prepare('PRAGMA application_id').get()?.application_id!==CONTROL_APPLICATION_ID)
+      this.#connection.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000');
+      if(this.#connection.prepare('PRAGMA application_id').get()?.application_id!==CONTROL_APPLICATION_ID)
         throw Error('Runner 登记来源无效');
+      this.#topology=readRunnerTopology(this.#connection);
+      assertRunnerTopology(this.#topology,this.#spec);
       for(const projection of ['registrations','resources','upgrades','releases'])
         this.#db.prepare('SELECT * FROM mcp_runner_'+projection+'_v1 LIMIT 0').all();
     } catch(error) {this.#connection.close();throw error;}
@@ -42,14 +51,25 @@ export class RunnerRegistry {
        (process.platform!=='win32'&&(info.mode&0o077n)!==0n)){
       throw new Fault(503,'Runner 登记文件或权限已变化，请核验后重启 Runner');
     }
+    const live=readRunnerTopology(this.#connection);
+    assertRunnerTopology(live,this.#spec);
+    if(this.#topology?.daemon!==live?.daemon)throw new Fault(409,'Runner 守护进程归属已变化');
     return this.#connection;
   }
+  assertDaemon(daemon:string){
+    if(this.#topology&&this.#topology.daemon!==daemon)throw new Fault(409,'Runner 守护进程与固定分区不一致');
+  }
+  #assertOwner(owner:string){
+    if(this.#spec&&runnerSlot(owner,this.#spec.sockets.length)!==this.#slot)throw new Fault(409,'此运行归属不属于当前 Runner 分区');
+  }
   idFor(owner:string) {
+    this.#assertOwner(owner);
     return this.#db.prepare('SELECT id FROM mcp_runner_registrations_v1 WHERE runtime_owner=?').get(owner)?.id;
   }
   getPluginRuntime(id:string) {
     const row=this.#db.prepare('SELECT * FROM mcp_runner_registrations_v1 WHERE id=?').get(id);
     if(!row) throw new Fault(404,'Runner 实例未登记');
+    this.#assertOwner(String(row.runtime_owner));
     const registration:PluginRegistration={
       manifest:validatePluginManifest(JSON.parse(String(row.manifest))),
       owner:String(row.runtime_owner),configRevision:Number(row.config_revision),
@@ -60,7 +80,7 @@ export class RunnerRegistry {
     return {registration,owner:registration.owner,revision:Number(row.runtime_revision),containerDaemon:row.container_daemon as string|null};
   }
   getPlugin(id:string){return this.getPluginRuntime(id).registration;}
-  resources(owner:string){return runtimeVolumes(this.#db,owner);}
+  resources(owner:string){this.#assertOwner(owner);return runtimeVolumes(this.#db,owner);}
   readReleaseProof(id:string,version:string){
     return this.#db.prepare('SELECT manifest,digest,signer,signature,public_key AS publicKey FROM mcp_runner_releases_v1 WHERE plugin_id=? AND version=?').get(id,version);
   }

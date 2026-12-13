@@ -7,6 +7,7 @@ import type {ShareCreateRequest,ShareProduct,ShareUpdateRequest} from '@mcp-suit
 import {CatalogRepository} from './default-layers.js';
 import {Fault,type Key} from './model.js';
 import {PluginRepository,type PluginRuntimeRecord} from './plugins.js';
+import {pinRunnerTopology,readRunnerTopology,type RunnerTopology} from './plugin-runtime-topology.js';
 import {runtimeVolumes} from './plugin-runtime-volumes.js';
 import {ReleaseRepository} from './releases/repository.js';
 import {PluginRuntimeRepository,type ObservationPhase} from './plugin-runtime-repository.js';
@@ -139,6 +140,13 @@ export class Store {
   }
   pluginAccessRead<T>(fn:(db:DatabaseSync)=>TransactionResult<T>):T{return this.tx(()=>fn(this.db),'read');}
   pluginAccessWrite<T>(fn:(db:DatabaseSync)=>TransactionResult<T>):T{return this.write(()=>fn(this.db));}
+  runnerTopology(){return this.pluginAccessRead(readRunnerTopology);}
+  bindRunnerTopology(expected?:RunnerTopology){
+    // Called after the controller owns the exclusive lifecycle lease. A
+    // pre-existing registration is also checked on ordinary/single startup.
+    if(expected&&!this.runnerTopology())this.write(()=>pinRunnerTopology(this.db,expected));
+    else this.pluginAccessRead(db=>pinRunnerTopology(db,expected));
+  }
   pluginUpgrade(id:string){return this.pluginAccessRead(db=>upgradeStatus(db,id));}
   assertNoPluginUpgrade(id:string){
     if(this.pluginUpgrade(id)?.status==='running')throw new Fault(409,'插件正在升级');
