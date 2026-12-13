@@ -147,7 +147,10 @@ export class PluginRuntimeController {
   start() {
     if (this.shutdown) return;
     this.release = this.store.acquirePluginRuntime();
-    try{this.store.interruptPluginUpgrades();}catch(error){this.release();this.release=undefined;throw error;}
+    try{
+      this.store.bindRunnerTopology(this.executor?.topology?.());
+      this.store.interruptPluginUpgrades();
+    }catch(error){this.release();this.release=undefined;throw error;}
     this.shutdown = new AbortController();
     this.tick();
     this.timer = setInterval(() => this.tick(), Math.min(this.pollMs, 1000));
@@ -160,7 +163,7 @@ export class PluginRuntimeController {
     this.shutdown.abort();
     try {
       await Promise.allSettled([...this.jobs.values(),...this.checkpoints]);
-      this.executor?.close();
+      await this.executor?.close();
     } finally {
       this.release?.();
       this.release = undefined;
@@ -225,6 +228,11 @@ export class PluginRuntimeController {
   refreshLicense(){
     for(const record of this.store.listPluginRuntimes())if(record.registration.desiredState==='enabled')
       this.schedule(record.registration.manifest.id,true,record);
+  }
+
+  async runnerStatus(){
+    if(this.executor?.poolStatus)return this.executor.poolStatus(this.store.containerOwners());
+    return {mode:this.executor?'single':'disabled',members:[]};
   }
 
   get managesResources(){return this.executor?.managesResources===true;}
@@ -415,7 +423,7 @@ export class PluginRuntimeController {
   private async monitorDocker<T>(id:string,operation:(docker:RuntimeExecutor,record:RuntimeRecord,kinds:('postgres'|'redis')[])=>Promise<T>){
     const record=this.store.getPluginRuntime(id);
     if(record.registration.manifest.runtime.kind!=='container'||!this.executor)throw new Fault(409,'该插件不由本平台管理 Docker 容器');
-    const docker=this.executor,daemon=await docker.inspect();
+    const docker=this.executor,daemon=await docker.inspect(record.owner);
     if(record.containerDaemon&&record.containerDaemon!==daemon)throw new Fault(503,'当前 Docker 守护进程与登记记录不一致');
     const kinds=this.config.managed(id,daemon,false,false).map(r=>r.kind);
     const result=await operation(docker,record,kinds);

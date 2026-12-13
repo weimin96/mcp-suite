@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {lstatSync} from 'node:fs';
 import {basename,dirname,isAbsolute,normalize} from 'node:path';
 import type {DatabaseSync} from 'node:sqlite';
 import {Fault} from './model.js';
@@ -31,13 +32,28 @@ export function runnerPoolMember(env:NodeJS.ProcessEnv){
   return {spec,slot};
 }
 
+// The permanent fingerprint describes placement. The short-lived probe
+// additionally proves both participants see the same local SQLite file.
+// A cold restore can change the inode, so do not persist the second value.
+export function runnerRegistryIdentity(path:string|undefined){
+  if(!path||!isAbsolute(path))throw new Fault(503,'固定分区需要本机私有登记文件');
+  const info=lstatSync(path,{bigint:true});
+  if(!info.isFile()||(info.mode&0o077n)!==0n||info.uid!==BigInt(process.getuid?.()??-1))
+    throw new Fault(503,'固定分区需要本机私有登记文件');
+  return createHash('sha256').update('registry:v1:'+info.dev+':'+info.ino).digest('hex');
+}
+export function runnerProbeFingerprint(spec:RunnerPoolSpec,registryIdentity:string){
+  return createHash('sha256').update('pool-probe:v1:'+spec.fingerprint+':'+registryIdentity).digest('hex');
+}
+
 // On-host capability proof, not a remote attestation. No paths, registry
 // records or credentials leave the worker. An old single-runner response
 // cannot be interpreted as agreement to a new topology.
 export function runnerPoolProbe(env:NodeJS.ProcessEnv,daemon:string){
   const member=runnerPoolMember(env);
   if(!member)throw new Fault(409,'Runner 未启用固定分区');
-  return {daemon,fingerprint:member.spec.fingerprint,slot:member.slot};
+  const fingerprint=runnerProbeFingerprint(member.spec,runnerRegistryIdentity(env.MCP_CONTROL_SQLITE_PATH));
+  return {daemon,fingerprint,slot:member.slot};
 }
 export function runnerSlot(owner:string,count:number){
   if(!/^[a-f0-9]{32}$/.test(owner))throw new Fault(409,'插件运行归属无效');

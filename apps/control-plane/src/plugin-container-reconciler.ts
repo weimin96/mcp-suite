@@ -17,7 +17,7 @@ export class ContainerReconciler {
     const {registration:{manifest,desiredState},owner,revision,containerDaemon}=record;
     if(manifest.runtime.kind!=='container'||!this.executor)throw new Fault(503,'未启用容器管理');
     const {executor}=this,id=manifest.id;
-    const daemon=await executor.inspect();current();
+    const daemon=await executor.inspect(owner);current();
     if(containerDaemon&&containerDaemon!==daemon)throw new Fault(503,'当前 Docker 守护进程与登记记录不一致');
     const mark=(identity:string|null)=>{
       if(!this.store.notePluginContainer(id,owner,revision,identity))throw new Fault(409,'插件运行期望已变更');

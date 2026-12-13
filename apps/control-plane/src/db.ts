@@ -7,7 +7,7 @@ import type {ShareCreateRequest,ShareProduct,ShareUpdateRequest} from '@mcp-suit
 import {CatalogRepository} from './default-layers.js';
 import {Fault,type Key} from './model.js';
 import {PluginRepository,type PluginRuntimeRecord} from './plugins.js';
-import {pinRunnerTopology,readRunnerTopology,type RunnerTopology} from './plugin-runtime-topology.js';
+import {pinRunnerTopology,readRunnerTopology,runnerRegistryIdentity,type RunnerTopology} from './plugin-runtime-topology.js';
 import {runtimeVolumes} from './plugin-runtime-volumes.js';
 import {ReleaseRepository} from './releases/repository.js';
 import {PluginRuntimeRepository,type ObservationPhase} from './plugin-runtime-repository.js';
@@ -141,6 +141,7 @@ export class Store {
   pluginAccessRead<T>(fn:(db:DatabaseSync)=>TransactionResult<T>):T{return this.tx(()=>fn(this.db),'read');}
   pluginAccessWrite<T>(fn:(db:DatabaseSync)=>TransactionResult<T>):T{return this.write(()=>fn(this.db));}
   runnerTopology(){return this.pluginAccessRead(readRunnerTopology);}
+  runnerRegistryIdentity(){return runnerRegistryIdentity(this.path);}
   bindRunnerTopology(expected?:RunnerTopology){
     // Called after the controller owns the exclusive lifecycle lease. A
     // pre-existing registration is also checked on ordinary/single startup.
@@ -164,6 +165,7 @@ export class Store {
   pluginRuntimeHistory(id:string,before:number,limit:number){
     return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).history(id,before,limit));
   }
+  containerOwners(){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).containerOwners());}
   pluginRuntimeSnapshot(){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).snapshot());}
   pluginEventsAfter(seq:number){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).eventsAfter(seq));}
   hasPluginRelease(id:string,version:string){return this.pluginAccessRead(db=>new ReleaseRepository(db).hasRelease(id,version));}

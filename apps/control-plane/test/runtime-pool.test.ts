@@ -1,6 +1,7 @@
 import {strict as assert} from 'node:assert';
 import {mkdtempSync,readFileSync,rmSync,chmodSync} from 'node:fs';
 import {join} from 'node:path';
+import {once} from 'node:events';
 import {DatabaseSync} from 'node:sqlite';
 import {test,type TestContext} from 'node:test';
 import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
@@ -30,7 +31,7 @@ test('different roster order changes ownership and cannot be treated as a live r
   assert.notEqual(spec.sockets[slot],flipped.sockets[slot]);
   assert.notEqual(flipped.fingerprint,spec.fingerprint);
   assert.equal(runnerPoolSpec({}),undefined);
-  assert.deepEqual(runnerPoolProbe(env(0),'fixture'),{daemon:'fixture',slot:0,fingerprint:spec.fingerprint});
+  assert.throws(()=>runnerPoolProbe(env(0),'fixture'),{status:503});
   assert.throws(()=>runnerPoolProbe({},'fixture'),{status:409});
   assert.throws(()=>runnerPoolProbe({...env(1),MCP_CONTROL_RUNNER_SOCKET:'/tmp/not-a-member.sock'},'fixture'),{status:409});
   for(const list of [[],[sockets[0]],[sockets[0],sockets[0]],['../a.sock','../b.sock'],['/tmp/a.sock','/tmp/b/b.sock'],
@@ -88,4 +89,64 @@ test('only one fixed Runner may resolve an owner; wrong/old pools and a replacem
     assert.throws(()=>other.idFor(owner),{status:409});
     assert.throws(()=>other.resources(owner),{status:409});
   }finally{selected.close();other.close();}
+});
+
+test('first enrolment needs every private endpoint to prove the same roster, slot and daemon; a failed slot never reroutes',async t=>{
+  const {dir,path,store}=fixture(t);await store.init();
+  const {createServer}=await import('node:http');
+  const {runtimeBackend,prepareRuntimeBackend,runtimeExecutor}=await import('../src/plugin-runtime-executor.js');
+  const paths=['a.sock','b.sock'].map(name=>join(dir,name));
+  const options={...pool(paths),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1'};
+  const clients=runtimeBackend(options)!;
+  const selected=runtimeExecutor(clients,store,undefined,options)!;
+  const owners=['0'.repeat(32),'1'.repeat(32)],commands:string[][]=[[],[]];
+  const proof=(slot:number,file=path)=>runnerPoolProbe({...options,MCP_CONTROL_RUNNER_SOCKET:paths[slot],MCP_CONTROL_SQLITE_PATH:file},'first');
+  const alternative=fixture(t);
+  await alternative.store.init();
+  assert.equal(proof(0).fingerprint,proof(1).fingerprint);
+  assert.notEqual(proof(0).fingerprint,proof(0,alternative.path).fingerprint);
+  assert.notEqual(proof(0).fingerprint,runnerPoolSpec(options)!.fingerprint);
+  let second:unknown='old-server';
+  const servers=paths.map((path,slot)=>{
+    const server=createServer(async(req,res)=>{
+      let body='';
+      for await(const chunk of req)body+=chunk;
+      const {method,args}=JSON.parse(body);
+      commands[slot].push(method);
+      const result=method==='daemon'&&args.poolProbe?(slot===0?proof(0):second):'first';
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({ok:true,result}));
+    });
+    server.listen(path);return server;
+  });
+  t.after(async()=>{
+    await selected.close();
+    for(const server of servers){server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  });
+  await Promise.all(servers.map(server=>once(server,'listening')));
+  paths.forEach(path=>chmodSync(path,0o600));
+  for(const changed of ['old-server',proof(0),proof(1,alternative.path),{...proof(1),fingerprint:'0'.repeat(64)},{...proof(1),daemon:'other'}]){
+    second=changed;
+    await assert.rejects(prepareRuntimeBackend(clients,store),{status:503});
+    assert.throws(()=>selected.topology!(),{status:503});
+    assert.equal(store.runnerTopology(),undefined);
+  }
+  second=proof(1);
+  await prepareRuntimeBackend(clients,store);
+  store.bindRunnerTopology(selected.topology!());
+  const before=commands[0].length;
+  second={...proof(1),daemon:'other'};
+  await assert.rejects(selected.inspect(owners[1]),{status:503});
+  assert.equal((await selected.poolStatus!(owners)).members[1].state,'wrong-daemon');
+  assert.equal(commands[0].length,before);
+  assert.equal(await selected.inspect(owners[0]),'first');
+  second=proof(1);
+  assert.equal(await selected.inspect(owners[1]),'first');
+});
+
+test('fixed-pool configuration never silently replaces single Runner or offline import',async()=>{
+  const {runtimeBackend}=await import('../src/plugin-runtime-executor.js');
+  const enabled={MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'1',...pool(sockets)};
+  assert.throws(()=>runtimeBackend(pool(sockets)),/需启用 Docker/);
+  assert.throws(()=>runtimeBackend({...enabled,MCP_CONTROL_RUNNER_SOCKET:sockets[0]}),/不得同时/);
+  assert.throws(()=>runtimeBackend({...enabled,MCP_CONTROL_OFFLINE_BUNDLE_DIR:'/tmp/fixture'}),/离线镜像/);
 });

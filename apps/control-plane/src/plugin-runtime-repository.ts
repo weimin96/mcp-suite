@@ -8,6 +8,11 @@ export type ObservationPhase='starting'|'checking'|'stopping'|'ready'|'stopped'|
 export class PluginRuntimeRepository {
   constructor(private readonly db:DatabaseSync){}
 
+  containerOwners(){
+    return this.db.prepare("SELECT runtime_owner FROM mcp_plugins WHERE json_extract(manifest,'$.runtime.kind')='container'")
+      .all().map(row=>String(row.runtime_owner));
+  }
+
   snapshot(){
     return {
       records:new PluginRepository(this.db).runtimes(),

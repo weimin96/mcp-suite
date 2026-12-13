@@ -31,6 +31,7 @@ export function mountPlugins(app: Express, store: Store, controller: PluginRunti
     if (!isPluginId(id)) throw new Fault(400, '无效的插件 ID');
     return id;
   };
+  app.get('/api/admin/plugin-runners',async(_req,res)=>res.json(await controller.runnerStatus()));
   app.get(base, (req, res) => res.json(controller.list(listWindow(req.query))));
   app.post(base, express.json({limit: MAX_PLUGIN_MANIFEST_BYTES, strict: true}), (req, res) => {
     const manifest = parse(() => validatePluginManifest(req.body));

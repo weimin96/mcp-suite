@@ -1,3 +1,4 @@
+import {prepareRuntimeBackend} from './plugin-runtime-executor.js';
 import {startMcpSocket} from './plugin-runtime-ingress.js';
 import {makeApp,config} from './app.js';
 import {PluginRuntimeController,pluginRuntimeOptions} from './plugin-runtime.js';
@@ -19,7 +20,7 @@ if(traces.status().storage.degraded||traces.status().exporter.degraded)console.w
 let app;
 let mcpSocket:Awaited<ReturnType<typeof startMcpSocket>>;
 try{
-  if(process.env.MCP_CONTROL_MANAGED_RESOURCES==='1')await runtimeOptions.docker?.daemon();
+  await prepareRuntimeBackend(runtimeOptions.docker,db);
   app=makeApp(db,secrets,controller,license,traces);controller.start();
   mcpSocket=await startMcpSocket(app,process.env.MCP_CONTROL_MCP_SOCKET);
 }
