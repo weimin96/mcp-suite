@@ -2,12 +2,20 @@
 # Only the independent Runner mounts the Docker socket. The control plane uses private Unix IPC.
 services:
   control-plane:
+    extends:
+      file: plugin-compatibility.yml
+      service: legacy-products
     image: mcp-suite/control-plane:managed-offline
+    pull_policy: never
     restart: unless-stopped
     network_mode: host
     volumes:
       - control-data:/var/lib/mcp-control
-      - ./license.json:/run/mcp-license.json:ro
+      - type: bind
+        source: ./license.json
+        target: /run/mcp-license.json
+        read_only: true
+        bind: {create_host_path: false}
       - runner-ipc:/run/mcp-runner
     depends_on:
       runner:
@@ -27,9 +35,6 @@ services:
       MCP_CONTROL_ARCHIVE_DIR: ${MCP_CONTROL_ARCHIVE_DIR:-}
       MCP_CONTROL_RESOURCE_POOL_KINDS: ${MCP_CONTROL_RESOURCE_POOL_KINDS:-}
       MCP_CONTROL_PLUGIN_REQUIRE_SIGNED: "${MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:-1}"
-      MCP_PLUGIN_MODRA_MCP_URL: ${MCP_PLUGIN_MODRA_MCP_URL:-}
-      MCP_PLUGIN_CESIUM_MCP_URL: ${MCP_PLUGIN_CESIUM_MCP_URL:-}
-      MCP_PLUGIN_OPENLAYERS_MCP_URL: ${MCP_PLUGIN_OPENLAYERS_MCP_URL:-}
       MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS: ${MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:-[]}
       MCP_CONTROL_PLUGIN_DOCKER_ENABLED: "1"
       MCP_CONTROL_RUNNER_SOCKET: /run/mcp-runner/runner.sock
@@ -47,6 +52,7 @@ services:
   runner:
     image: mcp-suite/control-plane:managed-offline
     command: ["node","dist/plugin-runner.js"]
+    pull_policy: never
     restart: unless-stopped
     network_mode: none
     group_add:
@@ -54,7 +60,10 @@ services:
     volumes:
       - control-data:/var/lib/mcp-control
       - runner-ipc:/run/mcp-runner
-      - "${MCP_CONTROL_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock"
+      - type: bind
+        source: "${MCP_CONTROL_DOCKER_SOCKET:-/var/run/docker.sock}"
+        target: /var/run/docker.sock
+        bind: {create_host_path: false}
     environment:
       MCP_CONTROL_SQLITE_PATH: /var/lib/mcp-control/control.sqlite
       MCP_CONTROL_RUNNER_SOCKET: /run/mcp-runner/runner.sock

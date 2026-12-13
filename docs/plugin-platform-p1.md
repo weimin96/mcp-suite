@@ -5,7 +5,8 @@
 控制面保持单实例 SQLite 注册表。容器运行时仅在显式设置
 `MCP_CONTROL_PLUGIN_DOCKER_ENABLED=1` 后启用，连接本机 Docker Engine 28+
 的 Unix socket；远程 MCP 继续使用原来的远程登记方式。Docker socket 等价于主机管理权限，
-不得暴露给插件。当前容器管理方案要求控制面原生运行在 Docker 宿主机上。
+不得暴露给插件。推荐同机独立 Runner，通过私有 Unix socket 与控制面通信；托管
+Compose 不给控制面挂载 Docker socket。宿主机原生启动也可采用该模式。
 
 ### 自动资源分配
 
@@ -31,7 +32,7 @@ superuser，Redis 使用独立 ACL 账户。凭据在创建资源前加密写入
 由运维保证外部账户实际权限及数据库网络可达。外部资源密码更新保留 resourceId，
 不允许覆盖绑定为另一账户。托管资源凭据由平台管理。停用并确认资源容器停止后，可在资源管理中轮换；新凭据先加密持久化，下次启用时同步 PostgreSQL 账户或替换已停止的 Redis 容器，并验证连接成功后才开放应用服务。数据卷保留；旧凭据失效。不支持运行中无停机轮换。启停、版本切换和注销不删除
 资源卷；注销后旧账户和卷保留，重新注册生成新 owner，不自动复用旧资源。
-资源容器停用后保留，重新启用时恢复。当前不提供自动清理、跨主机资源迁移或数据库逻辑备份。停机物理备份见下文；
+资源容器停用后保留，重新启用时恢复。当前不提供自动清理、在线跨主机迁移或数据库逻辑备份。停机物理备份见下文；
 不能以控制面 SQLite 快照代替业务数据备份。
 
 ### 插件发布与仓库
@@ -72,16 +73,31 @@ node scripts/plugin-delivery.mjs verify /absolute/new-bundle
 
 交付目录为镜像归档、Compose、安装脚本和 SHA-256 清单，不含工程仓库、签发私钥。
 清单是损坏检测，不是发行方身份签名；应由受信任交付渠道发送整个归档。
-在客户安装目录预置权限受限的 `.env` 与容器可读的 `license.json`，进入交付目录执行
+打包使用支持 `config --no-interpolate --no-path-resolution --no-normalize --format json`
+的 Docker Compose。打包时将旧产品连接变量模板 `deploy/plugin-compatibility.yml`
+合入独立的 `compose.yml`，保留待安装时解析的参数，不打入构建者的环境变量或路径。
+新插件通过签名 Manifest 和 SDK 接入，无须添加产品环境变量或更改 Compose。
+
+在客户安装目录预置权限受限的 `.env` 与容器可读的 `license.json`。至少设置
+`MCP_CONTROL_ADMIN_TOKEN`、`MCP_CONTROL_PLUGIN_MASTER_KEY`、
+`MCP_CONTROL_PLUGIN_LICENSE_PUBLIC_KEY`、`MCP_CONTROL_INSTALLATION_ID`，
+另设置发行方可信列表 `MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS`。进入交付目录执行
 `./install.sh install`。以 `MCP_CONTROL_INSTALL_DIR`、`MCP_CONTROL_COMPOSE_PROJECT` 指定
 独立安装目录及 Compose 项目。升级用 `./install.sh upgrade`，会先生成一致性 SQLite 快照；
-`./install.sh backup /new/absolute/snapshot.sqlite` 备份注册表；卸载保留数据卷。
-必须分别安全保存主密钥及业务数据备份。标准 Compose 为远程插件控制面模式。Linux 托管模式使用下面的独立离线包。
+`./install.sh backup /new/absolute/snapshot.sqlite` 仅备份注册表，目标须不存在，文件系统须支持硬链接；
+`./install.sh uninstall` 移除安装服务并保留数据卷。`./install.sh start` 以已安装配置重新
+启动并复验，可在修正错误许可、网络或停机维护后使用。
+
+升级前先检查候选 Compose 配置；每个制品使用不同的控制面镜像标签，安装目录
+`compose.yml.previous` 仍指向旧镜像。维护窗口内备份并妥善保管主密钥、许可、
+SQLite 快照与业务卷。平台升级失败时不要假设新库可由旧程序打开，不自动覆盖数据库；
+只有确认 schema 与业务数据兼容、或在隔离环境完成对应快照恢复后，方可切回原制品。
+这里的平台升级与下文插件自动补偿回滚是两件事。
 
 ## 业务数据停机备份与恢复
 
 在同一 Docker 守护进程、同一插件登记实例和签名版本下，停止目标插件及所有托管资源，
-再停止控制面。工具取得实际注册表的独占运行锁，拒绝启用、运行中或仍被占用的数据卷。
+再停止控制面和 Runner。工具取得实际注册表的独占运行锁，拒绝启用、运行中或仍被占用的数据卷。
 使用本地 `node:22-bookworm` 辅助镜像（可通过 `MCP_CONTROL_BACKUP_IMAGE` 指定）。
 通过 Docker named volume 流式归档 PostgreSQL、Redis 及插件文件卷；归档目录与 SQLite
 主密钥均应单独安全保存，备份可能含敏感业务数据。工具检查 SHA-256、大小、资源归属
@@ -92,27 +108,58 @@ node apps/control-plane/dist/plugin-data-backup.js backup /absolute/control.sqli
 node apps/control-plane/dist/plugin-data-backup.js restore /absolute/control.sqlite plugin.id /absolute/verified-backup
 ```
 
+若使用托管包，在交付目录执行以下命令。先在管理界面停用目标插件并确认停止；
+将下例的安装目录、项目名、插件 ID 和路径换成与本次安装匹配的值。
+
+```sh
+export MCP_CONTROL_INSTALL_DIR=/opt/mcp-control MCP_CONTROL_COMPOSE_PROJECT=mcp-control
+compose() {
+  docker compose -p "$MCP_CONTROL_COMPOSE_PROJECT" --project-directory "$MCP_CONTROL_INSTALL_DIR" \
+    --env-file "$MCP_CONTROL_INSTALL_DIR/.env" -f "$MCP_CONTROL_INSTALL_DIR/compose.yml" "$@"
+}
+compose stop
+compose run --rm --no-deps -T runner node dist/plugin-data-backup.js \
+  backup /var/lib/mcp-control/control.sqlite plugin.id /var/lib/mcp-control/backup-01
+# 只在故障恢复、所有目标卷均缺失且登记实例和版本对应时，单独执行 restore：
+# compose run --rm --no-deps -T runner node dist/plugin-data-backup.js \
+#   restore /var/lib/mcp-control/control.sqlite plugin.id /var/lib/mcp-control/backup-01
+./install.sh start
+```
+
+备份命令应输出包含卷数和目录的 JSON；无输出不是成功证据。示例目录位于控制卷，
+不是异地备份，须另行安全导出并校验。升级前检查点的绝对目录取自对应升级结果的
+`checkpoint`；回滚插件版本不会覆盖业务卷。恢复完成后应重新启用并通过原 Key 读回业务数据。
+
 恢复仅创建尚不存在的目标卷，不清空或覆盖任何已有卷。实际故障恢复前应先安全保全旧卷，
 由管理员明确解除已停止容器对目标卷的引用，再处理缺失卷。使用完全相同的数据库镜像和
 加密主密钥，恢复后启动控制面并启用插件验收业务数据。外部数据库/Redis 不受该工具管理。
-这是同实例物理恢复，不是跨版本数据库迁移，不支持热备或跨守护进程迁移。
+普通 `restore` 是同守护进程的物理恢复，不支持热备或跨版本迁移。换机涉及单独的
+`restore-portable` 及源、目标身份校验，见[恢复点说明](./plugin-platform-hardening.md)。
 
-## Linux 完整托管离线包
+## 完整托管离线包
 
 ```sh
 node scripts/plugin-delivery.mjs build-managed /absolute/new-managed-bundle <local-plugin-image> ...
 node scripts/plugin-delivery.mjs verify /absolute/new-managed-bundle
+# 仅在 Docker Desktop 上选用以下独立制品，不能与上面的安装目录混用：
+node scripts/plugin-delivery.mjs build-managed-desktop /absolute/new-desktop-bundle <local-plugin-image> ...
+node scripts/plugin-delivery.mjs verify /absolute/new-desktop-bundle
 ```
 
 包内含带 Docker CLI 的控制面镜像、PostgreSQL 16、Redis 7、备份辅助镜像和所指定的
 本地插件镜像。发布前须为客户目标 CPU 架构准备镜像。设置安装目录 `.env`，
 增加 `MCP_CONTROL_DOCKER_GID`（Docker socket 的数字 GID），可选
 `MCP_CONTROL_DOCKER_SOCKET`；需 Linux Docker Engine 28+ 与 Compose。
-管理端口默认绑定回环。控制面拥有 Docker socket 的主机管理权限，仅交付给可信管理员，
-插件本身不挂载 socket。安装验证客户许可及控制面到随机宿主机回环端口的真实连通性。
-失败会停止控制面并保留数据卷，不会更改宿主机网络配置。离线模式缺少镜像时报错，
-不隐式拉取。Docker Desktop host 网络因宿主与 Linux VM 的网络差异可能不支持该模式；
-Mac 开发继续使用宿主机原生控制面。最终客户 Linux 安装成功需在目标环境验收。
+仅独立 Runner 挂载 Docker socket，网络模式为 none，不传管理员令牌或主密钥。
+控制面经共享 Unix socket 发起操作；双方仍共享控制数据卷，不是互不信任的多主机部署。
+标准托管包使用 Linux host 网络，默认管理端口、插件发布端口均绑定回环。
+Desktop 包仅将控制面改为 bridge 并在宿主机 `127.0.0.1` 发布管理端口，
+显式设置 `MCP_CONTROL_DOCKER_DESKTOP=1`。它只对由 Runner 核验的容器发布端口
+使用固定的 `host.docker.internal`，不影响远程插件地址，也不自动在两种模式间切换。
+
+安装验证客户许可，以及**从控制面容器内**到宿主机随机回环发布端口的实际连通性。
+探测失败将停止安装服务并保留数据卷，不会更改 Docker Desktop 设置。缺少镜像时报错，
+不隐式拉取。Desktop 成功不能代替客户 Linux 目标机验收。
 
 ## 运行监控与日志
 
@@ -134,15 +181,16 @@ node --import tsx --test test/plugin-license.test.ts
 node --import tsx scripts/smoke-plugin-resources.mts
 node scripts/smoke-plugin-container.mjs
 MCP_SMOKE_MANAGED_RESOURCES=1 node scripts/smoke-plugin-container.mjs
-npm run smoke:ppt
 node scripts/smoke-plugin-delivery.mjs
 MCP_SMOKE_SIGNED_UPGRADE=1 node scripts/smoke-plugin-container.mjs
-node scripts/smoke-plugin-managed-delivery.mjs
+node scripts/smoke-plugin-managed-delivery.mjs # Linux host
+# 或 node scripts/smoke-plugin-managed-delivery.mjs --desktop # Docker Desktop
 node scripts/smoke-plugin-admin.mjs
 PPT_SMOKE_IMAGE=mcp-suite/ppt-mcp:0.2.0 node scripts/smoke-plugin-ppt-storage.mjs # Run in MCP App
 ```
 
-Docker smoke 使用唯一 fixture owner 和 Compose 项目，清理其专属资源。PPT MCP
+安装和恢复验收使用唯一 fixture owner 和 Compose 项目，清理其专属资源。详见
+[交付门禁](./independent-delivery.md)。PPT MCP
 当前提供文本/列表、比例和主题，单文件不超过 256 KiB，容器采用上述限额持久化。
 不支持复杂模板编辑。验收结果应区分 XML 文件有效性、真实 MCP 调用、
 容器启动、浏览器交互以及实际客户机部署。

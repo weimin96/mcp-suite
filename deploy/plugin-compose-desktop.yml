@@ -1,0 +1,11 @@
+# Explicit Docker Desktop overlay for plugin-compose-managed.yml. Runner IPC,
+# the plugin's loopback-only published port and its network policy are unchanged.
+services:
+  control-plane:
+    network_mode: bridge
+    ports:
+      - "127.0.0.1:${MCP_CONTROL_PORT:-9120}:9120"
+    environment:
+      MCP_CONTROL_HOST: 0.0.0.0
+      MCP_CONTROL_PORT: "9120"
+      MCP_CONTROL_DOCKER_DESKTOP: "1"

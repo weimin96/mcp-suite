@@ -1,12 +1,20 @@
 services:
   control-plane:
+    extends:
+      file: plugin-compatibility.yml
+      service: legacy-products
     image: mcp-suite/control-plane:offline
+    pull_policy: never
     restart: unless-stopped
     ports:
       - "${MCP_CONTROL_BIND_HOST:-127.0.0.1}:${MCP_CONTROL_PORT:-9120}:9120"
     volumes:
       - control-data:/var/lib/mcp-control
-      - ./license.json:/run/mcp-license.json:ro
+      - type: bind
+        source: ./license.json
+        target: /run/mcp-license.json
+        read_only: true
+        bind: {create_host_path: false}
     environment:
       MCP_CONTROL_ADMIN_TOKEN: ${MCP_CONTROL_ADMIN_TOKEN:?set admin token}
       MCP_CONTROL_PLUGIN_MASTER_KEY: ${MCP_CONTROL_PLUGIN_MASTER_KEY:?set master key}
@@ -21,9 +29,6 @@ services:
       MCP_CONTROL_ARCHIVE_DIR: ${MCP_CONTROL_ARCHIVE_DIR:-}
       MCP_CONTROL_RESOURCE_POOL_KINDS: ${MCP_CONTROL_RESOURCE_POOL_KINDS:-}
       MCP_CONTROL_PLUGIN_REQUIRE_SIGNED: "${MCP_CONTROL_PLUGIN_REQUIRE_SIGNED:-1}"
-      MCP_PLUGIN_MODRA_MCP_URL: ${MCP_PLUGIN_MODRA_MCP_URL:-}
-      MCP_PLUGIN_CESIUM_MCP_URL: ${MCP_PLUGIN_CESIUM_MCP_URL:-}
-      MCP_PLUGIN_OPENLAYERS_MCP_URL: ${MCP_PLUGIN_OPENLAYERS_MCP_URL:-}
       MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS: ${MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:-[]}
     healthcheck:
       test: ["CMD","node","-e","fetch('http://127.0.0.1:9120/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]

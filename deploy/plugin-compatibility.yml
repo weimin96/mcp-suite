@@ -1,0 +1,8 @@
+# Only for previously deployed legacy products, never for native plugins.
+# This extends template is folded into each offline bundle at build time.
+services:
+  legacy-products:
+    environment:
+      MCP_PLUGIN_MODRA_MCP_URL: ${MCP_PLUGIN_MODRA_MCP_URL:-}
+      MCP_PLUGIN_CESIUM_MCP_URL: ${MCP_PLUGIN_CESIUM_MCP_URL:-}
+      MCP_PLUGIN_OPENLAYERS_MCP_URL: ${MCP_PLUGIN_OPENLAYERS_MCP_URL:-}

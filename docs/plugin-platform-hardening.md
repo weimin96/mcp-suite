@@ -82,8 +82,7 @@ MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin
 
 应用网关集成测试通过真实本地 HTTP 与 Upgrade 字节转发验证 Host、票据、会话、
 重定向和禁用边界。客户域名、TLS 和完整原有产品浏览器业务链路须在部署环境
-单独验收。共享资源池自动分配、配置/数据迁移协议、独立高权限 Runner、异机恢复
-和完整 MCP 聚合 Tasks/Progress 尚不在本次交付范围。
+单独验收。资源池、迁移、Runner 和聚合协议的适用范围见下文各专项。
 
 ## P1 资源池、可逆迁移与恢复点（schema 15）
 
@@ -112,11 +111,9 @@ MCP_SMOKE_SIGNED_UPGRADE=1 MCP_SMOKE_PRIVATE_NETWORK=1 node scripts/smoke-plugin
   数据卷，数据库中的原 daemon 身份必须与备份匹配。所有数据卷校验与恢复完成后才
   事务更新资源的 daemon 身份和运行 revision。外部/共享资源不支持物理迁移。
   实际测试使用真实 Docker 数据卷、模拟不同源 daemon 身份，尚需异机部署验收。
-- 聚合 MCP 新增标准静态资源和 Prompts 的独立发现及调用，按插件命名空间隔离，
-  校验来源与授权；MCP Apps UI 资源保持兼容。仍不支持聚合资源模板、Progress、
-  Tasks 或通用服务端推送。
-- 运行协调拆出 ContainerReconciler。Docker Socket 权限尚未拆到独立 Runner；
-  当前 private/outbound 模式不提供逐目标出口白名单。
+- 聚合 MCP 的静态资源和 Prompts 按插件命名空间隔离，校验来源与授权；
+  MCP Apps UI 资源保持兼容。模板、Progress 和 Tasks 的限制见「聚合 MCP 高级协议」。
+- 运行协调拆出 ContainerReconciler。托管包的 Docker Socket 隔离与固定出口见下节。
 
 专项命令：
 
@@ -177,9 +174,10 @@ node --import tsx scripts/smoke-plugin-egress.mts
 独立进程验收覆盖控制面不能连接配置的 Docker socket、Runner 生命周期、拒绝任意
 操作与错误代际、真实业务调用、签名升级、冷备份及失败回滚、数据库和缓存凭据轮换。
 出口验收覆盖实际 Docker 内部网络、批准目标、拒绝直接连接与非批准端口、替换策略
-和删除旧代理。托管 Compose 配置验证只给 Runner 挂载 Docker socket；真实客户 Linux
-Compose 安装与宿主机权限部署仍需专项验收。共享账户回收、业务数据迁移及 MCP
-资源模板、Progress、Tasks 仍为后续工作。
+和删除旧代理。[托管 Compose 实装验收](./independent-delivery.md)另从交付包启动，
+检查真实容器挂载、签名离线导入、HTTP 健康但 MCP 初始化失败时的自动回滚、
+三卷冷恢复及原 Key 读回。Docker Desktop 显式 bridge 模式不代表在 Linux host 网络
+或两台独立主机完成部署。共享账户回收与通用业务数据迁移仍须另行治理。
 
 ## P1 聚合 MCP 高级协议
 
