@@ -3,16 +3,20 @@ import type {RequestHandler} from 'express';
 import {isControlUuid} from '@mcp-suite/control-contracts';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
 import {listWindow} from './list-window.js';
-import {Fault} from './model.js';
+import {digest, Fault} from './model.js';
+import {TOOL_NAME} from './plugin-gateway-protocol.js';
 
 const METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'ping',
+  'capabilities/search', 'capabilities/contract', 'artifacts/register', 'input', 'advance', 'reconcile',
+  'runs/create', 'runs/approve', 'runs/cancel',
   'resources/list', 'resources/read', 'resources/templates/list', 'prompts/list', 'prompts/get',
   'tasks/get', 'tasks/list', 'tasks/result', 'tasks/cancel', 'GET', 'DELETE', 'download', 'discover', 'read', 'call']);
 type Route = 'direct' | 'aggregate' | 'preview' | 'artifact' | 'workspace';
 type Stage = 'identity' | 'authorization' | 'discovery' | 'routing' | 'upstream' | 'artifact' | 'response';
 type Outcome = 'ok' | 'rejected' | 'upstream_error' | 'tool_error' | 'partial' | 'unverified' | 'cancelled' | 'failed';
 type Span = {stage: Stage; durationMs: number; count: number; failures: number};
-type PluginSpan = {pluginId: string; version: string; revision: number; upstreamMs: number; upstreamCalls: number; failures: number};
+type PluginSpan = {pluginId: string; version: string; revision: number; upstreamMs: number; upstreamCalls: number; failures: number;
+  toolDispatches: number; toolFingerprints: string[]};
 type Entry = {
   traceId: string; startedAt: string; method: string; route: Route; pluginIds: string[]; plugins: PluginSpan[];
   durationMs: number; httpStatus: number; status: Outcome; stages: Span[];
@@ -72,6 +76,7 @@ export class GatewayTrace {
   private readonly clock = performance.now();
   private readonly spans = new Map<Stage, Span>();
   private readonly plugins = new Map<string, PluginSpan>();
+  private readonly pending = new Set<(failed?: boolean) => void>();
   private outcome?: Outcome;
   private label = 'other';
   private responded?: number;
@@ -84,8 +89,20 @@ export class GatewayTrace {
 
   plugin(pluginId: string, version: string, revision: number) {
     if (!this.plugins.has(pluginId) && this.plugins.size < 32) {
-      this.plugins.set(pluginId, {pluginId, version, revision, upstreamMs: 0, upstreamCalls: 0, failures: 0});
+      this.plugins.set(pluginId, {pluginId, version, revision, upstreamMs: 0, upstreamCalls: 0, failures: 0,
+        toolDispatches: 0, toolFingerprints: []});
     }
+  }
+
+  // Count only tools/call dispatches after routing and authorization. An
+  // attempted send cannot prove completion. Never persist caller-supplied text.
+  dispatched(pluginId: string, name: unknown) {
+    const plugin = this.plugins.get(pluginId);
+    if (this.closed || !plugin) return;
+    plugin.toolDispatches++;
+    if (typeof name !== 'string' || !TOOL_NAME.test(name) || plugin.toolFingerprints.length >= 8) return;
+    const fingerprint = digest(pluginId + '\0' + name);
+    if (!plugin.toolFingerprints.includes(fingerprint)) plugin.toolFingerprints.push(fingerprint);
   }
 
   mark(outcome: Outcome) { this.outcome = outcome; }
@@ -97,9 +114,10 @@ export class GatewayTrace {
     this.spans.set(stage, span);
     const start = performance.now();
     let done = false;
-    return (failed = false) => {
+    const end = (failed = false) => {
       if (done || this.closed) return;
       done = true;
+      this.pending.delete(end);
       const elapsed = performance.now() - start;
       span.durationMs += elapsed;
       span.count++;
@@ -111,6 +129,8 @@ export class GatewayTrace {
         if (failed) plugin.failures++;
       }
     };
+    this.pending.add(end);
+    return end;
   }
 
   sync<T>(stage: Stage, operation: () => T): T {
@@ -127,12 +147,16 @@ export class GatewayTrace {
 
   finish(httpStatus: number, cancelled = false) {
     if (this.closed) return;
+    // A client may disconnect before the transport rejects. Capture those
+    // in-flight spans once, rather than reporting zero attempts and failures.
+    for (const end of this.pending) end(true);
     this.closed = true;
     const now = performance.now();
     // Optional teardown and limited envelope inspection are secondary to a
     // rejected/failed request. Preserve a known upstream transport failure.
     const status: Outcome = cancelled || this.outcome === 'cancelled' ? 'cancelled'
       : this.outcome === 'upstream_error' ? 'upstream_error'
+      : this.outcome === 'tool_error' ? 'tool_error'
       : httpStatus >= 500 ? 'failed' : httpStatus >= 400 ? 'rejected' : this.outcome ?? 'ok';
     const stages = [...this.spans.values()].map(s => ({...s, durationMs: round(s.durationMs)}));
     if (this.responded !== undefined) stages.push({stage: 'response', durationMs: round(now - this.responded),

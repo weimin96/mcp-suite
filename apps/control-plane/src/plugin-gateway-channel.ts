@@ -26,9 +26,11 @@ export function channelClient(session: Session, sessions: GatewaySessions, targe
       const end = trace.begin('upstream', pluginId);
       let response: globalThis.Response | undefined;
       try {
-        response = await upstreamRequest(target, 'POST', AbortSignal.any([signal, AbortSignal.timeout(UPSTREAM_TIMEOUT)]), {
+        const pending = upstreamRequest(target, 'POST', AbortSignal.any([signal, AbortSignal.timeout(UPSTREAM_TIMEOUT)]), {
           body: {jsonrpc: '2.0', ...body}, upstreamId: channel.upstreamId, protocol: channel.protocol, traceId: trace.id, workspace,
         });
+        if (body.method === 'tools/call') trace.dispatched(pluginId, object(body.params)?.name);
+        response = await pending;
         if (!rpcId(body.id)) {
           if (response.status !== 202 && response.status !== 204) throw new Fault(502, '上游 MCP 拒绝初始化通知');
           end();

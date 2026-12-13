@@ -2,7 +2,7 @@ import type {GatewayCredential} from './plugin-access.js';
 import type {gatewayAccess} from './plugin-gateway-access.js';
 import {transientMcp} from './plugin-gateway-transient.js';
 import {object, TOOL_NAME} from './plugin-gateway-protocol.js';
-import type {GatewayTraces} from './plugin-gateway-trace.js';
+import type {GatewayTrace, GatewayTraces} from './plugin-gateway-trace.js';
 import {REQUEST_TIMEOUT, type GatewaySessions, type UpstreamBudget} from './plugin-gateway-transport.js';
 import {Fault} from './model.js';
 
@@ -11,11 +11,11 @@ type ToolSpec = {method: 'tools/list' | 'tools/call'; params?: Record<string, un
 // A workspace gets a bounded, one-operation gateway session, not an unchecked
 // HTTP transport. The access snapshot and its upstream credentials stay here.
 export function workspaceTool(sessions: GatewaySessions, budget: UpstreamBudget,
-  access: ReturnType<typeof gatewayAccess>, traces: GatewayTraces) {
+  access: ReturnType<typeof gatewayAccess>, traces: GatewayTraces, requestTrace?: GatewayTrace) {
   return async function runPluginTool(credential: GatewayCredential, id: string, spec: ToolSpec,
     cancelled: AbortSignal, beforeDispatch?: () => void): Promise<Record<string, unknown>> {
-    const trace = traces.open('workspace');
-    trace.method(spec.method);
+    const trace = requestTrace ?? traces.open('workspace');
+    if (!requestTrace) trace.method(spec.method);
     const signal = AbortSignal.any([cancelled, AbortSignal.timeout(REQUEST_TIMEOUT)]);
     try {
       if (credential.kind !== 'plugin' || credential.sourceId || !credential.spaceId) {
@@ -42,11 +42,10 @@ export function workspaceTool(sessions: GatewaySessions, budget: UpstreamBudget,
           if (reply.error || !payload) throw new Fault(502, '上游 MCP 工具调用失败');
           return payload;
         });
-      trace.responding();
-      trace.finish(0);
+      if (!requestTrace) { trace.responding(); trace.finish(0); }
       return result;
     } catch (error) {
-      trace.finish(error instanceof Fault ? error.status : 500, signal.aborted);
+      if (!requestTrace) trace.finish(error instanceof Fault ? error.status : 500, signal.aborted);
       throw error;
     }
   };

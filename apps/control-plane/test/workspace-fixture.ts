@@ -42,7 +42,11 @@ type Data={stepId:string;inputDigest:string;file:string;key:string};
 
 // Real HTTP listeners, MCP initialization and SQLite; only domain products and
 // their binary payloads are synthetic. No business repository, live DB or Docker.
-export async function fixture(t:TestContext){
+export async function fixture(t:TestContext, options:{
+  tools?:(plugin:string)=>{name:string}[];
+  observe?:(plugin:string,method:string,traceId?:string)=>void;
+  beforeList?:(plugin:string)=>Promise<void>;
+}={}){
   const root=await mkdtemp(join(tmpdir(),'mcp-workspace-'));
   const store=new Store(join(root,'control.sqlite'));
   await store.init();
@@ -55,6 +59,7 @@ export async function fixture(t:TestContext){
   upstream.use(express.json());
   upstream.get('/:plugin/health',(req,res)=>res.status(req.get('authorization')==='Bearer fixture-service-'+req.params.plugin?200:401).end());
   upstream.get('/:plugin/files/:file',(req,res)=>{
+    options.observe?.(req.params.plugin,'artifact',req.get('x-mcp-trace-id'));
     if(req.get('authorization')!=='Bearer fixture-service-'+req.params.plugin||req.get('x-mcp-artifact-key')!==ticket)return res.status(403).end();
     const file=files.get(req.params.plugin+'/'+req.params.file);
     if(!file)return res.status(404).end();
@@ -65,6 +70,7 @@ export async function fixture(t:TestContext){
     const plugin=req.params.plugin;
     if(req.get('authorization')!=='Bearer fixture-service-'+plugin)return res.status(401).end();
     const sid=req.get('mcp-session-id'),body=req.body;
+    options.observe?.(plugin,body?.method??req.method,req.get('x-mcp-trace-id'));
     const reply=(result:unknown)=>res.json({jsonrpc:'2.0',id:body.id,result});
     if(plugin===controls.offline)return res.status(503).end();
     if(body?.method==='initialize'){
@@ -78,6 +84,10 @@ export async function fixture(t:TestContext){
     if(body.method==='notifications/initialized'){sessions.set(sid,true);return res.status(202).end();}
     if(!sessions.get(sid))return res.status(409).end();
     if(body.method==='tools/list'){
+      // Runtime readiness performs its own independent MCP probe. Only
+      // coordinate barriers on gateway requests, never on the health loop.
+      if(req.get('x-mcp-trace-id'))await options.beforeList?.(plugin);
+      if(options.tools)return reply({tools:options.tools(plugin)});
       const names=['查看规划地块范围','生成建筑物模型','生成规划汇报幻灯片'];
       const tags=['地图','建模','办公'];
       const tools=Array.from({length:180},(_,i)=>({name:'query_'+i,title:'独立工具 '+i,
@@ -87,6 +97,11 @@ export async function fixture(t:TestContext){
     }
     if(body.method!=='tools/call')return res.status(400).end();
     const {name,arguments:args}=body.params;
+    if(options.tools){
+      if(!options.tools(plugin).some(tool=>tool.name===name)||args?.probe!=='read-only')return res.status(400).end();
+      calls.push(plugin+':'+name);
+      return reply({content:[{type:'text',text:plugin+':'+name}]});
+    }
     const space=req.get('x-mcp-workspace-space'),actor=req.get('x-mcp-workspace-key-id');
     if(!actor||!space||space!==(args.ref??args.input)?.spaceId)return res.status(403).end();
     calls.push(plugin+':'+name);
@@ -157,5 +172,6 @@ export async function fixture(t:TestContext){
   const plan={input:{artifactId:inputId,revision:1},steps:[{pluginId:ids[1],type:mime.model},{pluginId:ids[2],type:mime.slides}]};
   const runId=randomUUID(),run=base+'/runs/'+runId;
   return {get origin(){return origin;},store,api,raw,source,path,artifact,publish,register,editor,reviewer,viewer,narrow,other,admin,ticket,members,
+    ready:(id:string)=>controller.waitForState(id,'ready',4000),
     save,files,geo,controls,plan,runId,run,spaceId,inputId,calls,redemptions,restart:async()=>{await controller.close();await store.close();await store.init();await start();}};
 }

@@ -6,6 +6,7 @@ import {Fault} from './model.js';
 import type {GatewayCredential,PluginAccessStore} from './plugin-access.js';
 import type {PluginLicense} from './plugin-license.js';
 import type {Target} from './plugin-gateway-transport.js';
+import type {GatewayTrace} from './plugin-gateway-trace.js';
 
 export type WorkspaceKey = Extract<GatewayCredential,{kind:'plugin'}> & {spaceId:string};
 export type WorkspaceGateway = {
@@ -14,7 +15,7 @@ export type WorkspaceGateway = {
   runPluginTool(key:GatewayCredential,id:string,spec:{method:'tools/list'|'tools/call';params?:Record<string,unknown>},
                 signal:AbortSignal,beforeDispatch?:()=>void):Promise<Record<string,unknown>>;
 };
-export type WorkspaceContext = {store:PluginAccessStore; gateway:WorkspaceGateway; license?:PluginLicense};
+export type WorkspaceContext = {store:PluginAccessStore; gateway:WorkspaceGateway; license?:PluginLicense; trace?:GatewayTrace};
 export type Role = 'viewer'|'editor'|'approver';
 export type Binding = {pluginId:string; owner:string; version:string};
 export type Actor = {spaceId:string; memberId:string; role:Role; projectRevision:number; grants:Map<string,Binding>};
@@ -99,6 +100,9 @@ export function granted(who:Actor,id:string,owner?:string) {
 }
 export function scoped<T>(context:WorkspaceContext,key:WorkspaceKey,write:boolean,role:Role|undefined,
                           fn:(db:DatabaseSync,who:Actor)=>T) {
-  const apply=(db:DatabaseSync)=>fn(db,actor(db,key,context.license,role));
+  const apply=(db:DatabaseSync)=>{
+    const authorize=()=>actor(db,key,context.license,role);
+    return fn(db,context.trace?context.trace.sync('authorization',authorize):authorize());
+  };
   return write?context.store.pluginAccessWrite(apply):context.store.pluginAccessRead(apply);
 }

@@ -74,7 +74,7 @@ function traceView(trace){
   const status=text('strong',outcomes[trace.status]??trace.status);
   if(trace.status!=='ok'&&trace.status!=='unverified')status.className='plugin-error';
   title.append(status,text('span',trace.method),text('span',elapsed(trace.durationMs)),text('time',new Date(trace.startedAt).toLocaleString()));
-  row.append(title,text('p',(routes[trace.route]??trace.route)+' · HTTP '+trace.httpStatus),text('code',trace.traceId));
+  row.append(title,text('p',(routes[trace.route]??trace.route)+(trace.httpStatus?' · HTTP '+trace.httpStatus:'')),text('code',trace.traceId));
   const timing=element('dl',{className:'trace-timing'});
   for(const {stage,count,durationMs,failures} of trace.stages){
     const label=text('dt',stages[stage]??stage);
@@ -86,7 +86,11 @@ function traceView(trace){
   for(const item of trace.plugins??[]){
     const line=element('div',{className:'trace-upstream'});
     line.append(text('strong',item.pluginId+' · '+item.version),
-      text('span','代际 '+item.revision+' · '+item.upstreamCalls+' 次调用 · '+elapsed(item.upstreamMs)+(item.failures?' · '+item.failures+' 次失败':'')));
+      text('span','代际 '+item.revision+' · 上游请求 '+item.upstreamCalls+' 次 · '+elapsed(item.upstreamMs)+(item.failures?' · '+item.failures+' 次失败':'')));
+    if(item.toolDispatches){
+      line.append(text('span','派发工具 '+item.toolDispatches+' 次'));
+      for(const id of item.toolFingerprints)line.append(text('code','工具指纹 '+id.slice(0,12)));
+    }
     row.append(line);
   }
   return row;

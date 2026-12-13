@@ -112,7 +112,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
     const end=trace.begin('artifact');
     res.prependOnceListener('finish',()=>end(res.statusCode>=400));
     res.prependOnceListener('close',()=>end(!res.writableFinished));
-    try{await downloadArtifact(req,res,contract,target,()=>targetFor(id,credential,'artifact',undefined,trace));}
+    try{await downloadArtifact(req,res,contract,target,()=>targetFor(id,credential,'artifact',undefined,trace),trace);}
     catch(failure){end(true);throw failure;}
     finally{release();}
   });
@@ -204,7 +204,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]);
         const upstream = await tracedRequest(trace, route, () => upstreamRequest(target, 'POST', signal, {
           body:req.body, protocol:rawProtocol, cesiumSession:stateless, traceId:trace.id,
-        }));
+        }), req.body);
         try {return await forwardMcp(upstream,res,signal,{trace,check:async()=>sameTarget({target},await resolve()),toolId});}
         finally {discard(upstream);}
       } finally {res.off('close',onClose);release?.();sessions.close(transient);}
@@ -266,7 +266,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         body: method === 'POST' ? req.body : undefined,
         upstreamId: channel?.upstreamId,
         protocol: rawProtocol,traceId:trace.id,
-      }));
+      }), method === 'POST' ? req.body : undefined);
       try {
         const upstreamId = upstreamSession(upstream);
         if (initializing && await confirmsInitialization(upstream, req.body)) {
@@ -308,13 +308,21 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
       if (initializing && !session.initialized) sessions.close(session);
     }
   });
-  return {targetFor, budget, runPluginTool: workspaceTool(sessions,budget,access,traces)};
+  return {targetFor, budget, runPluginTool: workspaceTool(sessions,budget,access,traces),
+    workspaceTrace: traces.http('workspace'),
+    forWorkspace: (trace: GatewayTrace) => ({
+      budget, runPluginTool: workspaceTool(sessions,budget,access,traces,trace),
+      targetFor: (id:string,key:GatewayCredential,gatewayId:string) => targetFor(id,key,gatewayId,undefined,trace),
+    })};
 }
 
-async function tracedRequest(trace:GatewayTrace, pluginId:string, send:()=>Promise<globalThis.Response>) {
+async function tracedRequest(trace:GatewayTrace, pluginId:string, send:()=>Promise<globalThis.Response>,
+  rpc?: {method?: unknown; params?: {name?: unknown}}) {
   const finish=trace.begin('upstream',pluginId);
   try {
-    const response=await send();
+    const pending=send();
+    if(rpc?.method==='tools/call')trace.dispatched(pluginId,rpc.params?.name);
+    const response=await pending;
     finish(!response.ok);
     if(!response.ok)trace.mark('upstream_error');
     return response;

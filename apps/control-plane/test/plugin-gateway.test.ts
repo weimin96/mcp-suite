@@ -616,6 +616,7 @@ test('correlated admin traces distinguish cache hits, transport rejection and bu
       await warmed.json();
       const cached = await fetchTrace(warmed);
       assert.equal(cached.plugins[0].upstreamCalls, 0);
+      assert.equal(cached.plugins[0].toolDispatches, 0);
       assert.ok(cached.stages.some((s: {stage: string}) => s.stage === 'authorization'));
     } else {
       const large = await f.api(path, key, rpc('tools/call', {name: 'largeResult'}), session);
@@ -635,6 +636,8 @@ test('correlated admin traces distinguish cache hits, transport rejection and bu
     assert.equal(entry.method, 'tools/call');
     assert.equal(entry.plugins[0].version, '1.0.0');
     assert.equal(entry.plugins[0].upstreamCalls, 1);
+    assert.equal(entry.plugins[0].toolDispatches, 1);
+    assert.deepEqual(entry.plugins[0].toolFingerprints, [digest(f.alpha + '\0businessFailure')]);
     assert.equal(f.upstream.calls.at(-1)?.traceId, entry.traceId);
     assert.equal(f.upstream.calls.at(-1)?.workspace, undefined);
     assert.equal(f.upstream.calls.at(-1)?.workspaceKey, undefined);
@@ -655,6 +658,16 @@ test('trace storage is bounded, excludes arbitrary method names, and closes once
   for (let i = 0; i < 512; i++) ledger.open('aggregate').finish(200);
   assert.deepEqual(ledger.recent({traceId: first.id}), []);
   assert.equal(ledger.recent({limit: '200'}).length, 200);
+  const cancelled = ledger.open('aggregate');
+  cancelled.plugin('example', '1.0.0', 1);
+  const complete = cancelled.begin('upstream', 'example');
+  cancelled.finish(0, true);
+  complete();
+  const [trace] = ledger.recent({traceId: cancelled.id});
+  assert.equal(trace.status, 'cancelled');
+  assert.equal(trace.plugins[0].upstreamCalls, 1);
+  assert.equal(trace.plugins[0].failures, 1);
+  assert.equal(trace.plugins[0].toolDispatches, 0);
 });
 
 test('workspace dispatch uses the gateway, honors the dispatch fence and never retries a tool', async t => {
@@ -674,6 +687,9 @@ test('workspace dispatch uses the gateway, honors the dispatch fence and never r
   f.resolutions.set(f.alpha, {mcpUrl: f.alphaUrl, upstreamToken: f.token});
   await assert.rejects(invoke(credential, f.alpha, spec, signal, () => { throw new Fault(409, '已取消'); }), /已取消/);
   assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 0);
+  const [blocked] = await (await f.api('/api/admin/plugin-traces?limit=1', f.admin)).json();
+  assert.equal(blocked.plugins[0].toolDispatches, 0);
+  assert.deepEqual(blocked.plugins[0].toolFingerprints, []);
   const reply = await invoke(credential, f.alpha, spec, signal);
   assert.deepEqual(reply.content, [{type: 'text', text: 'alpha:lookup:workspace'}]);
   assert.equal(f.upstream.calls.filter(call => call.rpc === 'tools/call').length, 1);

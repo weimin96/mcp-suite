@@ -95,8 +95,9 @@ export async function inspectArtifact(context:WorkspaceContext,key:WorkspaceKey,
   if(!target.token)throw new Fault(403,'工作空间制品要求认证的插件上游');
   if(file.includes(credential)||/^(mcpplug_|mcpinput_|mcpcall_|mcpenroll_|mcpwork_)/i.test(file))throw new Fault(400,'文件名不得包含访问凭据');
   const release=gateway.budget.acquire(producer);
+  const end=context.trace?.begin('artifact',producer);
   try{
-    const proof=await withArtifact({contract,target,check,file,key:credential,signal,spaceId:key.spaceId},async(mime,chunks)=>{
+    const proof=await withArtifact({contract,target,check,file,key:credential,signal,spaceId:key.spaceId,traceId:context.trace?.id},async(mime,chunks)=>{
       const type=artifactType(mime);
       let size=0;
       const hash=createHash('sha256');
@@ -104,8 +105,9 @@ export async function inspectArtifact(context:WorkspaceContext,key:WorkspaceKey,
       return {type,digest:'sha256:'+hash.digest('hex'),size};
     });
     if((await check()).identity!==target.identity)throw new Fault(409,'制品来源已更改');
+    end?.();
     return {...proof,identity:target.identity};
-  }finally{release();}
+  }catch(error){end?.(true);throw error;}finally{release();}
 }
 
 export async function registerArtifact(context:WorkspaceContext,key:WorkspaceKey,id:string,body:unknown,secret:unknown,signal:AbortSignal){
@@ -157,6 +159,7 @@ export async function deliver(context:WorkspaceContext,key:WorkspaceKey,item:Art
     await current();
     res.set(artifactHeaders(item.file,type));
     res.set('Content-Length',String(size));
+    res.locals.gatewayTrace?.responding();
     await pipeline(revalidateChunks(chunks,current),res,{signal});
   }finally{activeReads--;}
 }

@@ -4,6 +4,7 @@ import type {Request,Response} from 'express';
 import type {PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
 import {discard,type Target} from './plugin-gateway-transport.js';
+import type {GatewayTrace} from './plugin-gateway-trace.js';
 
 const MAX_BYTES=64*1024*1024;
 const mimeTypes=new Set([
@@ -36,15 +37,16 @@ export async function* revalidateChunks(chunks:AsyncIterable<Buffer>|Buffer[],ch
   }
 }
 type Source = {contract:NonNullable<PluginManifest['artifacts']>; target:Target; check:()=>Promise<Target>;
-  file:string; key:string; signal:AbortSignal; spaceId?:string};
+  file:string; key:string; signal:AbortSignal; spaceId?:string;traceId?:string};
 
 // A v1 reference requires the actual producer to attest its Space. The original
 // download path keeps its streaming semantics and does not require this opt-in.
-export async function withArtifact<T>({contract,target,check,file,key,signal,spaceId}:Source,
+export async function withArtifact<T>({contract,target,check,file,key,signal,spaceId,traceId}:Source,
                                      consume:(mime:string,chunks:AsyncIterable<Buffer>)=>Promise<T>){
   pickup(file,key);
   const url=new URL(contract.path+'/'+encodeURIComponent(file),target.url);
   const headers=new Headers({accept:'application/octet-stream'});
+  if(traceId)headers.set('X-MCP-Trace-Id',traceId);
   headers.set(contract.keyHeader??'x-mcp-artifact-key',key);
   if(target.token)headers.set('authorization','Bearer '+target.token);
   let response:globalThis.Response|undefined;
@@ -66,15 +68,16 @@ export async function withArtifact<T>({contract,target,check,file,key,signal,spa
     try{return await consume(mime,revalidateChunks(bounded(),current));}finally{stream.destroy();}
   }finally{if(response)discard(response);}
 }
-export async function downloadArtifact(req:Request,res:Response,contract:NonNullable<PluginManifest['artifacts']>,target:Target,check:()=>Promise<Target>){
+export async function downloadArtifact(req:Request,res:Response,contract:NonNullable<PluginManifest['artifacts']>,target:Target,check:()=>Promise<Target>,trace?:GatewayTrace){
   const {file,key}=pickup(req.params.file,req.get('x-mcp-artifact-key'));
   if(Object.keys(req.query).length)throw new Fault(400,'制品下载不接受查询参数');
   const abort=new AbortController(),onClose=()=>{if(!res.writableFinished)abort.abort();};
   res.once('close',onClose);
   const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(60000)]);
   try{
-    await withArtifact({contract,target,check,file,key,signal},async(mime,chunks)=>{
+    await withArtifact({contract,target,check,file,key,signal,traceId:trace?.id},async(mime,chunks)=>{
       res.set(artifactHeaders(file,mime));
+      trace?.responding();
       await pipeline(chunks,res,{signal});
     });
   }catch(error){
