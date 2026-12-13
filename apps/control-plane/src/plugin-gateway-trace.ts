@@ -1,23 +1,28 @@
-import {randomUUID} from 'node:crypto';
+import {randomBytes,randomUUID} from 'node:crypto';
 import type {RequestHandler} from 'express';
 import {isControlUuid} from '@mcp-suite/control-contracts';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
 import {listWindow} from './list-window.js';
 import {digest, Fault} from './model.js';
 import {TOOL_NAME} from './plugin-gateway-protocol.js';
+import {TraceJournal} from './plugin-trace-journal.js';
+import {TraceExporter} from './plugin-trace-otlp.js';
 
 const METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'ping',
   'capabilities/search', 'capabilities/contract', 'artifacts/register', 'input', 'advance', 'reconcile',
   'runs/create', 'runs/approve', 'runs/cancel',
   'resources/list', 'resources/read', 'resources/templates/list', 'prompts/list', 'prompts/get',
   'tasks/get', 'tasks/list', 'tasks/result', 'tasks/cancel', 'GET', 'DELETE', 'download', 'discover', 'read', 'call']);
-type Route = 'direct' | 'aggregate' | 'preview' | 'artifact' | 'workspace';
-type Stage = 'identity' | 'authorization' | 'discovery' | 'routing' | 'upstream' | 'artifact' | 'response';
-type Outcome = 'ok' | 'rejected' | 'upstream_error' | 'tool_error' | 'partial' | 'unverified' | 'cancelled' | 'failed';
+const routes=['direct','aggregate','preview','artifact','workspace'] as const;
+const stages=['identity','authorization','discovery','routing','upstream','artifact','response'] as const;
+const outcomes=['ok','rejected','upstream_error','tool_error','partial','unverified','cancelled','failed'] as const;
+type Route = typeof routes[number];
+type Stage = typeof stages[number];
+type Outcome = typeof outcomes[number];
 type Span = {stage: Stage; durationMs: number; count: number; failures: number};
 type PluginSpan = {pluginId: string; version: string; revision: number; upstreamMs: number; upstreamCalls: number; failures: number;
   toolDispatches: number; toolFingerprints: string[]};
-type Entry = {
+export type TraceEntry = {
   traceId: string; startedAt: string; method: string; route: Route; pluginIds: string[]; plugins: PluginSpan[];
   durationMs: number; httpStatus: number; status: Outcome; stages: Span[];
 };
@@ -25,28 +30,105 @@ type Entry = {
 const round = (ms: number) => Math.round(ms * 100) / 100;
 const TTL_MS = 15 * 60_000;
 const LIMIT = 512;
+function newSpanId(){
+  let id:string;
+  do{id=randomBytes(8).toString('hex');}while(id==='0000000000000000');
+  return id;
+}
 
-// Only structured, finite metadata may enter this bounded process-local ledger.
-// No headers, URLs, file names, raw method names, arguments, errors or payloads.
+// A previous process is a trust boundary. Reject unknown fields at every
+// level, rather than passing opaque SQLite JSON back to the admin browser.
+function decode(payload:string|null):TraceEntry|undefined{
+  if(!payload)return;
+  const fields=(v:object,keys:string[])=>!!v&&typeof v==='object'&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+  const duration=(v:number)=>Number.isFinite(v)&&v>=0;
+  const count=(v:number)=>Number.isSafeInteger(v)&&v>=0;
+  try{
+    const e:TraceEntry=JSON.parse(payload);
+    if(!fields(e,['traceId','startedAt','method','route','pluginIds','plugins','durationMs','httpStatus','status','stages'])||
+      !isControlUuid(e.traceId)||new Date(e.startedAt).toISOString()!==e.startedAt||
+      !(e.method==='other'||METHODS.has(e.method))||!routes.includes(e.route)||!outcomes.includes(e.status)||
+      !duration(e.durationMs)||!count(e.httpStatus)||e.httpStatus>999)return;
+    if(!Array.isArray(e.stages)||e.stages.length>stages.length||!e.stages.every(s=>
+      fields(s,['stage','durationMs','count','failures'])&&stages.includes(s.stage)&&duration(s.durationMs)&&
+      count(s.count)&&count(s.failures)&&s.failures<=s.count))return;
+    if(!Array.isArray(e.pluginIds)||!Array.isArray(e.plugins)||e.plugins.length>32||e.plugins.length!==e.pluginIds.length||
+      !e.plugins.every((p,i)=>fields(p,['pluginId','version','revision','upstreamMs','upstreamCalls','failures','toolDispatches','toolFingerprints'])&&
+        isPluginId(p.pluginId)&&p.pluginId===e.pluginIds[i]&&typeof p.version==='string'&&/^[0-9A-Za-z.+-]{1,128}$/.test(p.version)&&
+        count(p.revision)&&duration(p.upstreamMs)&&count(p.upstreamCalls)&&count(p.failures)&&p.failures<=p.upstreamCalls&&count(p.toolDispatches)&&
+        Array.isArray(p.toolFingerprints)&&p.toolFingerprints.length<=8&&p.toolFingerprints.every(v=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v))))return;
+    return e;
+  }catch{return;}
+}
+
+// Only structured, finite metadata may enter this bounded ledger.
 export class GatewayTraces {
-  private readonly records: {entry: Entry; expires: number}[] = [];
+  private readonly records: {entry: TraceEntry; expires: number; at:number}[] = [];
+  private journal?:TraceJournal;
+  private exporter?:TraceExporter;
+  private restored=0;
+  private skipped=0;
+  private invalidStorage=false;
+  private sweep?:NodeJS.Timeout;
 
-  private prune(now: number) {
-    while (this.records.length && this.records[0].expires <= now) this.records.shift();
+  static async start(controlDatabase:string,env:NodeJS.ProcessEnv){
+    const traces=new GatewayTraces();
+    const mode=env.MCP_CONTROL_TRACE_STORAGE??'sqlite';
+    if(mode==='sqlite'){
+      const journal=traces.journal=new TraceJournal(controlDatabase);
+      const rows=await journal.start(LIMIT,TTL_MS);
+      const now=Date.now(),monotonic=performance.now();
+      for(const {at,payload} of rows){
+        const entry=decode(payload);
+        if(!entry||!Number.isSafeInteger(at)||at>now||at<=now-TTL_MS){traces.skipped++;continue;}
+        traces.records.push({entry,at,expires:monotonic+TTL_MS-(now-at)});
+        traces.restored++;
+      }
+    }else if(mode!=='memory')traces.invalidStorage=true;
+    const endpoint=env.MCP_CONTROL_TRACE_OTLP;
+    if(endpoint)traces.exporter=new TraceExporter(endpoint);
+    traces.sweep=setInterval(()=>traces.prune(performance.now()),60_000).unref();
+    return traces;
   }
 
-  open(route: Route) {
+  status(){
+    this.prune(performance.now());
+    return {capacity:LIMIT,retentionMs:TTL_MS,retained:this.records.length,restored:this.restored,skipped:this.skipped,
+      storage:this.journal?.status()??{mode:this.invalidStorage?'invalid':'memory',degraded:this.invalidStorage},
+      exporter:this.exporter?.status()??{mode:'off',degraded:false}};
+  }
+
+  async close(){
+    clearInterval(this.sweep);
+    await Promise.all([this.journal?.close(),this.exporter?.close()]);
+  }
+
+  private prune(now: number) {
+    // A wall clock adjustment can reorder expirations; a suspended host
+    // must not retain expired data just because its monotonic clock stopped.
+    const wall=Date.now();
+    for(let i=this.records.length-1;i>=0;i--){
+      const {expires,at}=this.records[i];
+      if(expires<=now||at<=wall-TTL_MS||at>wall)this.records.splice(i,1);
+    }
+  }
+
+  open(route: Route, http=false) {
+    const spanId=http&&this.exporter?.enabled?newSpanId():undefined;
     return new GatewayTrace(route, entry => {
       const now = performance.now();
       this.prune(now);
       if (this.records.length >= LIMIT) this.records.shift();
-      this.records.push({entry, expires: now + TTL_MS});
-    });
+      const at=Date.now();
+      this.records.push({entry,at,expires: now + TTL_MS});
+      this.journal?.append({at,entry});
+      if(spanId)this.exporter?.append(entry,spanId);
+    },spanId);
   }
 
   http(route: Route): RequestHandler {
     return (req, res, next) => {
-      const trace = this.open(route);
+      const trace = this.open(route,true);
       trace.method(req.method);
       res.locals.gatewayTrace = trace;
       res.set('X-MCP-Trace-Id', trace.id);
@@ -81,7 +163,11 @@ export class GatewayTrace {
   private label = 'other';
   private responded?: number;
   private closed = false;
-  constructor(private readonly route: Route, private readonly save: (entry: Entry) => void) {}
+  constructor(private readonly route: Route, private readonly save: (entry: TraceEntry) => void,private readonly spanId?:string) {}
+
+  get traceparent(){
+    return this.spanId?'00-'+this.id.replaceAll('-','')+'-'+this.spanId+'-01':undefined;
+  }
 
   method(name: unknown) {
     this.label = typeof name === 'string' && METHODS.has(name) ? name : 'other';

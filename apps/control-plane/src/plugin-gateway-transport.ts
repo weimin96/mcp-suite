@@ -17,7 +17,7 @@ const IDLE_TTL = 10 * 60_000;
 const MAX_TTL = 30 * 60_000;
 const SESSION_ID = /^[!-~]{1,256}$/;
 
-export type Target = {url: string; token?: string; identity: string};
+export type Target = {url: string; token?: string; identity: string; traceparent?:string};
 export type WorkspacePrincipal = Readonly<{spaceId: string; keyId: string}>;
 export type Channel = {target: Omit<Target, 'token'>; upstreamId?: string; protocol?: string;capabilities?:Record<string,unknown>};
 export class PluginUnavailable extends Fault {
@@ -180,7 +180,7 @@ export function upstreamRequest(
   } = {},
 ) {
   const headers = new Headers({accept: accept ?? 'application/json, text/event-stream'});
-  if (traceId) headers.set('X-MCP-Trace-Id', traceId);
+  setTraceHeaders(headers,target,traceId);
   // Both identifiers are generated from verified control-plane credentials.
   // Never forward equivalent caller-supplied headers or use them as bearer auth.
   if (workspace) {
@@ -209,6 +209,12 @@ export function upstreamRequest(
   }).catch(() => {
     throw new Fault(signal.aborted ? 504 : 502, signal.aborted ? '上游 MCP 请求已超时或取消' : '无法连接上游 MCP');
   });
+}
+
+export function setTraceHeaders(headers:Headers,target:Target,traceId?:string){
+  if(!traceId)return;
+  headers.set('X-MCP-Trace-Id',traceId);
+  if(target.traceparent?.startsWith('00-'+traceId.replaceAll('-','')+'-'))headers.set('traceparent',target.traceparent);
 }
 
 export function mediaType(response: globalThis.Response) {

@@ -96,18 +96,34 @@ function traceView(trace){
   return row;
 }
 
+function traceHealth(node,{storage,exporter,restored,skipped,retentionMs,capacity}){
+  const values=[{sqlite:'本机 SQLite',memory:'仅内存',invalid:'存储配置无效，仅内存',unavailable:'存储不可用，仅内存'}[storage.mode],
+    '保留 '+retentionMs/60000+' 分钟，最多 '+capacity+' 条'];
+  if(restored)values.push('启动恢复 '+restored+' 条');
+  if(skipped)values.push('跳过异常记录 '+skipped+' 条');
+  if(storage.mode==='sqlite'&&storage.degraded)values.push('追踪存储异常');
+  if(storage.dropped)values.push('未持久化 '+storage.dropped+' 条');
+  if(exporter.mode!=='off'){
+    values.push(exporter.mode==='invalid'?'OTLP 配置无效':exporter.degraded?'本机 OTLP 异常':'本机 OTLP');
+    if(exporter.dropped)values.push('未导出 '+exporter.dropped+' 条');
+  }
+  node.textContent=values.join(' · ');
+  node.classList.toggle('plugin-error',Boolean(storage.degraded||storage.dropped||exporter.degraded||exporter.dropped||skipped));
+}
+
 export function renderTraces(state,detail){
   const section=element('details',{className:'plugin-traces'});
   const form=element('form',{className:'row'});
   const input=element('input',{type:'search',placeholder:'追踪 ID',ariaLabel:'追踪 ID',maxLength:128});
-  const output=element('div'),feedback=status();
+  const output=element('div'),feedback=status(),health=element('p',{className:'trace-health'});
   const search=element('button',{type:'submit',textContent:'查询'});
   const load=async()=>{
     const read=state.read('traces',detail);
     feedback.textContent='正在查询…';
     try{
-      const traces=await detail.api.traces(input.value.trim(),read.signal);
+      const [traces,metrics]=await Promise.all([detail.api.traces(input.value.trim(),read.signal),detail.api.traceStatus(read.signal)]);
       if(!read.active())return;
+      traceHealth(health,metrics);
       output.replaceChildren(...traces.map(traceView));
       feedback.textContent=traces.length?'最近 '+traces.length+' 条':'暂无匹配的调用记录';
     }catch(error){
@@ -116,7 +132,7 @@ export function renderTraces(state,detail){
   };
   form.append(input,search);
   form.onsubmit=event=>{event.preventDefault();void load();};
-  section.append(text('summary','调用追踪'),form,feedback,output);
+  section.append(text('summary','调用追踪'),health,form,feedback,output);
   section.ontoggle=()=>{if(section.open)void load();};
   detail.monitor.after(section);
 }

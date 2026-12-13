@@ -26,7 +26,7 @@ export function sqlitePath(env:NodeJS.ProcessEnv):string {
   if(!env.MCP_CONTROL_SQLITE_PATH)throw new Error('未配置绝对文件路径 MCP_CONTROL_SQLITE_PATH');
   return env.MCP_CONTROL_SQLITE_PATH;
 }
-function ensurePrivateDatabase(path:string,mustExist=false){
+export function ensurePrivateDatabase(path:string,mustExist=false){
   const flags=constants.O_RDWR|constants.O_NOFOLLOW|(mustExist?0:constants.O_CREAT);
   const fd=openSync(path,flags,0o600);
   try{

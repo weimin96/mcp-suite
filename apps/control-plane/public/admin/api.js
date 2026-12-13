@@ -110,6 +110,7 @@ export function pluginClient(send,session){
         volumes:()=>detail('/volumes'),
         logs:()=>detail('/logs?tail=100'),
         traces:(traceId,cancel)=>read('/api/admin/plugin-traces?limit=50&pluginId='+encode(id)+(traceId?'&traceId='+encode(traceId):''),cancel).then(listOf),
+        traceStatus:cancel=>read('/api/admin/plugin-traces/status',cancel),
       };
     },
   };

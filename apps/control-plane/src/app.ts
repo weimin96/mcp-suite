@@ -5,6 +5,7 @@ import {validateSharePublicBase} from '@mcp-suite/share-contracts';
 import {Fault} from './model.js';
 import {applicationGateway} from './plugin-application-gateway.js';
 import {mountPluginGateway} from './plugin-gateway.js';
+import type {GatewayTraces} from './plugin-gateway-trace.js';
 import {mountWorkspace} from './workspace-routes.js';
 import {PluginRuntimeController} from './plugin-runtime.js';
 import {mountPlugins} from './plugin-routes.js';
@@ -26,7 +27,7 @@ export function config(env:NodeJS.ProcessEnv){
   }
   return {admin:admin!,tokens,sharePublicBase};
 }
-export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller=new PluginRuntimeController(store),license?:PluginLicense){
+export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller=new PluginRuntimeController(store),license?:PluginLicense,traces?:GatewayTraces){
   const app=express();app.disable('x-powered-by');
   const appGateway=applicationGateway(store,controller,license,process.env,new Set([secrets.admin,...secrets.tokens.values()]));
   if(appGateway){app.locals.pluginApplicationGateway=appGateway;app.use(appGateway.middleware);}
@@ -46,7 +47,7 @@ export function makeApp(store:Store,secrets:ReturnType<typeof config>,controller
   mountPlugins(app,store,controller,license);
   mountPluginResources(app,store,controller);
   mountPluginReleases(app,store,controller);
-  const gateway=mountPluginGateway(app,store,controller,secrets,license,appGateway);
+  const gateway=mountPluginGateway(app,store,controller,secrets,license,appGateway,traces);
   mountWorkspace(app,{store,gateway,license},secrets.admin);
   app.use('/api',express.json({limit:'6kb',strict:true}));
   mountLegacyControl(app,store,adapters,secrets.sharePublicBase,license);

@@ -51,10 +51,9 @@ function visibleAppUrl(req: Request, publicOrigin: string | undefined, url: stri
   return app.href;
 }
 
-export function mountPluginGateway(app: Express, store: PluginAccessStore, controller: PluginGatewayController, secrets: GatewaySecrets, license?:PluginLicense,appGateway?:PluginApplicationGateway) {
+export function mountPluginGateway(app: Express, store: PluginAccessStore, controller: PluginGatewayController, secrets: GatewaySecrets, license?:PluginLicense,appGateway?:PluginApplicationGateway,traces=new GatewayTraces()) {
   const sessions = new GatewaySessions();
   const budget=new UpstreamBudget();
-  const traces = new GatewayTraces();
   const access = gatewayAccess(store, controller, secrets, license, appGateway);
   const {available, targetFor, contextFor, candidates, publicOrigin, controlTokens} = access;
   const admin = (req: Request) => {
@@ -83,6 +82,10 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
   app.get('/api/admin/plugin-traces', (req, res) => {
     admin(req);
     res.set('Cache-Control', 'no-store').json(traces.recent(req.query));
+  });
+  app.get('/api/admin/plugin-traces/status', (req, res) => {
+    admin(req);
+    res.set('Cache-Control', 'no-store').json(traces.status());
   });
 
   app.get('/api/admin/plugins/:pluginId/application', async (req, res) => {
@@ -236,7 +239,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
             const target = await targetOf(id);
             sameTarget(channel, target);
             discard(await upstreamRequest(target, 'DELETE', cleanupSignal, {
-              upstreamId: channel.upstreamId, protocol: channel.protocol,
+              upstreamId: channel.upstreamId, protocol: channel.protocol,traceId:trace.id,
             }));
           }));
           return res.status(204).end();
@@ -252,7 +255,7 @@ export function mountPluginGateway(app: Express, store: PluginAccessStore, contr
         if(channel?.upstreamId)try{
           const target=await targetOf(route);
           sameTarget(channel,target);
-          discard(await upstreamRequest(target,'DELETE',AbortSignal.any([signal,AbortSignal.timeout(2000)]),{upstreamId:channel.upstreamId,protocol:rawProtocol}));
+          discard(await upstreamRequest(target,'DELETE',AbortSignal.any([signal,AbortSignal.timeout(2000)]),{upstreamId:channel.upstreamId,protocol:rawProtocol,traceId:trace.id}));
         }catch{/* upstream may already be unavailable; local session is closed */}
         return res.status(204).end();
       }

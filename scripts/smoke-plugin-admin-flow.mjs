@@ -8,6 +8,7 @@ import {generateKeyPairSync,randomBytes} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {promisify} from 'node:util';
 import {Client,StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
@@ -16,7 +17,7 @@ import {createReleasePackage} from '@mcp-suite/plugin-sdk/release';
 
 const label='fixture.edit',release='fixture.release';
 const random=()=>randomBytes(32).toString('hex');
-const adminToken=random(),upstreamToken=random();
+const adminToken=random(),upstreamToken=random(),masterKey=random();
 const directory=await mkdtemp(join(tmpdir(),'mcp-admin-flow-'));
 const session='mcp-admin-'+random().slice(0,12);
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
@@ -104,8 +105,7 @@ async function exerciseEdits(manifest){
   console.log('PASS concurrent editors, same-ID replacement, explicit reload and save');
 }
 
-async function exerciseTrace(){
-  const {key}=await api('plugin-keys','POST',{name:'UI fixture',grants:[release]});
+async function callEcho(key){
   const client=new Client({name:'fixture',version:'1.0.0'},{versionNegotiation:{mode:'legacy'}});
   const transport=new StreamableHTTPClientTransport(new URL('/mcp/'+release,origin),{
     requestInit:{headers:{authorization:'Bearer '+key}}});
@@ -118,6 +118,12 @@ async function exerciseTrace(){
     try{await transport.terminateSession();}
     finally{await client.close();}
   }
+  return marker;
+}
+
+async function exerciseTrace(){
+  const {key}=await api('plugin-keys','POST',{name:'UI fixture',grants:[release]});
+  const marker=await callEcho(key);
   const trace=await eventually('direct trace',async()=>(await api('plugin-traces?pluginId='+release))
     .find(t=>t.method==='tools/call'&&t.status==='ok'));
   assert.equal(trace.plugins[0].pluginId,release);
@@ -149,6 +155,7 @@ async function exerciseTrace(){
   await browser('click',preview+' summary');
   await browser('wait','--fn','!document.querySelector(".plugin-app-preview")');
   console.log('PASS live SDK call, trace dispatch fingerprint, redaction, timings, responsive layout and sandboxed App preview');
+  return {trace,key};
 }
 
 async function exerciseUpgrade(){
@@ -237,6 +244,66 @@ async function verifyReadOnlyFixture(target,version){
   }finally{await client.close();}
 }
 
+async function startControl(){
+  server=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{
+    PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',
+    MCP_CONTROL_ADMIN_TOKEN:adminToken,MCP_CONTROL_PLUGIN_MASTER_KEY:masterKey,MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'0',
+    MCP_CONTROL_SQLITE_PATH:join(directory,'control.sqlite'),
+    MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([publicKey.export({format:'der',type:'spki'}).toString('base64')]),
+  },stdio:['ignore','pipe','pipe']});
+  let stdout='';
+  server.stdout.on('data',buffer=>stdout+=buffer);
+  server.stderr.resume();
+  origin=await eventually('control plane startup',()=>/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout)?.[1]);
+}
+
+async function exerciseRecovery({trace,key}){
+  await eventually('durable trace',async()=>{
+    const {storage}=await api('plugin-traces/status');
+    return storage.mode==='sqlite'&&!storage.degraded&&!storage.dropped&&!storage.pending&&storage.delivered;
+  });
+  // Only the disposable child above, never an existing host service or PID.
+  assert.ok(server.pid&&server.exitCode===null&&server.signalCode===null&&server.spawnfile===process.execPath);
+  assert.deepEqual(server.spawnargs,[process.execPath,'apps/control-plane/dist/main.js']);
+  const closed=once(server,'close');
+  assert.ok(server.kill('SIGKILL'));
+  assert.deepEqual(await closed,[null,'SIGKILL']);
+  await startControl();
+  const health=await api('plugin-traces/status');
+  assert.ok(health.restored>0&&!health.storage.degraded);
+  assert.deepEqual(await api('plugin-traces?traceId='+trace.traceId),[trace]);
+  await eventually('recovered SDK readiness',async()=>(await get(release)).observedState==='ready');
+  await browser('open',origin+'/admin/plugins');
+  await browser('fill','#token',adminToken);
+  await browser('click','#login button');
+  await browser('wait','.plugin-detail-body');
+  await click('升级验收');
+  await browser('wait','.plugin-traces');
+  await browser('click','.plugin-traces>summary');
+  await browser('wait','--text','启动恢复');
+  await browser('fill','[aria-label="追踪 ID"]',trace.traceId);
+  await browser('click','.plugin-traces form button');
+  await browser('wait','--fn','document.querySelectorAll(".plugin-trace").length===1');
+  await browser('click','.plugin-trace>summary');
+  assert.ok((await browser('get','text','.plugin-trace')).includes(trace.traceId));
+  const lock=new DatabaseSync(join(directory,'control.sqlite.gateway-traces.sqlite'));
+  try{
+    lock.exec('BEGIN IMMEDIATE');
+    await callEcho(key);
+    await eventually('trace write degradation',async()=>{
+      const {storage}=await api('plugin-traces/status');
+      return storage.degraded&&storage.dropped>0&&!storage.pending;
+    });
+    await browser('click','.plugin-traces form button');
+    await browser('wait','--text','未持久化');
+    await layout(390);
+    await layout(1280);
+  }finally{lock.close();}
+  await callEcho(key);
+  await eventually('trace write recovery',async()=>!(await api('plugin-traces/status')).storage.degraded);
+  console.log('PASS abrupt restart, exact trace recovery, visible SQLite write failure without lost MCP calls and recovery');
+}
+
 try{
   const fixture=version=>startPlugin({name:'signed-service',version,port:0,token:upstreamToken,register(server){
     const uri='ui://fixture/echo.html';
@@ -269,16 +336,7 @@ try{
   }).listen(0,'127.0.0.1');
   await once(router,'listening');
   const local='http://127.0.0.1:'+router.address().port;
-  server=spawn(process.execPath,['apps/control-plane/dist/main.js'],{env:{
-    PATH:process.env.PATH,MCP_CONTROL_HOST:'127.0.0.1',MCP_CONTROL_PORT:'0',
-    MCP_CONTROL_ADMIN_TOKEN:adminToken,MCP_CONTROL_PLUGIN_MASTER_KEY:random(),MCP_CONTROL_PLUGIN_DOCKER_ENABLED:'0',
-    MCP_CONTROL_SQLITE_PATH:join(directory,'control.sqlite'),
-    MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS:JSON.stringify([publicKey.export({format:'der',type:'spki'}).toString('base64')]),
-  },stdio:['ignore','pipe','pipe']});
-  let stdout='';
-  server.stdout.on('data',buffer=>stdout+=buffer);
-  server.stderr.resume();
-  origin=await eventually('control plane startup',()=>/Control Plane listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout)?.[1]);
+  await startControl();
   const endpoint={kind:'remote',url:local+'/mcp',healthUrl:local+'/health'};
   const editable={schemaVersion:1,id:label,name:'编辑验收',version:'1.0.0',capabilities:['mcp'],runtime:endpoint,
     config:[{key:'DISPLAY_NAME',type:'string',label:'显示名称'}]};
@@ -299,13 +357,14 @@ try{
   await exerciseEdits(editable);
   await click('升级验收');
   await browser('wait','.plugin-releases .plugin-release-row');
-  await exerciseTrace();
+  const saved=await exerciseTrace();
   await exerciseUpgrade();
   await exerciseWorkspace();
+  await exerciseRecovery(saved);
   assert.equal(await browser('errors'),'');
 }finally{
   try{await browser('close');}catch{}
-  if(server&&server.exitCode===null){
+  if(server&&server.exitCode===null&&server.signalCode===null){
     const closed=new Promise(resolve=>server.once('close',resolve));
     server.kill('SIGTERM');
     if(!await Promise.race([closed.then(()=>true),sleep(3000,false,{ref:false})]))server.kill('SIGKILL');

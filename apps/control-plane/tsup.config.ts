@@ -2,6 +2,7 @@ import {defineConfig} from 'tsup';
 
 export default defineConfig({
   entry:{
+    'plugin-trace-worker':'src/plugin-trace-worker.ts',
     main:'src/main.ts',migrate:'src/migrate.ts',export:'src/export.ts',snapshot:'src/snapshot.ts',
     'plugin-data-backup':'src/plugin-data-backup-cli.ts','plugin-runner':'src/plugin-runner.ts',
   },

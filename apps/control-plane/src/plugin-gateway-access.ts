@@ -124,9 +124,14 @@ export function gatewayAccess(store: PluginAccessStore, controller: PluginGatewa
       if (alternate) await alternateGrant();
       state = refresh();
     }
+    const resolved=target(state,runtime,credential,gatewayId,selector,product);
+    // Only a freshly signed scoped-v2 container receives W3C context. Never
+    // propagate incoming request headers or persist context in a session.
+    if(state.manifest.runtime.kind==='container'&&state.manifest.runtime.identity==='scoped-v2'&&trace?.traceparent)
+      resolved.traceparent=trace.traceparent;
     return {pluginId: id, owner: state.owner, revision: state.revision, keyId: credential.id,
       spaceId: credential.kind === 'plugin' ? credential.spaceId : undefined, capabilities: state.manifest.capabilities,
-      artifacts: state.manifest.artifacts, target: target(state, runtime, credential, gatewayId, selector, product)};
+      artifacts: state.manifest.artifacts, target:resolved};
   }
 
   async function targetFor(id: string, credential: GatewayCredential, gatewayId: string, selector?: string, trace?: GatewayTrace) {

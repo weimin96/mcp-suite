@@ -3,7 +3,7 @@ import {pipeline} from 'node:stream/promises';
 import type {Request,Response} from 'express';
 import type {PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Fault} from './model.js';
-import {discard,type Target} from './plugin-gateway-transport.js';
+import {discard,setTraceHeaders,type Target} from './plugin-gateway-transport.js';
 import type {GatewayTrace} from './plugin-gateway-trace.js';
 
 const MAX_BYTES=64*1024*1024;
@@ -46,7 +46,7 @@ export async function withArtifact<T>({contract,target,check,file,key,signal,spa
   pickup(file,key);
   const url=new URL(contract.path+'/'+encodeURIComponent(file),target.url);
   const headers=new Headers({accept:'application/octet-stream'});
-  if(traceId)headers.set('X-MCP-Trace-Id',traceId);
+  setTraceHeaders(headers,target,traceId);
   headers.set(contract.keyHeader??'x-mcp-artifact-key',key);
   if(target.token)headers.set('authorization','Bearer '+target.token);
   let response:globalThis.Response|undefined;
