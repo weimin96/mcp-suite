@@ -50,10 +50,15 @@ export class PluginRepository {
     return this.db.prepare(SELECT_REGISTRATION + ' ORDER BY id').all().map(registration);
   }
 
+  find(id:string):PluginRegistration|undefined {
+    const row=this.db.prepare(SELECT_REGISTRATION+' WHERE id=?').get(id);
+    return row?registration(row):undefined;
+  }
+
   get(id: string) {
-    const row = this.db.prepare(SELECT_REGISTRATION + ' WHERE id=?').get(id);
-    if (!row) throw new Fault(404, '插件登记不存在');
-    return registration(row);
+    const current=this.find(id);
+    if(!current)throw new Fault(404,'插件登记不存在');
+    return current;
   }
 
   runtimes(window?:{limit:number;offset:number}) {
