@@ -35,7 +35,8 @@
     "test:plugin-sdk": "npm run test -w @mcp-suite/plugin-sdk",
     "typecheck:plugin-sdk": "npm run typecheck -w @mcp-suite/plugin-sdk",
     "build:control-contracts": "npm run build -w @mcp-suite/control-contracts",
-    "sdk:pack": "node scripts/pack-sdk.mjs"
+    "sdk:pack": "node scripts/pack-sdk.mjs",
+    "test:canary:docker": "npm run build:contracts && node --import tsx scripts/smoke-plugin-canary.mts"
   },
   "packageManager": "npm@11.17.0",
   "devDependencies": {
