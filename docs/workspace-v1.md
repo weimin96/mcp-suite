@@ -36,6 +36,8 @@
 
 采用词法匹配和中文相邻双字，优先名字、标题和标签。每插件最多 512 个工具、最多 4 路并发、总发现时限 12 秒、单插件 4 秒；不修改标准工具枚举上限。返回的标题、摘要及合同均来自插件，应视为外部数据。
 
+详见[发现评测与故障定位](workspace-discovery.md)。
+
 ## 3. 登记、版本和取件
 
 1. 使用生产者既有能力得到文件名和一次取件凭据；插件须声明 `artifacts`、配置上游认证，并在取件响应中给出由服务端权威记录确定的 `X-MCP-Artifact-Space`。不得回显来访者声称的空间。
@@ -79,8 +81,33 @@
 
 当前传输能力是单节点内存票据，重启失效。工作流与索引本身通过 SQLite 持久化。大耗时、外部副作用、用户自定义脚本和任意目标调用不属于此协议。
 
+## 6. 使用 SDK 接入实际产品
+
+`@mcp-suite/plugin-sdk` 0.6.0 的 `./workspace` 是可选 Node 子路径，使用 `node:sqlite`，不改变默认入口。产品应通过已校验摘要并固定到自身锁文件的 SDK 包接入，不从平台仓库引用业务代码或链接开发源码。
+
+```js
+import {createWorkspaceProducer} from '@mcp-suite/plugin-sdk/workspace'
+
+const producer = createWorkspaceProducer({
+  pluginId: 'studio.model', directory: process.env.MCP_RESOURCE_DATA_DIR,
+  conversion: {
+    title: '片区建模', gateway: process.env.MCP_WORKSPACE_GATEWAY,
+    from: 'application/geo+json', to: 'model/gltf-binary',
+    extension: 'glb', maxInputBytes: 1024 * 1024, convert: buildModel,
+  },
+})
+```
+
+1. **先验身份**。仅在产品已验证网关签名的 `request` 请求上下文中调用 `producer.register(mcpServer, req.headers, identity)`。应为每个请求建立工具实例，不要在全局复用第一个请求的身份。有独立服务 Bearer 的非 scoped-v2 产品，先验证专用上游令牌，再传 `'service'`；不得允许终端用户设置上游令牌或工作空间请求头。
+2. **源产品**。不需 `conversion`。从已提交的业务状态读取实际快照，调用 `producer.publish(identity.spaceId, bytes, mime, extension)`，将返回的文件名与临时密钥供用户登记。快照空间只能来自验签身份，不从工具入参派生。相同空间、类型和摘要的源数据复用原文件。
+3. **转换产品**。仅在管理员配置了固定的 `MCP_WORKSPACE_GATEWAY` 后启用，值为产品网络可达的控制面 HTTP(S) 来源，不含路径、凭据、查询或片段。生产环境应使用受信任的隔离网络和 TLS，不能将生产者指向未受信任的地址。SDK 不跟随重定向，限定输入大小、类型、摘要与空间；服务端只把验证后的字节交给 `convert`。转换必须是有界、不产生外部副作用的计算。只有成功落入产品的结果可按步骤恢复；不要把它当作跨系统事务。
+4. **制品下载**。Manifest 声明 `artifacts.path`。该路径先独立校验上游 Bearer，验签模式再把签名中的 Space 交给 `producer.download(file, key, identity.spaceId)`。按返回的状态发送 `headers` 和 `bytes`；无匹配结果返回 404。服务 Bearer 模式只能在网关专用的可信出口后省略第三个参数。不要记录凭据，也不要把返回头替换为调用方提供的空间。
+5. **持久化与限额**。在产品私有卷 `workspace-v1/producer.sqlite` 中保存不可变字节、所属空间、摘要与步骤来源，不保存明文票据；仅支持单个运行实例。每个生产者最多 4096 项、512 MiB 净载荷、同时 4 个转换、1024 张 60 秒一次性票据。达到配额时拒绝新转换，不自动覆盖旧文件。关停时调用 `producer.close()`，重启后用已有引用重新签票。运维时保留该卷；删除卷会使已登记版本无法取回。
+
 ## 验证
 
-从仓库根目录构建公共合同后运行 `node --import tsx --test apps/control-plane/test/workspace*.test.ts`。测试启动临时 SQLite 数据库、真实 HTTP 控制面、实际 Runtime 健康检查和 MCP 服务，覆盖 552 工具的词法发现、跨 Space 拒绝、重绑定、并发、撤权、失联和重启恢复。文件和业务执行器是合成夹具；不代表生产产品已实现该合同，也不声称验证了真实 GLB/PPT 排版或模型质量。
+- SDK：`node --test packages/plugin-sdk/test/workspace.test.mjs` 覆盖凭据、空间错配、签名与服务模式、摘要错误、重定向、并发、幂等、重启恢复、存储边界。
+- 通用协议：从仓库根目录构建公共合同后运行 `node --import tsx --test apps/control-plane/test/workspace*.test.ts`。使用临时 SQLite、HTTP 控制面和合成业务夹具，覆盖 552 个工具的发现、权限变化、失联与重启。
+- **真实产品链**：分别构建平台、OpenLayers、Modra（含 Rust release 内核及 Web）、PPT、Office。进入独立 PPT 仓库，给 `MCP_SUITE_REPO`、`OPENLAYERS_REPO`、`MODRA_REPO`、`OFFICE_REPO` 分别传入各自已构建的隔离仓库根目录，然后运行 `node scripts/smoke-workspace-delivery.mjs`。平台的 `scripts/smoke-workspace-local.mjs` 只提供测试子进程的回环端口映射，不读产品源码，不启动生产容器。产品进程独立、临时数据目录隔离，控制面仅持有索引和工作流记录。测试由管理 API 登记实际 Manifest、签发授权、绑定角色，再通过 MCP 写入两栋建筑，逐步审批，校验 GeoJSON → GLB → 可编辑 PPTX、重启后取件、Office 导入、正文检索及逐字节导出。Office 导入是客户端交付检查，不是隐含的自动审批步骤。此测试不证明 Docker 签名安装、真实 Viewer 渲染或完整规划指标分析。
 
 已安装 `agent-browser` 时，另可运行 `node --import tsx --test apps/control-plane/test/workspace-browser.ts`。它使用临时账号和独立浏览器会话，从管理端的 `/admin/keys` 打开项目协作，确认成员保存、取消审批、明确批准后不自动执行、关闭及迟到回包处理，并通过 API 复核。
