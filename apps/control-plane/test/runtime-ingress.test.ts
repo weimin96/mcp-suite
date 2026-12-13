@@ -44,6 +44,19 @@ test('only MCP routes cross either hop; no arbitrary destinations, browser origi
   assert.equal(dispatched,1);
 });
 
+test('the MCP-only hop preserves isolated Viewer selectors without interpreting them as paths',async t=>{
+  const {origin}=await setup(t,(req,res)=>res.end(JSON.stringify([req.url,req.headers['x-cesium-session-id']??null])));
+  const viewer='/mcp/product.openlayers?sessionId=viewer%3A42';
+  const query=await fetch(origin+viewer);
+  assert.equal(query.status,200);
+  assert.deepEqual(await query.json(),[viewer,null]);
+  const header=await fetch(origin+'/mcp/product.cesium',{method:'POST',headers:{'x-cesium-session-id':'viewer:42'}});
+  assert.deepEqual(await header.json(),['/mcp/product.cesium','viewer:42']);
+  for(const value of ['42&sessionId=evil','42%26other%3D1','42%2F..','x%00','x'.repeat(129)]){
+    assert.equal((await fetch(origin+'/mcp/plugin?sessionId='+value)).status,404);
+  }
+});
+
 test('SSE flushes before completion, disconnect cancels upstream once and an unavailable authority is never retried',async t=>{
   let count=0,closed!:Promise<unknown>;
   const {origin,control}=await setup(t,(_req,res)=>{

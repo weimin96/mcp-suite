@@ -3,11 +3,12 @@ import {createConnection} from 'node:net';
 import {chmodSync,lstatSync,mkdirSync,unlinkSync} from 'node:fs';
 import {createServer,request,type IncomingMessage,type RequestListener,type Server,type ServerResponse} from 'node:http';
 import {dirname,isAbsolute,normalize} from 'node:path';
+import {legacyViewerRequestHeaders} from './compat/legacy-products.js';
 import {isPluginId} from '@mcp-suite/control-contracts/plugin-manifest';
 
 const bodyLimit=1024*1024;
 const requestFields=['authorization','accept','content-type','content-length','mcp-session-id','mcp-protocol-version',
-  'last-event-id','mcp-method','mcp-name','traceparent'];
+  'last-event-id','mcp-method','mcp-name','traceparent',...legacyViewerRequestHeaders];
 const responseFields=['content-type','cache-control','mcp-session-id','mcp-protocol-version','x-mcp-trace-id',
   'content-security-policy','referrer-policy','x-frame-options','www-authenticate','retry-after','allow','x-accel-buffering'];
 
@@ -26,8 +27,14 @@ function checkSocket(path:string,creating=false){
 // Deliberately not a general reverse proxy. Never resolve a client-supplied
 // URL, fold dot segments or decode an encoded path before the route gate.
 function admit(req:IncomingMessage):number {
-  const match=/^\/mcp(?:\/([^/?#]+))?(?:\?sessionId=[A-Za-z0-9][A-Za-z0-9._:-]{0,127})?$/.exec(req.url??'');
+  const match=/^\/mcp(?:\/([^/?#]+))?(?:\?sessionId=([A-Za-z0-9._:%-]{1,384}))?$/.exec(req.url??'');
   if(!match||match[1]&&!isPluginId(match[1]))return 404;
+  // Accept encoding of selector values (e.g. ':' as '%3A') but never
+  // decode or normalize the actual HTTP route.
+  if(match[2]!==undefined){
+    const selector=new URLSearchParams('sessionId='+match[2]).get('sessionId');
+    if(!selector||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(selector))return 404;
+  }
   if(!['POST','GET','DELETE'].includes(req.method??''))return 405;
   const headers=req.headers;
   if(headers.origin!==undefined)return 403;
