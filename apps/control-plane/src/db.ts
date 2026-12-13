@@ -8,6 +8,7 @@ import {CatalogRepository} from './default-layers.js';
 import {Fault,type Key} from './model.js';
 import {PluginRepository,type PluginRuntimeRecord} from './plugins.js';
 import {runtimeVolumes} from './plugin-runtime-volumes.js';
+import {ReleaseRepository} from './releases/repository.js';
 import {PluginRuntimeRepository,type ObservationPhase} from './plugin-runtime-repository.js';
 import {UpgradeOperation,upgradeStatus} from './plugin-upgrade-operation.js';
 import {RegistryRepository} from './registry.js';
@@ -157,7 +158,7 @@ export class Store {
   }
   pluginRuntimeSnapshot(){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).snapshot());}
   pluginEventsAfter(seq:number){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).eventsAfter(seq));}
-  hasPluginRelease(id:string,version:string){return this.pluginAccessRead(db=>new PluginRuntimeRepository(db).hasRelease(id,version));}
+  hasPluginRelease(id:string,version:string){return this.pluginAccessRead(db=>new ReleaseRepository(db).hasRelease(id,version));}
   resources(owner:string){return this.pluginAccessRead(db=>runtimeVolumes(db,owner));}
   restorePluginPortable(record:PluginRuntimeRecord,source:string,daemon:string,managedCount:number,createdAt:string){
     this.write(()=>this.plugins.restorePortable(record,source,daemon,managedCount,createdAt));

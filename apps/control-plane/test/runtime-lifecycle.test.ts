@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtempSync,renameSync,rmSync} from 'node:fs';
+import {mkdtempSync,readdirSync,readFileSync,renameSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
@@ -193,5 +193,19 @@ test('a failed Runner configuration cannot leave a SQLite lease blocking the nex
   await assert.rejects(startPluginRunner(env),/DOCKER_HOST/);
   for(const key of ['MCP_CONTROL_MANAGED_RESOURCES','MCP_CONTROL_PLUGIN_OFFLINE']){
     await assert.rejects(startPluginRunner({MCP_CONTROL_RUNNER_SOCKET:env.MCP_CONTROL_RUNNER_SOCKET,[key]:'yes'}),new RegExp(key));
+  }
+});
+
+test('platform boundaries: only the registry mutates lifecycle rows, controllers do not select transports or issue SQL',()=>{
+  const root=new URL('../src/',import.meta.url);
+  const source=(path:string)=>readFileSync(new URL(path,root),'utf8');
+  const writers=readdirSync(root,{recursive:true,encoding:'utf8'})
+    .filter(file=>file.endsWith('.ts')&&/\b(?:UPDATE|REPLACE\s+INTO|INSERT\s+INTO|DELETE\s+FROM)\s+mcp_plugins\b/i.test(source(file)));
+  assert.deepEqual(writers,['plugins.ts']);
+  for(const path of ['plugin-runtime.ts','plugin-container-reconciler.ts','plugin-upgrade-service.ts']){
+    assert.doesNotMatch(source(path),/\.prepare\s*\(|\b(?:PluginRunnerClient|PluginDockerDriver)\b/,path);
+  }
+  for(const path of ['plugin-runner.ts','plugin-runner-registry.ts']){
+    assert.doesNotMatch(source(path),/['"]\.\/db\.js['"]|\bnew\s+Store\b|\.pluginAccess(?:Read|Write)\b/,path);
   }
 });

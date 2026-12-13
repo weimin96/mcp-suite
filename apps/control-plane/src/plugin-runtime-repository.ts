@@ -19,10 +19,6 @@ export class PluginRuntimeRepository {
     return this.db.prepare('SELECT seq,plugin_id,event FROM mcp_plugin_events WHERE seq>? ORDER BY seq LIMIT 1024').all(seq);
   }
 
-  hasRelease(id:string,version:string){
-    return Boolean(this.db.prepare('SELECT 1 FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version));
-  }
-
   note(id:string,owner:string,revision:number,phase:ObservationPhase,failureCount:number,error?:string){
     const current=this.db.prepare(`SELECT desired_state,container_daemon,json_extract(manifest,'$.runtime.kind') AS kind
       FROM mcp_plugins WHERE id=? AND runtime_owner=? AND runtime_revision=?`).get(id,owner,revision);

@@ -1,11 +1,11 @@
 import type {DatabaseSync} from 'node:sqlite';
-import {validatePluginManifest,type PluginManifest,type PluginRegistration} from '@mcp-suite/control-contracts/plugin-manifest';
+import type {PluginRegistration} from '@mcp-suite/control-contracts/plugin-manifest';
 import type {Store} from './db.js';
 import {Fault} from './model.js';
 import {PluginRepository} from './plugins.js';
 import {assertPluginPrecondition,type PluginPrecondition} from './plugin-preconditions.js';
-import {canonical,trustedPluginKeys,verifyReleaseProof} from './plugin-trust.js';
-import {digest,unpackPluginArchive} from './plugin-release-package.js';
+import {canonical} from './plugin-trust.js';
+import {ReleaseRepository} from './releases/repository.js';
 import type {PluginRuntimeController} from './plugin-runtime.js';
 import {buildUpgradePlan,requirePlan} from './plugin-upgrade-plan.js';
 import {currentUpgrade,UpgradeOperation} from './plugin-upgrade-operation.js';
@@ -36,24 +36,6 @@ export class UpgradeService {
     });
   }
 
-  private release(db:DatabaseSync,id:string,version:string):PluginManifest {
-    const item=db.prepare('SELECT manifest,package,digest,signer,signature,public_key AS publicKey FROM mcp_plugin_releases WHERE plugin_id=? AND version=?').get(id,version);
-    if(!item)throw new Fault(404,'插件版本不存在');
-    const pkg=Buffer.from(item.package as Uint8Array);
-    if(digest(pkg)!==item.digest)throw new Fault(503,'已存储插件包摘要校验失败');
-    let manifest:PluginManifest;
-    try{manifest=validatePluginManifest(JSON.parse(unpackPluginArchive(pkg).get('package/plugin-manifest.json')!.toString('utf8')));}
-    catch{throw new Fault(503,'已存储插件包清单无效');}
-    if(manifest.id!==id||manifest.version!==version||canonical(manifest)!==canonical(JSON.parse(item.manifest as string)))
-      throw new Fault(503,'插件包清单与已签名版本不一致');
-    const keys=trustedPluginKeys();
-    if(![...keys].some(k=>digest(Buffer.from(k,'base64'))===item.signer))throw new Fault(403,'插件签名者不再受信任');
-    if(typeof item.signature==='string'&&typeof item.publicKey==='string')
-      verifyReleaseProof({manifest,digest:String(item.digest),signer:String(item.signer),signature:item.signature,publicKey:item.publicKey},keys);
-    else throw new Fault(403,'版本缺少签名证明，请重新导入签名包');
-    return manifest;
-  }
-
   private inspect(db:DatabaseSync,observed:PluginRegistration,requested?:string,context:Context={}){
     const id=observed.manifest.id;
     // Snapshot checks and all release decisions are repeated under the write
@@ -61,13 +43,14 @@ export class UpgradeService {
     assertPluginPrecondition(db,id,context.expected??observed);
     const record=new PluginRepository(db).runtime(id);
     const current=record.registration.manifest;
-    const busy=!context.op&&Boolean(db.prepare("SELECT 1 FROM mcp_plugin_upgrades WHERE plugin_id=? AND status='running'").get(id));
-    const version=requested??db.prepare('SELECT previous_version FROM mcp_plugin_release_state WHERE plugin_id=?').get(id)?.previous_version;
+    const releases=new ReleaseRepository(db);
+    const busy=!context.op&&releases.busy(id);
+    const version=requested??releases.previousVersion(id);
     if(typeof version!=='string')throw new Fault(409,'没有可回滚的插件版本');
     const operation=context.op?.assertSwitch(db,id,record.owner,current.version,version);
-    if(canonical(this.release(db,id,current.version))!==canonical(current))throw new Fault(409,'当前版本与签名包不一致，不能安全回滚');
-    const target=this.release(db,id,version);
-    const externalResources=Boolean(db.prepare("SELECT 1 FROM mcp_plugin_resources WHERE runtime_owner=? AND mode='external' LIMIT 1").get(record.owner));
+    if(canonical(releases.verifiedManifest(id,current.version))!==canonical(current))throw new Fault(409,'当前版本与签名包不一致，不能安全回滚');
+    const target=releases.verifiedManifest(id,version);
+    const externalResources=releases.hasExternalResources(record.owner);
     const decision=buildUpgradePlan({
       registration:{...record.registration,observedState:observed.observedState},target,busy,verified:this.controller.hasReadiness(record),
       stopped:record.registration.desiredState==='disabled'&&!record.containerDaemon&&['stopped','not_managed'].includes(observed.observedState),
@@ -120,9 +103,7 @@ export class UpgradeService {
       if(current.version===version)return {id,version,desiredState:'disabled'};
       this.controller.config.migrateKeys(db,id,record.owner,rename);
       const now=new PluginRepository(db).switchRelease(record,target,context.op);
-      db.prepare(`INSERT INTO mcp_plugin_release_state(plugin_id,current_version,previous_version,updated_at) VALUES(?,?,?,?)
-        ON CONFLICT(plugin_id) DO UPDATE SET current_version=excluded.current_version,
-        previous_version=excluded.previous_version,updated_at=excluded.updated_at`).run(id,version,current.version,now);
+      new ReleaseRepository(db).recordSwitch(id,version,current.version,now);
       return {id,version,desiredState:'disabled'};
     });
   }
