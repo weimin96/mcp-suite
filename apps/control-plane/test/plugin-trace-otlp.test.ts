@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import express,{type Express} from 'express';
+import {validTraceBinding} from '@mcp-suite/control-contracts/plugin-otlp';
 import {verifyPluginScope} from '@mcp-suite/control-contracts/plugin-identity';
 import {validatePluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import {Store} from '../src/db.js';
@@ -51,6 +52,9 @@ test('local OTLP receives gateway spans only; scoped requests use fresh context 
   const upstream=express();
   upstream.post('/mcp',express.json(),(req,res)=>{
     const token=req.get('authorization')?.slice(7);
+    const proof=req.get('x-mcp-suite-trace-proof');
+    if(req.get('traceparent'))assert.ok(token&&validTraceBinding(secret,token,req.get('traceparent'),proof));
+    else assert.equal(proof,undefined);
     observed.push({id:req.get('x-mcp-trace-id'),parent:req.get('traceparent'),state:req.get('tracestate'),
       baggage:req.get('baggage'),verified:Boolean(verifyPluginScope(secret,token,'request',scoped))});
     res.set('X-MCP-Trace-Id',callerTrace).set('traceparent',incomingParent);
@@ -75,7 +79,7 @@ test('local OTLP receives gateway spans only; scoped requests use fresh context 
   for(const id of [scoped,remote]){
     const response=await fetch(origin+'/mcp/'+id,{method:'POST',headers:{
       authorization:'Bearer '+key,accept:'application/json, text/event-stream','content-type':'application/json',
-      traceparent:incomingParent,tracestate:privateMarker,baggage:privateMarker,'X-MCP-Trace-Id':callerTrace,
+      traceparent:incomingParent,'x-mcp-suite-trace-proof':privateMarker,tracestate:privateMarker,baggage:privateMarker,'X-MCP-Trace-Id':callerTrace,
     },body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25',
       capabilities:{},clientInfo:{name:privateMarker,version:'1.0.0'}}})});
     assert.equal(response.status,200);

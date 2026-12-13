@@ -39,7 +39,13 @@ export function verifyPackedSDK(out,entries){
     const runtime=imports.map((name,i)=>'import * as p'+i+' from '+JSON.stringify(name)+';').join('\n');
     const workspace=imports.includes('@mcp-suite/plugin-sdk/workspace')?
       "import {createWorkspaceProducer} from '@mcp-suite/plugin-sdk/workspace'; if(typeof createWorkspaceProducer!=='function')throw Error('Missing workspace producer');":'';
-    writeFileSync(join(consumer,'exports.mjs'),runtime+'\n'+workspace);
+    const telemetry=`
+      import {createScopedPluginTelemetry} from '@mcp-suite/plugin-sdk/telemetry';
+      const observer = createScopedPluginTelemetry({pluginId:'fixture.consumer',secret:'a'.repeat(64)});
+      if (observer.status().mode !== 'off') throw Error('SDK telemetry must opt in');
+      await observer.close();
+    `;
+    writeFileSync(join(consumer,'exports.mjs'),runtime+'\n'+workspace+'\n'+telemetry);
     execFileSync(process.execPath,['exports.mjs'],{cwd:consumer,stdio:'inherit'});
     const checks=`
       import {readDescriptor, createGuestInvoker, startGuest} from '@mcp-suite/plugin-sdk/runner';
@@ -61,7 +67,7 @@ export function verifyPackedSDK(out,entries){
         createGuestInvoker({...descriptor, engine:'arbitrary'});
       }
     `;
-    writeFileSync(join(consumer,'consumer.mts'),runtime+'\n'+workspace+'\n'+checks);
+    writeFileSync(join(consumer,'consumer.mts'),runtime+'\n'+workspace+'\n'+telemetry+'\n'+checks);
     execFileSync(process.execPath,['node_modules/typescript/bin/tsc','--strict','--noEmit','--module','NodeNext','--target','ES2023','consumer.mts'],{cwd:consumer,stdio:'inherit',timeout:60000});
 
     const cli=join(consumer,'node_modules/.bin/mcp-plugin');

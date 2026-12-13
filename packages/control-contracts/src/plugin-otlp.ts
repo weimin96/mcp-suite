@@ -1,7 +1,7 @@
 // Node-only, opt-in OTLP/HTTP transport. No global instrumentation, global
 // exporters or ambient URLs. The independent SDK compiles this same source.
 import {request} from 'node:http';
-import {randomBytes} from 'node:crypto';
+import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {TraceQueue} from './plugin-otlp-queue.js';
 export {TraceQueue};
@@ -62,7 +62,7 @@ export class LoopbackOtlp<Event> {
     private readonly encode:(event:Event)=>object){
     this.configured=!!value;
     // Only an explicitly configured numeric loopback collector is eligible.
-    if(value&&/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}\/v1\/traces$/.test(value)&&URL.canParse(value))this.endpoint=new URL(value);
+    if(typeof value==='string'&&/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}\/v1\/traces$/.test(value)&&URL.canParse(value))this.endpoint=new URL(value);
   }
   get enabled(){return Boolean(this.endpoint);}
   append(event:Event){if(this.enabled)this.queue.push(event);}
@@ -143,4 +143,15 @@ export class BoundaryTraces {
       },
     };
   }
+}
+
+// Detached MAC: bind telemetry to this exact, already signed scoped request.
+// This proof never authorizes a request and cannot be used as a bearer.
+export function scopedTraceBinding(secret:string,bearer:string,parent:string){
+  return createHmac('sha256',Buffer.from(secret,'hex')).update('mcp-suite/trace-v1\0')
+    .update(bearer).update('\0').update(parent).digest('hex');
+}
+export function validTraceBinding(secret:string,bearer:string,parent:unknown,proof:unknown){
+  return typeof parent==='string'&&Boolean(parseParent(parent))&&typeof proof==='string'&&
+    /^[a-f0-9]{64}$/.test(proof)&&timingSafeEqual(Buffer.from(proof),Buffer.from(scopedTraceBinding(secret,bearer,parent)));
 }

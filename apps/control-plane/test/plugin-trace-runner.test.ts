@@ -30,6 +30,7 @@ test('Runner client opt-in, stable UDS payload, fixed method set, trace correlat
     const body=JSON.parse(raw);
     assert.deepEqual(Object.keys(body),['method','args']);
     assert.equal(req.headers.baggage,undefined);
+    assert.ok(!Array.isArray(req.headers.traceparent));
     observed.push(req.headers.traceparent);
     const operation=server.start(body.method,req.headers.traceparent);
     const failed=body.method==='logs';

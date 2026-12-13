@@ -230,6 +230,28 @@ preserves its instance, Space ID and Key ID, signs the Viewer proof, and encodes
 product tickets in the fragment. Products remain responsible for the
 authorization of the selected internal session and its data.
 
+### Optional scoped-v2 telemetry
+
+In your own Node HTTP server, create one observer per product. Use only a
+numeric loopback Collector in the same network namespace. Omitting the
+endpoint disables export; it is not read from the platform automatically.
+
+```js
+import { createScopedPluginTelemetry } from '@mcp-suite/plugin-sdk/telemetry';
+const observer = createScopedPluginTelemetry({ pluginId, secret, endpoint });
+// After normal request authentication and authorization, for each request:
+observer.observe(req, res);
+// Before process exit, after all requests have finished:
+await observer.close();
+```
+
+Use the original IncomingMessage and ServerResponse. Do not forward internal
+headers or credentials to tools. The observer is not access control: it only
+records a product span when the signed request, gateway trace proof and trace
+ID all match. It never records application payloads or HTTP headers. Inspect
+`observer.status()` for local delivery counters. See the Suite repository's
+`docs/plugin-telemetry.md` for the cross-process Collector gate.
+
 ## Workspace events
 
 With the workspace export installed, use `createWorkspaceProducer` from

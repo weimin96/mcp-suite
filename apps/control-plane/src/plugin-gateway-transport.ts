@@ -17,9 +17,9 @@ const IDLE_TTL = 10 * 60_000;
 const MAX_TTL = 30 * 60_000;
 const SESSION_ID = /^[!-~]{1,256}$/;
 
-export type Target = {url: string; token?: string; identity: string; traceparent?:string};
+export type Target = {url: string; token?: string; identity: string; traceparent?:string; traceProof?:string};
 export type WorkspacePrincipal = Readonly<{spaceId: string; keyId: string}>;
-export type Channel = {target: Omit<Target, 'token'>; upstreamId?: string; protocol?: string;capabilities?:Record<string,unknown>};
+export type Channel = {target: Pick<Target, 'url'|'identity'>; upstreamId?: string; protocol?: string;capabilities?:Record<string,unknown>};
 export class PluginUnavailable extends Fault {
   constructor() { super(503, '插件 MCP 未就绪'); }
 }
@@ -214,7 +214,10 @@ export function upstreamRequest(
 export function setTraceHeaders(headers:Headers,target:Target,traceId?:string){
   if(!traceId)return;
   headers.set('X-MCP-Trace-Id',traceId);
-  if(target.traceparent?.startsWith('00-'+traceId.replaceAll('-','')+'-'))headers.set('traceparent',target.traceparent);
+  if(target.traceparent?.startsWith('00-'+traceId.replaceAll('-','')+'-')){
+    headers.set('traceparent',target.traceparent);
+    if(target.traceProof)headers.set('x-mcp-suite-trace-proof',target.traceProof);
+  }
 }
 
 export function mediaType(response: globalThis.Response) {

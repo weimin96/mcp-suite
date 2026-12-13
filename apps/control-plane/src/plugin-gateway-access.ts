@@ -1,3 +1,4 @@
+import {scopedTraceBinding} from '@mcp-suite/control-contracts/plugin-otlp';
 import {signScopedPluginIdentity, isScopedPluginSecret} from '@mcp-suite/control-contracts/plugin-identity';
 import {isPluginId, type PluginManifest} from '@mcp-suite/control-contracts/plugin-manifest';
 import type {ControlProduct} from '@mcp-suite/control-contracts';
@@ -127,8 +128,11 @@ export function gatewayAccess(store: PluginAccessStore, controller: PluginGatewa
     const resolved=target(state,runtime,credential,gatewayId,selector,product);
     // Only a freshly signed scoped-v2 container receives W3C context. Never
     // propagate incoming request headers or persist context in a session.
-    if(state.manifest.runtime.kind==='container'&&state.manifest.runtime.identity==='scoped-v2'&&trace?.traceparent)
+    if(state.manifest.runtime.kind==='container'&&state.manifest.runtime.identity==='scoped-v2'&&
+      trace?.traceparent&&runtime?.upstreamToken&&resolved.token){
       resolved.traceparent=trace.traceparent;
+      resolved.traceProof=scopedTraceBinding(runtime.upstreamToken,resolved.token,trace.traceparent);
+    }
     return {pluginId: id, owner: state.owner, revision: state.revision, keyId: credential.id,
       spaceId: credential.kind === 'plugin' ? credential.spaceId : undefined, capabilities: state.manifest.capabilities,
       artifacts: state.manifest.artifacts, target:resolved};
