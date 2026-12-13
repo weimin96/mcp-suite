@@ -1,6 +1,6 @@
 {
   "name": "@mcp-suite/plugin-sdk",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"
@@ -38,10 +38,14 @@
     "./testing": {
       "types": "./src/testing.d.ts",
       "import": "./src/testing.mjs"
+    },
+    "./workspace": {
+      "types": "./src/workspace.d.ts",
+      "import": "./src/workspace.mjs"
     }
   },
   "scripts": {
-    "build": "node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs && tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist ../control-contracts/src/plugin-manifest.ts ../control-contracts/src/plugin-identity.ts ../control-contracts/src/plugin-release.ts && node --check src/release.mjs && node --check src/cli.mjs && node --check src/cli-project.mjs && node --check src/cli-local.mjs && node --check src/cli-catalog.mjs && node --check src/cli-install.mjs && node --check src/offline.mjs && node --check src/testing.mjs",
+    "build": "node --check src/index.mjs && node --check src/runner.mjs && node --check src/wasi-worker.mjs && tsc --strict --target ES2023 --module NodeNext --declaration --skipLibCheck --outDir dist ../control-contracts/src/plugin-manifest.ts ../control-contracts/src/plugin-identity.ts ../control-contracts/src/plugin-release.ts && node --check src/release.mjs && node --check src/cli.mjs && node --check src/cli-project.mjs && node --check src/cli-local.mjs && node --check src/cli-catalog.mjs && node --check src/cli-install.mjs && node --check src/offline.mjs && node --check src/testing.mjs && node --check src/workspace.mjs",
     "test": "node --test test/*.test.mjs",
     "typecheck": "tsc --noEmit --strict --module NodeNext --target ES2023 src/*.d.ts dist/*.d.ts",
     "prepack": "npm run build"
