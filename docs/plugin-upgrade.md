@@ -53,6 +53,53 @@ API 沿用 `POST /:version/shadow` 和上文的强 `If-Match`。请求体为空�
 
 这是**结构验证，不是生产请求回放或按比例灰度**。控制面不从追踪记录还原实参，也不因 `readOnlyHint` 自动执行工具。浏览器验收只在脚本创建的两个隔离 SDK 实例上，分别调用两次固定无写入的 echo，再验证影子检查未产生额外工具调用。真实分流还需为两版建立独立的运行槽、凭据与数据写入边界，按会话固定代际，并具备停流和回退条件；不能把新旧版本同时挂载到同一可写卷。
 
+## 签名双槽只读灰度验收
+
+需要比较实际工具结果时，在**隔离测试环境**运行这条验收轨。它不是生产 `/mcp` 的代理，不修改控制面数据库或上线版本，不接收现网请求、用户 Key 或追踪实参。百分比只作用于本次操作流创建的测试会话，不用于普通读写流量。现网升级仍按上面的停流、验收、回滚流程执行。
+
+### 准备
+
+- 两个已签名的插件发布包（JSON），同一可信 Ed25519 发行者和插件 ID，版本、不可变镜像及本地镜像 ID 均不同。镜像须在本机 Docker 中可按签名摘要解析。命令不拉取镜像。
+- 支持独立的 Node MCP 容器：非 root（UID/GID 1000）、声明端口、本地 HTTP、`serverInfo.name` 等于插件 ID，版本与签名包一致。必须拒绝未认证初始化，使用槽位生成的 `MCP_UPSTREAM_TOKEN`。不接受额外配置、外部服务、持久存储、网络授权、跨插件调用、应用或其他挂载。镜像可在 `/mcp-canary-fixture` 预置脱敏只读测试数据，不声明 Docker `VOLUME`。
+- 两槽分别使用匿名只读卷和临时凭据，根文件系统只读，无网络、宿主挂载或发布端口。执行器只通过 `docker exec` 访问各自容器的 loopback，检查实际镜像、隔离参数、卷和进程代际。槽位没有真实业务数据写入能力。仅运行自己审查过的可信镜像。
+- 从历史**只读**用例人工提取固定、脱敏的回归条件，不复制历史请求。验收清单限 1–16 条。每条显式标注 `readOnly:true`，工具须声明 `readOnlyHint:true`、`openWorldHint:false` 且无破坏性声明。注解本身不授权调用。参数只能是布尔值、安全整数或 `fixture-` 开头的短测试标识；禁止自由文本、路径、嵌套对象和凭据字段。
+- `expected` 是人工确认过的单条文本结果的 UTF-8 SHA-256（小写十六进制），不是由本轮响应自动生成。例：下例预期返回 `golden`，不带换行。
+
+```json
+[{"id":"known","tool":"lookup","readOnly":true,"arguments":{"id":"fixture-one"},"expected":"dd56de4137951d9c92681b03416ec15f886b4482a27e3a517d32f085244cbe5d"}]
+```
+
+```sh
+npm run build:contracts
+# 配置 MCP_CONTROL_PLUGIN_TRUSTED_PUBLIC_KEYS（SPKI DER Base64 字符串组成的 JSON 数组）
+# 在受信任的签名环境单独执行；私钥文件仅可由本人读取。
+MCP_CANARY_SIGNING_KEY_FILE=/private/publisher.pem node --import tsx scripts/plugin-canary.mts sign stable.json candidate.json cases.json reviewed.json
+# 执行端只需可信公钥列表、签名计划和本机 Docker；不需要私钥。
+MCP_CONTROL_PLUGIN_DOCKER_HOST=unix:///var/run/docker.sock node --import tsx scripts/plugin-canary.mts run reviewed.json
+```
+
+### 会话与撤流
+
+启动先核对两版签名、方向、工具合同和每个固定样本的预期结果。任何一项失败都不会开放会话。通过后，每行输入一个 JSON 命令并读取一条响应。不要将此本地操作流直接暴露给普通用户。
+
+| 命令 | 行为 |
+|---|---|
+| `{"op":"status"}` | 查看两版、清单摘要、状态、计数和当前新会话比例。不返回样本值或工具正文。 |
+| `{"op":"traffic","candidatePercent":25}` | 0–100 的整数。按新会话加权，25% 时每四个新会话有一个进候选。设为 0 只停止新流量，不移动旧会话。 |
+| `{"op":"open"}` | 返回 `session`、槽位和版本。会话创建后固定到该槽及其 MCP 会话。 |
+| `{"op":"sample","session":"<session>","sample":"known"}` | 只执行已签名的固定用例，不能传入参数或任意工具名。 |
+| `{"op":"close","session":"<session>"}` | 关闭会话。 |
+| `{"op":"rollback"}` | 立即撤销全部候选会话，保留稳定会话，后续新建会话只去稳定版。 |
+
+候选失联、合同漂移、结果不符时，当前操作失败且**不重放**，自动撤销候选会话。稳定版故障时两槽均停止接流，不自动晋升候选。硬回退或隔离后，需退出并重新通过全部验收才能再次调高候选比例。每次进程启动默认为 0%；最多 32 个并存会话、1024 条操作、10 分钟。结束输入或正常退出时回收容器与匿名卷。
+
+固定验收入口（本地预缓存 `node:22-bookworm`，不访问真实插件）：
+
+```sh
+node --import tsx --test apps/control-plane/test/plugin-canary.test.ts
+node --import tsx scripts/smoke-plugin-canary.mts
+```
+
 ## 操作与恢复
 
 | 状态 | 含义和动作 |
