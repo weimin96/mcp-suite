@@ -10,9 +10,16 @@ import { join } from 'node:path'
 import { makeApp } from '../apps/control-plane/src/app.ts'
 import { Store } from '../apps/control-plane/src/db.ts'
 import { PluginRuntimeController } from '../apps/control-plane/src/plugin-runtime.ts'
+import { discoveryModel } from '../apps/control-plane/src/workspace-semantic.ts'
 
 if (!process.send) throw Error('Run as a local test child with an IPC channel')
-const [bindings] = await once(process, 'message')
+const [payload] = await once(process, 'message')
+// Existing array-based callers never opt in, regardless of inherited env.
+const bindings = Array.isArray(payload) ? payload : payload.bindings
+const discovery = Array.isArray(payload) ? undefined : discoveryModel({
+  MCP_CONTROL_DISCOVERY_MODEL: payload.model,
+  MCP_CONTROL_DISCOVERY_EMBEDDINGS: payload.endpoint,
+})
 if (!Array.isArray(bindings) || !bindings.length || bindings.length > 16) throw Error('Expected 1–16 local products')
 const ports = new Map()
 for (const { id, port } of bindings) {
@@ -50,7 +57,7 @@ try {
   process.env.MCP_CONTROL_PUBLIC_ORIGIN = origin
   process.env.MCP_CONTROL_APPLICATION_ORIGIN = 'http://apps.localhost:' + port
   const admin = randomBytes(32).toString('hex')
-  const app = makeApp(store, { admin, tokens: new Map(), sharePublicBase: undefined }, controller)
+  const app = makeApp(store, { admin, tokens: new Map(), sharePublicBase: undefined, discovery }, controller)
   server.on('request', app)
   // Match the control process: HTTP alone can load a shell, but native
   // viewers also depend on the authenticated application WebSocket upgrade.

@@ -15,20 +15,17 @@ import {ids} from '../apps/control-plane/test/workspace-fixture.js';
 import {workday} from '../apps/control-plane/test/workspace-semantic-tasks.js';
 
 const splits={holdout,verification,workday};
+const products=process.argv.includes('--products');
 const warm=!process.argv.includes('--uncached');
 const reverse=process.argv.includes('--reverse');
 const bpe=process.argv.includes('--tokens')?createRequire(import.meta.url)('js-tiktoken').getEncoding('o200k_base'):undefined;
 const measure=bpe?(value:unknown)=>bpe.encode(JSON.stringify(value)).length:undefined;
-const queries=new Set(Object.values(splits).flat().map(t=>t.query));
-const labels=new Set(ids.flatMap(id=>tools(id).map(tool=>
-  [tool.title,tool.description,...tool._meta['mcp-suite.io/tags']].join('。'))));
 const round=(ms:number)=>Number(ms.toFixed(2));
 const metrics=()=>({batches:0,queryVectors:0,labelVectors:0,inferredTokens:0,postedVectors:0,requestBytes:0,responseBytes:0});
 type Embedding={tokens:number;values:number[]};
 
-// A real offline model with fixture-only data and real loopback transport.
-// Precompute only authorized, synthetic labels; all queries are inferred live.
-test('paired discovery A/B: Apple NaturalLanguage, synthetic HTTP / MCP / SQLite',async t=>{
+// Only authorized labels for isolated fixtures; all queries inferred live.
+test('paired discovery A/B: Apple NaturalLanguage / '+(products?'native products':'synthetic tools'),async t=>{
   assert.equal(process.platform,'darwin','requires macOS with the installed zh-Hans contextual model');
   const dir=await mkdtemp(join(tmpdir(),'suite-discovery-ab-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -53,15 +50,7 @@ test('paired discovery A/B: Apple NaturalLanguage, synthetic HTTP / MCP / SQLite
     return vectors;
   }
   const cache=new Map<string,Embedding>();
-  const preparedAt=performance.now();
-  if(warm){
-    const values=await infer([...labels]);
-    [...labels].forEach((label,i)=>cache.set(label,values[i]));
-  }
-  t.diagnostic(JSON.stringify({model,os:release(),loadMs,warm,preparationMs:round(performance.now()-preparedAt),
-    preparedLabels:cache.size,preparedTokens:[...cache.values()].reduce((n,x)=>n+x.tokens,0),
-    tokenizer:bpe?'o200k_base':null,order:reverse?'hybrid-first':'lexical-first'}));
-
+  let labels=new Set<string>(),queries=new Set<string>();
   const app=express();
   let cost=metrics();
   app.post('/v1/embeddings',express.json({limit:'256kb'}),async(req,res)=>{
@@ -91,10 +80,35 @@ test('paired discovery A/B: Apple NaturalLanguage, synthetic HTTP / MCP / SQLite
   await once(server,'listening');
   const address=server.address();
   assert.ok(address&&typeof address==='object');
-  const provider=discoveryModel({
-    MCP_CONTROL_DISCOVERY_MODEL:model.id,
-    MCP_CONTROL_DISCOVERY_EMBEDDINGS:'http://127.0.0.1:'+address.port+'/v1/embeddings',
-  });
+  const endpoint='http://127.0.0.1:'+address.port+'/v1/embeddings';
+  const native=products?await (await import('./fixtures/workspace-semantic-products.mjs')).nativeCatalog(t,endpoint,model.id):undefined;
+  queries=native?.queries??new Set(Object.values(splits).flat().map(t=>t.query));
+  labels=native?.labels??new Set(ids.flatMap(id=>tools(id).map(tool=>
+    [tool.title,tool.description,...tool._meta['mcp-suite.io/tags']].join('。'))));
+  const preparedAt=performance.now();
+  if(warm){
+    const values=await infer([...labels]);
+    [...labels].forEach((label,i)=>cache.set(label,values[i]));
+  }
+  t.diagnostic(JSON.stringify({model,os:release(),loadMs,warm,preparationMs:round(performance.now()-preparedAt),
+    preparedLabels:cache.size,preparedTokens:[...cache.values()].reduce((n,x)=>n+x.tokens,0),
+    tokenizer:bpe?'o200k_base':null,order:reverse?'hybrid-first':'lexical-first'}));
+  if(native){
+    let degraded=0;
+    for(const hybrid of reverse?[true,false]:[false,true]){
+      cost=metrics();
+      const result=await native.evaluate(hybrid,measure);
+      t.diagnostic(JSON.stringify({split:'products',mode:hybrid?'hybrid':'lexical',...result,cost}));
+      if(hybrid){
+        degraded+=result.queries-result.modelQueries;
+        assert.equal(cost.queryVectors,result.queries);
+      }
+      else assert.equal(cost.batches,0);
+    }
+    assert.equal(degraded,0,'model fallback(s); do not claim a complete model A/B');
+    return;
+  }
+  const provider=discoveryModel({MCP_CONTROL_DISCOVERY_MODEL:model.id,MCP_CONTROL_DISCOVERY_EMBEDDINGS:endpoint});
   assert.ok(provider);
   const modes=reverse?[provider,undefined]:[undefined,provider];
   let degraded=0;
@@ -103,7 +117,10 @@ test('paired discovery A/B: Apple NaturalLanguage, synthetic HTTP / MCP / SQLite
       cost=metrics();
       const result=await evaluate(t,tasks,measure,discovery);
       t.diagnostic(JSON.stringify({split,mode:discovery?'hybrid':'lexical',...result,cost}));
-      if(discovery)degraded+=tasks.length-(result.modelQueries??0);
+      if(discovery){
+        degraded+=tasks.length-(result.modelQueries??0);
+        assert.equal(cost.queryVectors,tasks.length);
+      }
       else assert.equal(cost.batches,0);
     }
   }
